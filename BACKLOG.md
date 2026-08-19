@@ -165,14 +165,21 @@ both the status display and the control surface:
 
 - **Settings, changed live:** pin the recognition language instead of relying on
   `multilingual`; pick which hotword list is active, per project, rather than maintaining
-  the one global `HOTWORDS` string; toggle media pausing, adaptive spacing, test mode.
-- **Key bindings, rebound without editing Python.** `HOTKEY_REC = "F8"` is a bad default
-  that only survives because it was convenient on the machine this was written on: F8 is
-  swallowed globally, so debugger step-over and VS Code's "Go to Next Problem" die while
-  the app runs. Rebinding it should be a click, and the panel should say when the chosen
-  chord is already claimed by something else. `hotkeys.py` already parses chords from
-  strings, so the parsing side is done — what is missing is somewhere to put the answer
-  and a way to re-register the hook without a restart.
+  the one global `HOTWORDS` string; toggle media pausing, adaptive spacing.
+- **Key bindings, rebound without editing Python — partly done.** `HOTKEY_REC = "F8"` is a
+  bad default that only survives because it was convenient on the machine this was written
+  on: F8 is swallowed globally, so debugger step-over and VS Code's "Go to Next Problem"
+  die while the app runs. As of the "Hotkeys" tab in the settings window, all four
+  bindings (`hotkey_rec`/`hotkey_mic`/`hotkey_quit`/`hotkey_review`) are viewable, editable
+  and validated (`settings.set_hotkeys`, via `hotkeys.parse_chord`, with a check that no
+  two of the four resulting chords collide) — but it is view-and-restart only: saving
+  writes `settings.json` and the window says so, but the running hook does not pick it up
+  until PushToTalk restarts. What is still missing, and still open: **re-registering the
+  hook live**, and telling the owner when a chosen chord is already claimed by something
+  else *outside* this app (a global hotkey some other program owns). `hotkeys.py` already
+  parses chords from strings and now also rejects intra-app collisions, so the parsing and
+  same-app-conflict sides are done; live teardown/reinstall of `WH_KEYBOARD_LL` and
+  cross-application conflict detection are the remaining work.
 - **Performance metrics:** per-utterance record/inference times, sequential vs batched,
   where the time actually goes. All of it is already logged — this is a view over it.
 - **History:** the last dictations with their audio, replayable. Which turns the
@@ -201,6 +208,17 @@ both the status display and the control surface:
 ---
 
 ## 6. Corrections in the archive, and regression tests built on them
+
+**Update — the interactive half is done.** `ptt review` (a standalone window,
+`pushtotalk/review.py`) and `ptt fix` (`pushtotalk/cli.py`) both exist now: browsing,
+searching, replaying, correcting/confirming a verdict, editing `HOTWORDS` and
+re-transcribing a recording immediately to compare against the archived text, all
+through the `.fixed.txt` scheme described below (`archive.list_entries`/`archive.verdict`
+classify, `archive.confirm_correct`/`archive.write_correction` write). **What is still
+open is the automated regression run** described under "The regression run" further
+down: a CER sweep across every `.fixed.txt` pair, run as a deliberate check before and
+after a change to `HOTWORDS`, the prompt, VAD or the model, rather than something clicked
+through by hand one recording at a time. That part has not been built.
 
 **What:** every utterance is already kept as `dataset\ptt_<stamp>.mp3` + `.txt` (plus
 `.raw.txt` when the hallucination filter changed something). What is missing is a
@@ -320,7 +338,74 @@ because if that does not get comfortably under the cap the rest is wasted effort
 
 ---
 
-## 8. Re-check int8 on the RTX 5080 now that CTranslate2 auto-disables it
+## 8. The start of the phrase gets cut off — the recording window needs a lead-in, per machine
+
+**Reported 2026-08-13**, from ordinary use on a second machine (RTX 4060 Ti, a different
+microphone): the first word, or the first part of it, is regularly missing from the
+transcription. Not seen on the machine this was developed on, which is the whole point —
+whatever the number turns out to be, it is not going to be the same number everywhere, and
+the owner's request is exactly that: **a recording-window policy that is per machine, not a
+constant compiled into `config.py`.**
+
+**The mechanism is not a mystery, and it is on the front edge.** There is `TAIL_MS` for
+speech that trails the key release and nothing at all for speech that precedes the first
+captured sample — because until now there was assumed to be none.
+[`Recorder.start()`](pushtotalk/recorder.py) resolves the device, negotiates the rate,
+*constructs* `sd.InputStream` and only then calls `.start()`, all of it after the key went
+down. Everything before the first callback is silence that was never recorded: device open,
+format negotiation, the WASAPI period, and on a device that needs resampling, more. A person
+who starts speaking as they press — which is the natural way to use push-to-talk — loses
+exactly that much.
+
+**Measure before choosing a fix.** The cost is invisible today because nothing times it:
+
+- Timestamp the key-down in `app.py` and the first block in `Recorder._callback`, and log
+  the delta. That single number, per machine and per device, is the whole problem statement,
+  and it belongs in the log next to the existing `recording on [n] ...` line.
+- Split it: time `sd.InputStream(...)` construction separately from `.start()` separately
+  from the first callback. They have different fixes, and only one of them is avoidable
+  without keeping the device open.
+- Do it on both machines. If the fast one measures 30 ms and the slow one 400 ms, that
+  settles both the mechanism and the per-machine argument.
+
+**Options, in increasing order of what they cost you:**
+
+1. **Pre-arm the stream.** Build the `InputStream` once — after the microphone is chosen or
+   at startup — and only `start()`/`stop()` it per utterance. Removes device open and format
+   negotiation from the critical path; does not remove the first-period latency. The device
+   is then held open by this process for its whole life, which shows in Windows' microphone
+   indicator and can block another application that wants it exclusively. Also breaks the
+   current "the microphone is re-resolved every dictation" behaviour that makes `ptt mic`
+   take effect without a restart — that has to keep working.
+2. **A ring buffer of the last N ms, always running.** The real fix: keep capturing
+   continuously into a circular buffer (say 500 ms, ~32 KB at 16 kHz float32) and, on
+   key-down, prepend its contents to the utterance. Recovers audio from *before* the key,
+   which is the only thing that helps someone who speaks slightly early. Costs a permanently
+   open microphone and a permanently running callback, and it means audio the user never
+   asked to record exists in memory — never written to disk unless a dictation starts, and
+   that constraint has to be explicit in the code and in the README, or it is a surprise in
+   a tool whose whole selling point is that nothing leaves the machine.
+3. **`latency="low"` on the stream.** One argument, worth including in the measurement
+   because it is free to try, but it changes the period size rather than the open cost —
+   expect it to help least.
+
+**Design notes:**
+
+- Whatever lands, the setting is `LEAD_MS` next to `TAIL_MS`, with the same style of comment:
+  the measurement that produced the value, on which machine. Its natural home is the
+  per-machine settings file from item 5, not `config.py` — this is the second setting after
+  the microphone that is provably machine-specific, which strengthens that item considerably.
+- Do not "fix" this by inflating `MIN_REC_MS` or `TAIL_MS`. They are the other end of the
+  utterance and touching them changes nothing at the front.
+- The regression corpus in item 6 would show this directly: a truncated first word is a
+  recognition error with a known cause, and re-decoding an affected `.mp3` proves whether the
+  audio was lost at capture (the recording itself starts mid-word — nothing downstream can
+  recover it) or merely mis-decoded. **Check that first on the reported cases**: it is one
+  listen, and it separates this item from item 3's punctuation bug conclusively.
+
+---
+
+## 9. Re-check int8 on the RTX 5080 now that CTranslate2 auto-disables it
 
 **Why this is worth revisiting:** the "float16 is mandatory" rule in CLAUDE.md was written
 around `CUBLAS_STATUS_NOT_SUPPORTED` crashing outright. The upstream fix
@@ -354,7 +439,7 @@ the RTX 5080 since the pinned version changed.
 
 ---
 
-## 9. Batching's speed win doesn't hold up against real usage — now gated by `BATCHING_ENABLED`
+## 10. Batching's speed win doesn't hold up against real usage — merged as `BATCH_MODE`'s new default
 
 **Why this is here:** CLAUDE.md's "Adaptive batching above 15 s" decision rests on one test
 clip (35.4 s, RTX 5080, float16): 2.06 s sequential → 1.54 s batched, a clear 25% win, plus
@@ -397,14 +482,21 @@ this same comparison there before changing the *default* project-wide; the scrip
 `dataset/*.mp3`, filtered to `duration > BATCH_ABOVE_SEC` — cheap enough to hand-run against
 any machine's own `dataset/` before deciding.
 
-**Acted on, 2026-08-17:** rather than deleting the batched path outright, `BATCHING_ENABLED`
-in config.py now gates it, defaulting to `False`, with a per-machine override in
-`settings.json`'s `"batching"` key — same mechanism and the same tests as `compute_type`
-(`settings.effective_batching()`, `ptt doctor` / `ptt devices` report which is in force and
-where it came from). This is deliberately the same shape as the RTX-5080-vs-Turing split for
-`compute_type` above: if the RTX 5080 measurement shows batching is worth it *there*,
-`settings.json` on that machine is where that goes, without touching the shared default that
-the rest of this item's evidence argues against.
+**Acted on, 2026-08-19 (merge):** rather than deleting the batched path outright, this
+project's existing three-way `BATCH_MODE` setting (see config.py and
+`settings.effective_batch_mode()`) absorbed this finding directly -- `BATCH_MODE`'s
+project-wide default changed from `"adaptive"` to `"sequential"`, on the strength of the
+44-file measurement above, rather than adding a separate `BATCHING_ENABLED` bool next to it.
+`"sequential"` is a strict subset of what a `batching=False` bool would have meant; the
+three-way setting also still offers `"batched"` (always batch, matching what a hypothetical
+`batching=True` would have meant) and keeps `"adaptive"` available as a per-machine opt-in
+via `settings.json`'s `batch_mode` key for a machine that re-runs this same comparison
+against its own `dataset/` and finds a real win -- `ptt doctor` / `ptt devices` report which
+mode is in force and where it came from, same as `compute_type`. This is deliberately the
+same shape as the RTX-5080-vs-Turing split for `compute_type` above: if the RTX 5080
+measurement shows batching is worth it *there*, `settings.json` on that machine is where
+that goes, without touching the shared default that the rest of this item's evidence argues
+against.
 
 **Full per-file data**, sequential vs. batched, every `dataset/*.mp3` over `BATCH_ABOVE_SEC`
 (15 s) on this machine at the time of measurement:
@@ -471,7 +563,7 @@ passed), so it isn't a safe dial.
 
 ---
 
-## 10. Queue overlapping dictations instead of dropping the key press
+## 11. Queue overlapping dictations instead of dropping the key press
 
 **Where it stands today:** [`app.py`](pushtotalk/app.py)'s `_enqueue()` drops a `PTT_DOWN`
 outright while `_busy` is set — i.e. for the whole tail of one utterance: VAD grace period,
@@ -530,7 +622,7 @@ ever being rejected or having to wait for the first press's decode to finish. Co
 
 ---
 
-## 11. Warn early that nothing is actually being captured, instead of only after decoding
+## 12. Warn early that nothing is actually being captured, instead of only after decoding
 
 **The incident this is from:** dictating for 30 s-1 min into what turned out to be a dead
 input — a mic muted or disconnected as a side effect of troubleshooting something else
@@ -589,12 +681,12 @@ outright, which is a worse failure than a spurious warning.
 
 ---
 
-## 12. A live level meter in the `REC` OSD instead of the plain `REC ...` text
+## 13. A live level meter in the `REC` OSD instead of the plain `REC ...` text
 
 **What:** while recording, show the microphone's actual level moving in real time — a
 filling bar, à la the meter Windows' own volume mixer draws, rather than a static
 `REC ...` string. Two birds: it is a nicer thing to glance at than plain text, and it
-*is* item 11's silence warning without needing a sentence — a bar that visibly isn't
+*is* item 12's silence warning without needing a sentence — a bar that visibly isn't
 moving tells you the mic is dead faster and more plainly than any words would.
 
 **The pieces for this already exist, on both sides:**
@@ -612,7 +704,7 @@ moving tells you the mic is dead faster and more plainly than any words would.
   inventing a second one — a linear RMS-to-bar mapping (no dB) would make ordinary speech
   barely move the needle, which is the opposite of legible.
 - The cheap incremental level read this needs from a live `Recorder` capture is the exact
-  same thing item 11 needs — `recorder.LevelMonitor`'s windowed
+  same thing item 12 needs — `recorder.LevelMonitor`'s windowed
   `sum_squares`/`count`/`peak` accumulated in the capture callback, read and reset on a
   timer, rather than re-running `rms()` over the whole growing buffer every tick. Build
   that plumbing once and both items use it.
@@ -630,10 +722,10 @@ moving tells you the mic is dead faster and more plainly than any words would.
   second pass, once the plain rectangle bar is confirmed to feel good — item 2's own
   `_ESTIMATE_CAP`/monospace-digit notes are a reminder of how many small legibility details
   a bar like this accumulates once you actually look at it moving.
-- Item 11's continuous-silence timer is not wasted once the bar exists — it is still the
+- Item 12's continuous-silence timer is not wasted once the bar exists — it is still the
   right way to decide when to change the bar's *color* (e.g. the same red clip-highlight
   micui uses, repurposed as a "nothing for 5 s" cue) rather than only relying on the user
-  to notice a flat bar on their own. The text warning in item 11 becomes a fallback for
+  to notice a flat bar on their own. The text warning in item 12 becomes a fallback for
   that same signal, not the primary one.
 - Before any level sample has arrived (the first ~100 ms of a recording), there is nothing
   to draw a fraction for — same situation `_ProgressTicker` already handles for
@@ -644,7 +736,7 @@ moving tells you the mic is dead faster and more plainly than any words would.
 
 ---
 
-## 13. A second, distinct run-on-tail degeneration — ALL-CAPS on the *sequential* path, not reproducible from the archived clip
+## 14. A second, distinct run-on-tail degeneration — ALL-CAPS on the *sequential* path, not reproducible from the archived clip
 
 **Why this is here:** the owner reported `ptt_20260817_230856_13` (`dataset/`, 162.5 s,
 23:07 on 2026-08-17) coming back correctly transcribed up through "...и так мы
@@ -656,12 +748,16 @@ huge VAD chunk — and this utterance did **not** go through the batched path.
 
 **Confirmed from code + settings, not assumed:** `settings.json` on this machine has no
 `"batching"` key, so `settings.effective_batching()` resolves to `config.py`'s
-`BATCHING_ENABLED = False` (set earlier the same day by item 9). `Engine.transcribe()`
+`BATCHING_ENABLED = False` (set earlier the same day by item 10). `Engine.transcribe()`
 only takes the `BatchedInferencePipeline` branch when `self.batching and duration >
 BATCH_ABOVE_SEC`; with `self.batching` false, this utterance — despite being 10x over
 `BATCH_ABOVE_SEC` — went through plain `WhisperModel.transcribe` (sequential). So the
 already-documented batching root cause does not apply here; this is a different failure
-reachable from the path that was supposed to be the safe one.
+reachable from the path that was supposed to be the safe one. (`batching`/`BATCHING_ENABLED`
+were later folded into the more general per-machine settings mechanism as `batch_mode`/
+`BATCH_MODE` -- see CLAUDE.md and item 10 above; `self.batching` false above reads today as
+`self.batch_mode` resolving to something other than `"batched"`, or `"adaptive"` with the
+utterance under `BATCH_ABOVE_SEC` -- same effect, new name.)
 
 **What was measured (2026-08-17, this machine, GTX 1650 Ti):** the archived
 `dataset/ptt_20260817_230856_13.mp3` decoded through `WhisperModel.transcribe` with the

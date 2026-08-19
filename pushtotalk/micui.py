@@ -43,6 +43,7 @@ from pathlib import Path
 
 from . import config as cfg
 from . import recorder
+from . import settings
 from . import winapi as W
 
 log = logging.getLogger(__name__)
@@ -59,9 +60,76 @@ _HINT = "level_hint"
 _DEVICE_LINE = "device_line"
 _FOOTER = "footer"
 
+_ASR_COMPUTE = "asr_compute_type"
+_ASR_MODEL_DIR = "asr_model_dir"
+_ASR_BATCH_MODE = "asr_batch_mode"
+_ASR_BATCH_ABOVE_ROW = "asr_batch_above_row"
+_ASR_BATCH_ABOVE = "asr_batch_above_sec"
+_ASR_BATCH_SIZE = "asr_batch_size"
+_ASR_SOURCES = "asr_sources"
+_ASR_HINT = "asr_hint"
+
+_HK_REC = "hotkey_rec_input"
+_HK_MIC = "hotkey_mic_input"
+_HK_QUIT = "hotkey_quit_input"
+_HK_REVIEW = "hotkey_review_input"
+_HK_SOURCES = "hotkey_sources"
+_HK_HINT = "hotkey_hint"
+
+# Field order and the label shown next to each input -- also the iteration order for the
+# snapshot dict below, so a dict comprehension over it stays deterministic.
+_HOTKEY_FIELDS = (
+    ("hotkey_rec", "Dictate (hold)"),
+    ("hotkey_mic", "Settings window"),
+    ("hotkey_quit", "Quit"),
+    ("hotkey_review", "Review dataset"),
+)
+
+# Which of the five ASR settings need a restart to take effect (the resident model is
+# built once at startup, and there is no reload path) versus which are read fresh on
+# every transcription -- see asr.py and the comments on these names in config.py.
+_ASR_RESTART_FIELDS = frozenset({"compute_type", "model_dir"})
+_ASR_LIVE_FIELDS = frozenset({"batch_mode", "batch_above_sec", "batch_size"})
+_ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size")
+
 
 def is_open() -> bool:
     return _open.locked()
+
+
+def _mic_footer_text(name: str | None, source: str) -> str:
+    """The "In use: ..." line, with the source alongside it -- the gap this closes: the
+    window used to say only the name, even though `settings.effective_mic()` has always
+    computed the source, and `ptt devices`/`ptt doctor`/the log all show it. A pure
+    function so it is testable without a Dear PyGui context."""
+    if name is None:
+        return "In use: no microphone chosen yet"
+    return f"In use: {recorder.display_name(name)} (from {source})"
+
+
+def _asr_save_hint(changed: set[str]) -> str:
+    """What to tell the user after "Save ASR settings", given which keys actually
+    changed. Restart-only and live-apply fields can both change in one save, hence two
+    clauses rather than one branch."""
+    if not changed:
+        return "Nothing changed."
+    parts = []
+    restart = sorted(changed & _ASR_RESTART_FIELDS)
+    live = sorted(changed & _ASR_LIVE_FIELDS)
+    if restart:
+        parts.append(f"{', '.join(restart)}: restart PushToTalk to apply")
+    if live:
+        parts.append(f"{', '.join(live)}: applies to the next dictation")
+    return "; ".join(parts)
+
+
+def _batch_above_visible(mode: str) -> bool:
+    """Whether batch_above_sec is worth showing for a given batch_mode -- hidden only
+    for "sequential", where it plays no part at all. Left visible for "batched" too:
+    hiding it there would need a second rule to explain why it reappears the moment you
+    switch back to "adaptive", and simplicity wins here. A pure function, like
+    _mic_footer_text/_asr_save_hint above, so it is testable without a context."""
+    return mode != "sequential"
 
 
 def request_close() -> None:
@@ -71,9 +139,10 @@ def request_close() -> None:
 
 
 def open_window(
-    mic: str,
+    mic: str | None,
     on_apply: Callable[[str], None] | None = None,
     *,
+    mic_source: str = settings.CONFIG_SOURCE,
     sample_rate: int = cfg.SAMPLE_RATE,
     host_api_order: tuple[str, ...] = cfg.HOST_API_ORDER,
 ) -> bool:
@@ -81,20 +150,23 @@ def open_window(
 
     False if a chooser is already open. `on_apply` receives the chosen device name and
     is what makes the choice stick; without it the window is a read-only meter.
+    `mic_source` is shown next to "In use:" -- both real callers (app.py, cli.py) pass
+    exactly what `settings.effective_mic()` returned alongside `mic`.
     """
     if not _open.acquire(blocking=False):
         log.info("the microphone chooser is already open")
         return False
     _close_requested.clear()
     try:
-        _Chooser(mic, on_apply, sample_rate, host_api_order).run()
+        _Chooser(mic, mic_source, on_apply, sample_rate, host_api_order).run()
     finally:
         _open.release()
     return True
 
 
 def open_in_thread(
-    mic: str, on_apply: Callable[[str], None] | None = None
+    mic: str | None, on_apply: Callable[[str], None] | None = None,
+    *, mic_source: str = settings.CONFIG_SOURCE,
 ) -> threading.Thread | None:
     """Same, on a thread of its own. None if a chooser is already open."""
     if is_open():
@@ -102,7 +174,7 @@ def open_in_thread(
 
     def target() -> None:
         try:
-            open_window(mic, on_apply)
+            open_window(mic, on_apply, mic_source=mic_source)
         except Exception:
             log.exception("the microphone chooser failed")
 
@@ -114,13 +186,15 @@ def open_in_thread(
 class _Chooser:
     def __init__(
         self,
-        mic: str,
+        mic: str | None,
+        mic_source: str,
         on_apply: Callable[[str], None] | None,
         sample_rate: int,
         host_api_order: tuple[str, ...],
     ) -> None:
         self._configured = mic          # what the app records with right now
-        self._selected = mic            # what is highlighted in the list
+        self._configured_source = mic_source
+        self._selected = mic or ""      # what is highlighted in the list
         self._on_apply = on_apply
         self._sample_rate = sample_rate
         self._host_api_order = host_api_order
@@ -129,6 +203,11 @@ class _Chooser:
         self._hold_db = cfg.METER_FLOOR_DB
         self._hold_until = 0.0
         self._quiet_since = time.monotonic()
+        # Snapshot of the four ASR settings as last saved/loaded, so Save can tell which
+        # fields actually changed -- see _refresh_asr_snapshot / _apply_asr_values.
+        self._asr_snapshot: dict[str, tuple] = {}
+        # Same idea, for the four hotkeys -- see _refresh_hotkey_snapshot / _apply_hotkey_values.
+        self._hotkey_snapshot: dict[str, tuple] = {}
         # Filled in by run(), *after* the process is DPI aware: GetDpiForSystem reports
         # 96 to a process that is not, which would size the window for a 100 % display
         # on a 125 % one.
@@ -166,43 +245,54 @@ class _Chooser:
         # ASCII only in the title: the viewport title does not go through the font
         # below, and a non-ASCII character came back as mojibake in the title bar.
         dpg.create_viewport(
-            title="PushToTalk - microphone",
+            title="PushToTalk - settings",
             width=int(width * self._scale), height=int(height * self._scale),
             min_width=520, min_height=420, small_icon=icon, large_icon=icon,
         )
         dpg.setup_dearpygui()
         self._load_font()
         self._make_themes()
-        with dpg.window(tag="main"):
-            dpg.add_text("Recording device")
-            dpg.add_text(
-                "The host API is not a choice: each microphone is opened through the "
-                f"first of {', '.join(self._host_api_order)} that accepts it.",
-                color=(150, 150, 150), wrap=int(760 * self._scale),
-            )
-            dpg.add_spacer(height=4)
-            with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
-                pass
-            dpg.add_spacer(height=6)
-            dpg.add_text("", tag=_DEVICE_LINE, color=(150, 150, 150),
-                         wrap=int(780 * self._scale))
-            dpg.add_spacer(height=6)
-            dpg.add_text("Level - speak, and the bar should follow your voice")
-            dpg.add_progress_bar(tag=_BAR, default_value=0.0, width=-1,
-                                 height=int(26 * self._scale), overlay="")
-            dpg.add_text("", tag=_READOUT, color=(150, 150, 150))
-            dpg.add_text("", tag=_HINT, wrap=int(780 * self._scale))
-            dpg.add_spacer(height=10)
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Use this microphone", width=int(190 * self._scale),
-                               callback=self._on_apply_clicked)
-                dpg.add_button(label="Rescan", width=int(100 * self._scale),
-                               callback=self._on_rescan_clicked)
-                dpg.add_button(label="Close", width=int(100 * self._scale),
-                               callback=self._on_close_clicked)
-            dpg.add_spacer(height=6)
-            dpg.add_text("", tag=_FOOTER, color=(150, 150, 150),
-                         wrap=int(780 * self._scale))
+        # Three tabs: "Microphone" is everything the chooser has always had, "Model" is
+        # the ASR section, "Hotkeys" is view/edit/restart-only for the four global
+        # hotkeys. A pure layout change -- nothing here changes what any callback does or
+        # how the ASR/mic/hotkey logic works.
+        with dpg.window(tag="main"), dpg.tab_bar():
+            with dpg.tab(label="Microphone"):
+                dpg.add_text("Recording device")
+                dpg.add_text(
+                    "The host API is not a choice: each microphone is opened through the "
+                    f"first of {', '.join(self._host_api_order)} that accepts it.",
+                    color=(150, 150, 150), wrap=int(760 * self._scale),
+                )
+                dpg.add_spacer(height=4)
+                with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
+                    pass
+                dpg.add_spacer(height=6)
+                dpg.add_text("", tag=_DEVICE_LINE, color=(150, 150, 150),
+                             wrap=int(780 * self._scale))
+                dpg.add_spacer(height=6)
+                dpg.add_text("Level - speak, and the bar should follow your voice")
+                dpg.add_progress_bar(tag=_BAR, default_value=0.0, width=-1,
+                                     height=int(26 * self._scale), overlay="")
+                dpg.add_text("", tag=_READOUT, color=(150, 150, 150))
+                dpg.add_text("", tag=_HINT, wrap=int(780 * self._scale))
+                dpg.add_spacer(height=10)
+                with dpg.group(horizontal=True):
+                    dpg.add_button(label="Use this microphone", width=int(190 * self._scale),
+                                   callback=self._on_apply_clicked)
+                    dpg.add_button(label="Reset to default", width=int(140 * self._scale),
+                                   callback=self._on_reset_clicked)
+                    dpg.add_button(label="Rescan", width=int(100 * self._scale),
+                                   callback=self._on_rescan_clicked)
+                    dpg.add_button(label="Close", width=int(100 * self._scale),
+                                   callback=self._on_close_clicked)
+                dpg.add_spacer(height=6)
+                dpg.add_text("", tag=_FOOTER, color=(150, 150, 150),
+                             wrap=int(780 * self._scale))
+            with dpg.tab(label="Model"):
+                self._build_asr_section()
+            with dpg.tab(label="Hotkeys"):
+                self._build_hotkeys_section()
 
         with dpg.handler_registry():
             dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_close_clicked)
@@ -210,7 +300,7 @@ class _Chooser:
         dpg.set_primary_window("main", True)
         dpg.show_viewport()
         self._populate()
-        self._footer(f"In use: {recorder.display_name(self._configured)}")
+        self._footer(_mic_footer_text(self._configured, self._configured_source))
 
     def _load_font(self) -> None:
         """Segoe UI, or the built-in font and a note in the log.
@@ -401,6 +491,200 @@ class _Chooser:
     def _footer(self, message: str) -> None:
         self._dpg.set_value(_FOOTER, message)
 
+    # ------------------------------------------------------------------ ASR settings
+    def _refresh_asr_snapshot(self) -> None:
+        """(value, source) for each of the five ASR settings, right now. No dpg calls,
+        so it is what a test exercises directly rather than going through the widgets."""
+        self._asr_snapshot = {
+            "compute_type": settings.effective_compute_type(),
+            "model_dir": settings.effective_model_dir(),
+            "batch_mode": settings.effective_batch_mode(),
+            "batch_above_sec": settings.effective_batch_above_sec(),
+            "batch_size": settings.effective_batch_size(),
+        }
+
+    def _build_asr_section(self) -> None:
+        dpg = self._dpg
+        self._refresh_asr_snapshot()
+        dpg.add_spacer(height=10)
+        dpg.add_separator()
+        dpg.add_text("ASR (this machine)")
+        dpg.add_text(
+            "Overrides config.py the same way the microphone does. compute_type and "
+            "model_dir need a restart of PushToTalk; batch_mode and the batching pair "
+            "apply to the next dictation.",
+            color=(150, 150, 150), wrap=int(780 * self._scale),
+        )
+        with dpg.group(horizontal=True):
+            dpg.add_text("compute_type", indent=int(4 * self._scale))
+            dpg.add_combo(list(settings.VALID_COMPUTE_TYPES), tag=_ASR_COMPUTE,
+                         default_value=self._asr_snapshot["compute_type"][0],
+                         width=int(160 * self._scale))
+        with dpg.group(horizontal=True):
+            dpg.add_text("model_dir     ", indent=int(4 * self._scale))
+            dpg.add_input_text(tag=_ASR_MODEL_DIR,
+                               default_value=self._asr_snapshot["model_dir"][0],
+                               width=int(460 * self._scale))
+        with dpg.group(horizontal=True):
+            dpg.add_text("batch_mode    ", indent=int(4 * self._scale))
+            dpg.add_combo(list(settings.VALID_BATCH_MODES), tag=_ASR_BATCH_MODE,
+                         default_value=self._asr_snapshot["batch_mode"][0],
+                         width=int(160 * self._scale), callback=self._on_batch_mode_changed)
+        with dpg.group(horizontal=True):
+            # Only batch_above_sec is nested in its own (taggable) sub-group: it plays
+            # no part at all in "sequential" mode, so it is hidden there rather than
+            # greyed out, which makes the reason it's gone obvious at a glance.
+            # batch_size is a sibling widget, not inside that sub-group, so it stays
+            # visible unconditionally -- it still matters for "batched" and for
+            # "adaptive" once triggered, in every mode.
+            with dpg.group(horizontal=True, tag=_ASR_BATCH_ABOVE_ROW):
+                dpg.add_text("batch_above_sec", indent=int(4 * self._scale))
+                dpg.add_input_int(tag=_ASR_BATCH_ABOVE,
+                                  default_value=int(self._asr_snapshot["batch_above_sec"][0]),
+                                  width=int(100 * self._scale), min_value=1, min_clamped=True)
+            dpg.add_text("batch_size")
+            dpg.add_input_int(tag=_ASR_BATCH_SIZE,
+                              default_value=int(self._asr_snapshot["batch_size"][0]),
+                              width=int(100 * self._scale), min_value=1, min_clamped=True)
+        dpg.configure_item(
+            _ASR_BATCH_ABOVE_ROW,
+            show=_batch_above_visible(self._asr_snapshot["batch_mode"][0]),
+        )
+        dpg.add_text("", tag=_ASR_SOURCES, color=(150, 150, 150),
+                     wrap=int(780 * self._scale))
+        dpg.add_button(label="Save ASR settings", callback=self._on_asr_save_clicked)
+        dpg.add_text("", tag=_ASR_HINT, color=(150, 150, 150), wrap=int(780 * self._scale))
+        self._show_asr_sources()
+
+    def _show_asr_sources(self) -> None:
+        self._dpg.set_value(
+            _ASR_SOURCES,
+            "sources: " + ", ".join(
+                f"{key}={source}" for key, (_value, source) in self._asr_snapshot.items()
+            ),
+        )
+
+    def _apply_asr_values(
+        self, compute_type: str, model_dir: str, batch_mode: str,
+        batch_above_sec: int, batch_size: int,
+    ) -> str:
+        """Diff the five fields against the last-known snapshot, save only what
+        changed, and return the hint text to show. Deliberately takes plain values
+        rather than reading dpg itself, so it is testable without a context."""
+        current = {
+            "compute_type": compute_type,
+            "model_dir": model_dir,
+            "batch_mode": batch_mode,
+            "batch_above_sec": batch_above_sec,
+            "batch_size": batch_size,
+        }
+        changed = {key for key in _ASR_FIELDS if current[key] != self._asr_snapshot[key][0]}
+        if changed:
+            try:
+                settings.set_asr_override(**{key: current[key] for key in changed})
+            except ValueError as exc:
+                return f"Could not save: {exc}"
+            self._refresh_asr_snapshot()
+        return _asr_save_hint(changed)
+
+    def _on_asr_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        dpg = self._dpg
+        hint = self._apply_asr_values(
+            dpg.get_value(_ASR_COMPUTE),
+            dpg.get_value(_ASR_MODEL_DIR),
+            dpg.get_value(_ASR_BATCH_MODE),
+            dpg.get_value(_ASR_BATCH_ABOVE),
+            dpg.get_value(_ASR_BATCH_SIZE),
+        )
+        dpg.set_value(_ASR_HINT, hint)
+        self._show_asr_sources()
+
+    def _on_batch_mode_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Live preview of the field's own relevance: switching to "sequential" hides
+        batch_above_sec, switching away shows it again -- see _batch_above_visible."""
+        self._dpg.configure_item(_ASR_BATCH_ABOVE_ROW, show=_batch_above_visible(app_data))
+
+    # ------------------------------------------------------------------ hotkeys
+    def _refresh_hotkey_snapshot(self) -> None:
+        """(value, source) for each of the four hotkeys, right now. No dpg calls, so it
+        is what a test exercises directly, same as _refresh_asr_snapshot."""
+        self._hotkey_snapshot = {
+            "hotkey_rec": settings.effective_hotkey_rec(),
+            "hotkey_mic": settings.effective_hotkey_mic(),
+            "hotkey_quit": settings.effective_hotkey_quit(),
+            "hotkey_review": settings.effective_hotkey_review(),
+        }
+
+    _HOTKEY_TAGS = {
+        "hotkey_rec": _HK_REC, "hotkey_mic": _HK_MIC,
+        "hotkey_quit": _HK_QUIT, "hotkey_review": _HK_REVIEW,
+    }
+
+    def _build_hotkeys_section(self) -> None:
+        dpg = self._dpg
+        self._refresh_hotkey_snapshot()
+        dpg.add_spacer(height=10)
+        dpg.add_separator()
+        dpg.add_text("Hotkeys (this machine)")
+        dpg.add_text(
+            "View and edit only -- PushToTalk builds the keyboard hook once at startup, "
+            "so any change here needs a restart of PushToTalk to take effect. There is no "
+            "live re-registration of the hook.",
+            color=(150, 150, 150), wrap=int(780 * self._scale),
+        )
+        for key, label in _HOTKEY_FIELDS:
+            with dpg.group(horizontal=True):
+                dpg.add_text(f"{label:16}", indent=int(4 * self._scale))
+                dpg.add_input_text(tag=self._HOTKEY_TAGS[key],
+                                   default_value=self._hotkey_snapshot[key][0],
+                                   width=int(160 * self._scale))
+        dpg.add_text("", tag=_HK_SOURCES, color=(150, 150, 150),
+                     wrap=int(780 * self._scale))
+        dpg.add_button(label="Save hotkeys", callback=self._on_hotkeys_save_clicked)
+        dpg.add_text("", tag=_HK_HINT, color=(150, 150, 150), wrap=int(780 * self._scale))
+        self._show_hotkey_sources()
+
+    def _show_hotkey_sources(self) -> None:
+        self._dpg.set_value(
+            _HK_SOURCES,
+            "sources: " + ", ".join(
+                f"{key}={source}" for key, (_value, source) in self._hotkey_snapshot.items()
+            ),
+        )
+
+    def _apply_hotkey_values(
+        self, hotkey_rec: str, hotkey_mic: str, hotkey_quit: str, hotkey_review: str,
+    ) -> str:
+        """Diff the four fields against the last-known snapshot, save only what changed,
+        and return the hint text to show. Deliberately takes plain values rather than
+        reading dpg itself, so it is testable without a context -- same shape as
+        _apply_asr_values, but the success hint is unconditional: unlike the ASR tab's
+        restart/live split, every one of these four needs a restart, so there is only one
+        message rather than two clauses to combine."""
+        current = {
+            "hotkey_rec": hotkey_rec, "hotkey_mic": hotkey_mic,
+            "hotkey_quit": hotkey_quit, "hotkey_review": hotkey_review,
+        }
+        changed = {key for key, _label in _HOTKEY_FIELDS
+                  if current[key] != self._hotkey_snapshot[key][0]}
+        if not changed:
+            return "Nothing changed."
+        try:
+            settings.set_hotkeys(**{key: current[key] for key in changed})
+        except ValueError as exc:
+            return f"Could not save: {exc}"
+        self._refresh_hotkey_snapshot()
+        return "Saved -- restart PushToTalk to apply."
+
+    def _on_hotkeys_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        dpg = self._dpg
+        hint = self._apply_hotkey_values(
+            dpg.get_value(_HK_REC), dpg.get_value(_HK_MIC),
+            dpg.get_value(_HK_QUIT), dpg.get_value(_HK_REVIEW),
+        )
+        dpg.set_value(_HK_HINT, hint)
+        self._show_hotkey_sources()
+
     # ------------------------------------------------------------------ callbacks
     def _on_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._select(int(user_data))
@@ -423,5 +707,20 @@ class _Chooser:
                 self._footer(f"Could not save the choice: {exc}")
                 return
         self._configured = self._selected
-        self._footer(f"In use: {recorder.display_name(self._configured)}")
+        self._configured_source = settings.SETTINGS_SOURCE
+        self._footer(_mic_footer_text(self._configured, self._configured_source))
         request_close()
+
+    def _on_reset_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Go back to whatever config.py says (or "unconfigured"). CLI-only until now
+        (`ptt mic --reset`); this is the same mechanism, from the window.
+
+        Deliberately does not close the window -- unlike applying a choice, this is not
+        a "pick one and go" action, and staying open lets you pick a real device next.
+        """
+        if not settings.clear_mic():
+            self._footer(f"Could not reset: could not write {settings.path()}")
+            return
+        name, source = settings.effective_mic()
+        self._configured, self._configured_source = name, source
+        self._footer(_mic_footer_text(name, source))

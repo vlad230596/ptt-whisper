@@ -48,8 +48,9 @@ class _Diagnostics:
     Added 2026-08-17 after two look-alike bugs (CLAUDE.md's "Known limitations"): an
     occasional run-on, unpunctuated, all-lower-case tail on the batched path, and a
     separate occurrence of an all-caps, near-unpunctuated tail on the *sequential*
-    path (`ptt_20260817_230856_13`, 162.5 s, no >=2 s pause anywhere, `BATCHING_ENABLED`
-    off on this machine so batching's already-documented root cause does not apply).
+    path (`ptt_20260817_230856_13`, 162.5 s, no >=2 s pause anywhere, batching was not
+    in effect on this machine at the time -- see BACKLOG item 14 -- so batching's
+    already-documented root cause does not apply).
     Both looked, from the log alone, like an ordinary successful transcription -- the
     only trace was the archived transcript itself. This exists so the *next*
     occurrence leaves evidence in `pushtotalk.log` without needing the dataset clip
@@ -123,16 +124,25 @@ class Engine:
         self._batched: BatchedInferencePipeline | None = None
         self.compute_type = cfg.COMPUTE_TYPE
         self.compute_type_source = settings.CONFIG_SOURCE
-        self.batching = cfg.BATCHING_ENABLED
-        self.batching_source = settings.CONFIG_SOURCE
+        self.batch_mode = cfg.BATCH_MODE
+        self.batch_mode_source = settings.CONFIG_SOURCE
 
     @property
     def ready(self) -> bool:
         return self._model is not None
 
     def load(self) -> float:
-        """Construct the model. Returns seconds taken."""
+        """Construct the model. Returns seconds taken.
+
+        `model_dir`/`compute_type` are read once here rather than through `cfg`
+        directly, so a settings.json override (chooser -> "ASR (this machine)") is what
+        actually gets loaded. Unlike `batch_mode` (read fresh in `transcribe()` below),
+        this only takes effect on the next process start -- there is no reload path for
+        a model already resident in VRAM.
+        """
         started = time.monotonic()
+        model_dir, dir_source = settings.effective_model_dir()
+        compute_type, type_source = settings.effective_compute_type()
         # Imported here, and only after the CUDA libraries have been pulled into the
         # process, so import order in the rest of the program cannot break CUDA.
         from . import cudalibs
@@ -144,17 +154,17 @@ class Engine:
         # CLAUDE.md ("float16 is mandatory, int8 is broken"). float16 is a hardware fact
         # only on the reference RTX 5080; a GPU with real int8 support (e.g. Turing)
         # can be switched here without touching config.py.
-        self.compute_type, self.compute_type_source = settings.effective_compute_type()
+        self.compute_type, self.compute_type_source = compute_type, type_source
         self._model = WhisperModel(
-            cfg.MODEL_DIR, device=cfg.DEVICE, compute_type=self.compute_type
+            model_dir, device=cfg.DEVICE, compute_type=compute_type
         )
         self._batched = BatchedInferencePipeline(model=self._model)
-        self.batching, self.batching_source = settings.effective_batching()
+        self.batch_mode, self.batch_mode_source = settings.effective_batch_mode()
         took = time.monotonic() - started
-        log.info("model loaded from %s in %.1f s (compute_type=%s, from %s; "
-                 "batching=%s, from %s)",
-                 cfg.MODEL_DIR, took, self.compute_type, self.compute_type_source,
-                 self.batching, self.batching_source)
+        log.info("model loaded from %s (%s) in %.1f s, compute_type=%s (%s), "
+                 "batch_mode=%s (%s)",
+                 model_dir, dir_source, took, compute_type, type_source,
+                 self.batch_mode, self.batch_mode_source)
         return took
 
     def warm_up(self) -> float:
@@ -203,11 +213,16 @@ class Engine:
             raise RuntimeError("the model is not loaded yet")
 
         duration = len(audio) / cfg.SAMPLE_RATE
+        # Read fresh on every call, like the batching pair below -- a settings.json
+        # `hotwords` override (the review window, `ptt review`) has to change both the
+        # word list *and* the prompt that teaches casing, or the override would be half
+        # applied. cfg.HOTWORDS/cfg.INITIAL_PROMPT are only the defaults now.
+        hotwords, _ = settings.effective_hotwords()
         options = dict(
             language=cfg.LANGUAGE,
             multilingual=True,
-            hotwords=cfg.HOTWORDS,
-            initial_prompt=cfg.INITIAL_PROMPT,
+            hotwords=hotwords,
+            initial_prompt=settings.initial_prompt_for(hotwords),
             # Not optional, and not a default: faster-whisper's Python API leaves
             # vad_filter off, while the bundled engine had it on. Without it an
             # accidental tap on a quiet room produces a confident hallucination --
@@ -218,17 +233,30 @@ class Engine:
             # decoded to a byte-identical 526 characters either way.
             vad_filter=vad,
         )
-        # Only worth batching once the utterance is long enough to contain several VAD
-        # chunks; on a short clip there is nothing to parallelise and it is slower.
-        # `self.batching` is a per-machine override (see settings.effective_batching()
-        # and BACKLOG item 9) -- disabled by default, since the measured speed win did
-        # not hold up against real usage and batching can lose punctuation on a long,
-        # pause-free utterance.
-        batched = self.batching and duration > cfg.BATCH_ABOVE_SEC
+        # Read fresh on every call (unlike load() above) -- this is the entire mechanism
+        # that makes a settings.json change apply to the very next dictation instead of
+        # needing a restart. batch_mode picks the strategy outright: "sequential"/
+        # "batched" bypass the threshold entirely; "adaptive" -- and anything
+        # unrecognised, as a safe fallback -- consults BATCH_ABOVE_SEC below. Default is
+        # "sequential" (see BATCH_MODE in config.py and BACKLOG item 10): the measured
+        # speed win did not hold up against real usage, and batching can lose
+        # punctuation on a long, pause-free utterance.
+        mode, _ = settings.effective_batch_mode()
+        if mode == "sequential":
+            batched = False
+        elif mode == "batched":
+            batched = True
+        else:
+            # Only worth batching once the utterance is long enough to contain several
+            # VAD chunks; on a short clip there is nothing to parallelise and it is
+            # slower.
+            batch_above_sec, _ = settings.effective_batch_above_sec()
+            batched = duration > batch_above_sec
         pipeline = "batched" if batched else "sequential"
         if batched:
+            batch_size, _ = settings.effective_batch_size()
             segments, info = self._batched.transcribe(
-                audio, batch_size=cfg.BATCH_SIZE, **options
+                audio, batch_size=batch_size, **options
             )
         else:
             segments, info = self._model.transcribe(audio, **options)

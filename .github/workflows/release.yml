@@ -1,0 +1,89 @@
+name: release
+
+# Tag a commit `v1.2.3` and push the tag; this runs the tests, packages the tagged source
+# as a zip and publishes it as a GitHub Release.
+#
+# What the zip is NOT: a self-contained application. The model alone is 2.88 GB, over
+# GitHub's 2 GB per-asset limit, and the CUDA libraries are another ~1.2 GB, so a bundle
+# that runs offline cannot be a release asset at all -- see item 7 in BACKLOG.md. What the
+# zip gives you instead is: download, unpack, double-click Install.cmd, and the installer
+# fetches the rest. No git, no Python and no uv needed beforehand.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build a release from"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      # A release that fails its own test suite is worse than no release.
+      - name: Run the test suite
+        run: uv run pytest -m "not integration"
+
+      - name: Package and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ("${{ inputs.tag }}") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $name = "ptt-whisper-$tag"
+          $zip = "$name.zip"
+
+          # git archive takes exactly the tracked files -- no .venv, no models, no logs,
+          # no dataset, no settings.json -- which is precisely the intended payload, and
+          # it stays correct without this workflow restating .gitignore.
+          git archive --format=zip --prefix="$name/" -o $zip HEAD
+
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash
+          $size = "{0:N1} MB" -f ((Get-Item $zip).Length / 1MB)
+          Write-Host "$zip  $size  sha256 $sha"
+
+          @"
+          ## Install
+
+          1. Download ``$zip`` below and unpack it somewhere **without spaces in the path
+             and outside OneDrive** -- both are refused rather than half-working.
+          2. Double-click **``Install.cmd``**.
+
+          It installs uv, Python 3.13 and the dependencies, downloads the 2.9 GB model,
+          generates the tray icons, puts ``ptt`` on your PATH, enables autostart, and then
+          loads the model and decodes on the GPU to prove the whole path works. Budget
+          15-25 minutes, nearly all of it the model download.
+
+          Then run ``.\ptt mic`` once to choose your microphone -- the default in
+          ``config.py`` is the developer's device and will not match yours. After that,
+          hold **F8**, speak, release.
+
+          Requires Windows 10/11 and an NVIDIA GPU with ~4 GB free VRAM. See the
+          [README](https://github.com/${{ github.repository }}/blob/$tag/README.md) for
+          what it does and the known limitations.
+
+          ``sha256  $sha``
+          "@ | Set-Content -Path notes.md -Encoding utf8
+
+          if (gh release view $tag 2>$null) {
+            gh release edit $tag --notes-file notes.md
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title $tag --notes-file notes.md
+          }

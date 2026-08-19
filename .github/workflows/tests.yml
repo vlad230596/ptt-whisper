@@ -1,0 +1,31 @@
+name: tests
+
+# The runner has no GPU, no microphone and no interactive desktop, so this can only cover
+# the parts that do not need them: the ones marked `integration` take focus and inject real
+# keystrokes, and are deselected here. Everything else fakes its devices through
+# monkeypatch (see tests/test_devices.py) and is safe on a runner.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      # --frozen: fail if uv.lock and pyproject.toml have drifted, rather than quietly
+      # resolving something else than what is tested locally. uv installs Python 3.13
+      # itself, per .python-version.
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run the test suite
+        run: uv run pytest -m "not integration"

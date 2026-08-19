@@ -225,7 +225,7 @@ __marimo__/
 # `ptt setup` downloads it; see deploy/DEPLOY.md.
 models/
 
-# Runtime output: the rotating log and the Ctrl+Alt+F8 device dump.
+# Runtime output: the rotating log.
 logs/
 
 # Archived utterances -- mp3 + txt per dictation. Worth keeping on the machine

@@ -19,25 +19,53 @@ from pushtotalk import settings
 def settings_file(tmp_path, monkeypatch):
     path = tmp_path / "settings.json"
     monkeypatch.setattr(cfg, "SETTINGS_FILE", str(path))
+    # MIC no longer lives in config.py (a baked-in device name belongs to whichever
+    # machine wrote it); tests that want "the config.py default is in force" set it
+    # explicitly, and tests must not depend on whatever happens to be on this machine.
+    monkeypatch.delattr(cfg, "MIC", raising=False)
     return path
 
 
+@pytest.fixture
+def with_config_mic(monkeypatch):
+    """A machine that still hand-edited MIC back into config.py -- the escape hatch
+    the comment in config.py describes."""
+    monkeypatch.setattr(cfg, "MIC", "Configured Default Microphone", raising=False)
+    return cfg.MIC
+
+
 # ------------------------------------------------------------------ precedence
-def test_without_a_file_the_config_default_is_in_force(settings_file) -> None:
+def test_without_a_file_or_a_config_default_nothing_is_configured(settings_file) -> None:
     assert not settings_file.exists()
-    assert settings.effective_mic() == (cfg.MIC, settings.CONFIG_SOURCE)
+    assert settings.effective_mic() == (None, settings.UNCONFIGURED_SOURCE)
 
 
-def test_a_saved_choice_wins_over_config(settings_file) -> None:
+def test_without_a_file_a_config_default_is_in_force(settings_file, with_config_mic) -> None:
+    assert settings.effective_mic() == (with_config_mic, settings.CONFIG_SOURCE)
+
+
+def test_a_saved_choice_wins_over_config(settings_file, with_config_mic) -> None:
     assert settings.set_mic("Yeti Stereo Microphone")
     assert settings.effective_mic() == ("Yeti Stereo Microphone",
                                         settings.SETTINGS_SOURCE)
 
 
-def test_clearing_the_choice_goes_back_to_config(settings_file) -> None:
+def test_a_saved_choice_wins_with_no_config_default_either(settings_file) -> None:
+    assert settings.set_mic("Yeti Stereo Microphone")
+    assert settings.effective_mic() == ("Yeti Stereo Microphone",
+                                        settings.SETTINGS_SOURCE)
+
+
+def test_clearing_the_choice_goes_back_to_config(settings_file, with_config_mic) -> None:
     settings.set_mic("Yeti Stereo Microphone")
     assert settings.clear_mic()
-    assert settings.effective_mic() == (cfg.MIC, settings.CONFIG_SOURCE)
+    assert settings.effective_mic() == (with_config_mic, settings.CONFIG_SOURCE)
+
+
+def test_clearing_the_choice_with_no_config_default_is_unconfigured(settings_file) -> None:
+    settings.set_mic("Yeti Stereo Microphone")
+    assert settings.clear_mic()
+    assert settings.effective_mic() == (None, settings.UNCONFIGURED_SOURCE)
 
 
 def test_clearing_when_nothing_was_chosen_is_not_an_error(settings_file) -> None:
@@ -60,20 +88,24 @@ def test_the_name_is_stored_exactly_as_windows_reports_it(settings_file) -> None
     ["", "   \n", "{not json", "[1, 2, 3]", '"a string"', "null"],
     ids=["empty", "blank", "truncated", "list", "string", "null"],
 )
-def test_an_unusable_file_degrades_to_the_config_default(settings_file, content) -> None:
+def test_an_unusable_file_degrades_to_the_config_default(
+    settings_file, with_config_mic, content
+) -> None:
     """A settings file that cannot be parsed must not stop dictation from starting --
     it only ever held a preference."""
     settings_file.write_text(content, encoding="utf-8")
-    assert settings.effective_mic() == (cfg.MIC, settings.CONFIG_SOURCE)
+    assert settings.effective_mic() == (with_config_mic, settings.CONFIG_SOURCE)
 
 
 @pytest.mark.parametrize("value", ["", "   ", 42, None, ["a"]],
                          ids=["empty", "blank", "number", "null", "list"])
-def test_a_meaningless_mic_value_is_ignored(settings_file, value) -> None:
+def test_a_meaningless_mic_value_is_ignored(
+    settings_file, with_config_mic, value
+) -> None:
     """An empty name is the dangerous one: as a substring it matches *every* device,
     so it would silently resolve to whichever input happens to be first."""
     settings_file.write_text(json.dumps({"mic": value}), encoding="utf-8")
-    assert settings.effective_mic() == (cfg.MIC, settings.CONFIG_SOURCE)
+    assert settings.effective_mic() == (with_config_mic, settings.CONFIG_SOURCE)
 
 
 def test_surrounding_whitespace_is_trimmed(settings_file) -> None:
@@ -117,112 +149,283 @@ def test_an_unwritable_destination_is_reported_not_raised(settings_file) -> None
                          settings_file.parent / "blocked" / "settings.json") is False
 
 
-# ------------------------------------------------------------------ compute type
-# Same mechanism as mic, same tests, because CLAUDE.md is explicit that this is one
-# override mechanism to be extended rather than a second one to be invented.
-def test_without_a_file_the_compute_type_default_is_in_force(settings_file) -> None:
-    assert not settings_file.exists()
+# ------------------------------------------------------------------ ASR settings
+def test_compute_type_defaults_to_config(settings_file) -> None:
     assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
 
 
-def test_a_saved_compute_type_wins_over_config(settings_file) -> None:
-    assert settings.set_compute_type("int8_float16")
-    assert settings.effective_compute_type() == ("int8_float16", settings.SETTINGS_SOURCE)
+def test_compute_type_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(compute_type="int8")
+    assert settings.effective_compute_type() == ("int8", settings.SETTINGS_SOURCE)
 
 
-def test_clearing_the_compute_type_goes_back_to_config(settings_file) -> None:
-    settings.set_compute_type("int8_float16")
-    assert settings.clear_compute_type()
+def test_an_invalid_compute_type_in_the_file_is_ignored(settings_file) -> None:
+    settings_file.write_text(json.dumps({"compute_type": "nonsense"}), encoding="utf-8")
     assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
 
 
-def test_clearing_compute_type_when_nothing_was_chosen_is_not_an_error(settings_file) -> None:
-    assert settings.clear_compute_type()
-
-
-@pytest.mark.parametrize(
-    "content",
-    ["", "   \n", "{not json", "[1, 2, 3]", '"a string"', "null"],
-    ids=["empty", "blank", "truncated", "list", "string", "null"],
-)
-def test_an_unusable_file_degrades_the_compute_type_too(settings_file, content) -> None:
-    settings_file.write_text(content, encoding="utf-8")
-    assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
-
-
-@pytest.mark.parametrize("value", ["", "   ", 42, None, ["a"]],
-                         ids=["empty", "blank", "number", "null", "list"])
-def test_a_meaningless_compute_type_value_is_ignored(settings_file, value) -> None:
-    settings_file.write_text(json.dumps({"compute_type": value}), encoding="utf-8")
-    assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
-
-
-def test_compute_type_whitespace_is_trimmed(settings_file) -> None:
-    settings_file.write_text(json.dumps({"compute_type": "  int8_float16  "}),
-                             encoding="utf-8")
-    assert settings.effective_compute_type()[0] == "int8_float16"
-
-
-def test_an_empty_compute_type_is_refused_at_the_door(settings_file) -> None:
+def test_set_asr_override_rejects_an_invalid_compute_type(settings_file) -> None:
     with pytest.raises(ValueError):
-        settings.set_compute_type("   ")
+        settings.set_asr_override(compute_type="nonsense")
 
 
-def test_mic_and_compute_type_do_not_clobber_each_other(settings_file) -> None:
-    """The two keys share one file; saving one must not lose the other."""
-    settings.set_mic("Yeti Stereo Microphone")
-    settings.set_compute_type("int8_float16")
-    assert settings.effective_mic() == ("Yeti Stereo Microphone", settings.SETTINGS_SOURCE)
-    assert settings.effective_compute_type() == ("int8_float16", settings.SETTINGS_SOURCE)
+def test_batch_mode_defaults_to_config(settings_file) -> None:
+    assert settings.effective_batch_mode() == (cfg.BATCH_MODE, settings.CONFIG_SOURCE)
+
+
+def test_batch_mode_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(batch_mode="sequential")
+    assert settings.effective_batch_mode() == ("sequential", settings.SETTINGS_SOURCE)
+
+
+def test_an_invalid_batch_mode_in_the_file_is_ignored(settings_file) -> None:
+    settings_file.write_text(json.dumps({"batch_mode": "nonsense"}), encoding="utf-8")
+    assert settings.effective_batch_mode() == (cfg.BATCH_MODE, settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_an_invalid_batch_mode(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(batch_mode="nonsense")
+
+
+def test_model_dir_defaults_to_config(settings_file) -> None:
+    assert settings.effective_model_dir() == (cfg.MODEL_DIR, settings.CONFIG_SOURCE)
+
+
+def test_model_dir_override_wins(settings_file, tmp_path) -> None:
+    other = str(tmp_path / "some-other-model")
+    assert settings.set_asr_override(model_dir=other)
+    assert settings.effective_model_dir() == (other, settings.SETTINGS_SOURCE)
+
+
+def test_set_asr_override_rejects_an_empty_model_dir(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(model_dir="   ")
+
+
+def test_batch_above_sec_defaults_to_config(settings_file) -> None:
+    assert settings.effective_batch_above_sec() == (cfg.BATCH_ABOVE_SEC,
+                                                     settings.CONFIG_SOURCE)
+
+
+def test_batch_above_sec_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(batch_above_sec=20)
+    assert settings.effective_batch_above_sec() == (20, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", [0, -5, "20", None, True])
+def test_a_bad_batch_above_sec_in_the_file_is_ignored(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"batch_above_sec": value}), encoding="utf-8")
+    assert settings.effective_batch_above_sec() == (cfg.BATCH_ABOVE_SEC,
+                                                     settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_a_non_positive_batch_above_sec(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(batch_above_sec=0)
+
+
+def test_batch_size_defaults_to_config(settings_file) -> None:
+    assert settings.effective_batch_size() == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
+
+
+def test_batch_size_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(batch_size=4)
+    assert settings.effective_batch_size() == (4, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "8", None, True])
+def test_a_bad_batch_size_in_the_file_is_ignored(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"batch_size": value}), encoding="utf-8")
+    assert settings.effective_batch_size() == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_a_non_positive_batch_size(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(batch_size=0)
+
+
+def test_set_asr_override_rejects_a_non_integer_batch_size(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(batch_size=4.5)
+
+
+def test_set_asr_override_saves_several_keys_in_one_write(settings_file) -> None:
+    assert settings.set_asr_override(compute_type="int8", batch_size=4)
     stored = json.loads(settings_file.read_text(encoding="utf-8"))
-    assert stored == {"mic": "Yeti Stereo Microphone", "compute_type": "int8_float16"}
+    assert stored == {"compute_type": "int8", "batch_size": 4}
 
 
-# ------------------------------------------------------------------ batching
-# Same mechanism again -- see BACKLOG item 9 for why it defaults off.
-def test_without_a_file_the_batching_default_is_in_force(settings_file) -> None:
-    assert not settings_file.exists()
-    assert settings.effective_batching() == (cfg.BATCHING_ENABLED, settings.CONFIG_SOURCE)
+def test_set_asr_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(language="en")
 
 
-def test_a_saved_batching_choice_wins_over_config(settings_file) -> None:
-    assert settings.set_batching(True)
-    assert settings.effective_batching() == (True, settings.SETTINGS_SOURCE)
+def test_clear_asr_override_goes_back_to_config(settings_file) -> None:
+    settings.set_asr_override(compute_type="int8", batch_size=4)
+    assert settings.clear_asr_override("compute_type")
+    assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
+    # batch_size was not asked to be cleared, so it must survive.
+    assert settings.effective_batch_size() == (4, settings.SETTINGS_SOURCE)
 
 
-def test_clearing_batching_goes_back_to_config(settings_file) -> None:
-    settings.set_batching(True)
-    assert settings.clear_batching()
-    assert settings.effective_batching() == (cfg.BATCHING_ENABLED, settings.CONFIG_SOURCE)
+def test_clear_asr_override_with_no_keys_clears_all_five(settings_file) -> None:
+    settings.set_asr_override(compute_type="int8", batch_size=4, batch_above_sec=20,
+                              batch_mode="sequential", model_dir=str(settings_file.parent))
+    assert settings.clear_asr_override()
+    assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
+    assert settings.effective_batch_size() == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
+    assert settings.effective_batch_above_sec() == (cfg.BATCH_ABOVE_SEC,
+                                                     settings.CONFIG_SOURCE)
+    assert settings.effective_batch_mode() == (cfg.BATCH_MODE, settings.CONFIG_SOURCE)
+    assert settings.effective_model_dir() == (cfg.MODEL_DIR, settings.CONFIG_SOURCE)
 
 
-def test_clearing_batching_when_nothing_was_chosen_is_not_an_error(settings_file) -> None:
-    assert settings.clear_batching()
+def test_clear_asr_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.clear_asr_override("language")
 
 
-@pytest.mark.parametrize(
-    "content",
-    ["", "   \n", "{not json", "[1, 2, 3]", '"a string"', "null"],
-    ids=["empty", "blank", "truncated", "list", "string", "null"],
-)
-def test_an_unusable_file_degrades_batching_too(settings_file, content) -> None:
-    settings_file.write_text(content, encoding="utf-8")
-    assert settings.effective_batching() == (cfg.BATCHING_ENABLED, settings.CONFIG_SOURCE)
+# ------------------------------------------------------------------ hotwords / initial_prompt
+def test_hotwords_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotwords() == (cfg.HOTWORDS, settings.CONFIG_SOURCE)
 
 
-@pytest.mark.parametrize("value", ["true", "", 1, 0, None, ["a"]],
-                         ids=["string-true", "empty-string", "one", "zero", "null", "list"])
-def test_a_non_bool_batching_value_is_ignored(settings_file, value) -> None:
-    """`1`/`0`/`"true"` are deliberately not coerced -- a typo here would silently flip
-    decoding behaviour rather than being reported."""
-    settings_file.write_text(json.dumps({"batching": value}), encoding="utf-8")
-    assert settings.effective_batching() == (cfg.BATCHING_ENABLED, settings.CONFIG_SOURCE)
+def test_hotwords_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(hotwords="foo bar Baz")
+    assert settings.effective_hotwords() == ("foo bar Baz", settings.SETTINGS_SOURCE)
 
 
-def test_mic_and_batching_do_not_clobber_each_other(settings_file) -> None:
-    settings.set_mic("Yeti Stereo Microphone")
-    settings.set_batching(True)
-    assert settings.effective_mic() == ("Yeti Stereo Microphone", settings.SETTINGS_SOURCE)
-    assert settings.effective_batching() == (True, settings.SETTINGS_SOURCE)
-    stored = json.loads(settings_file.read_text(encoding="utf-8"))
-    assert stored == {"mic": "Yeti Stereo Microphone", "batching": True}
+def test_a_blank_hotwords_value_in_the_file_is_ignored(settings_file) -> None:
+    import json
+
+    settings_file.write_text(json.dumps({"hotwords": "   "}), encoding="utf-8")
+    assert settings.effective_hotwords() == (cfg.HOTWORDS, settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_empty_hotwords(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(hotwords="   ")
+
+
+def test_clear_asr_override_with_no_keys_clears_hotwords_too(settings_file) -> None:
+    settings.set_asr_override(hotwords="foo bar")
+    assert settings.clear_asr_override()
+    assert settings.effective_hotwords() == (cfg.HOTWORDS, settings.CONFIG_SOURCE)
+
+
+def test_initial_prompt_for_matches_the_config_default_formula(settings_file) -> None:
+    """The formula settings.py owns must not have drifted from config.py's own copy --
+    see the comment on both about why it is duplicated rather than shared."""
+    assert settings.initial_prompt_for(cfg.HOTWORDS) == cfg.INITIAL_PROMPT
+
+
+def test_initial_prompt_for_reflects_an_overriding_hotwords_string() -> None:
+    assert settings.initial_prompt_for("Foo Bar") == "Термины проекта: Foo, Bar."
+
+
+def test_initial_prompt_for_is_pure_and_ignores_settings_json(settings_file) -> None:
+    """Not reading settings.json itself -- callers pass in whichever hotwords string
+    effective_hotwords() already resolved, so this cannot go stale independently."""
+    settings.set_asr_override(hotwords="Ignored")
+    assert settings.initial_prompt_for("Explicit") == "Термины проекта: Explicit."
+
+
+# ------------------------------------------------------------------ hotkeys
+def test_hotkey_rec_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
+
+
+def test_hotkey_mic_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+
+
+def test_hotkey_quit_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+
+
+def test_hotkey_review_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
+
+
+def test_hotkey_override_wins(settings_file) -> None:
+    assert settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K")
+    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+
+
+def test_an_unparseable_hotkey_in_the_file_is_ignored(settings_file) -> None:
+    """Falls back to the config.py default, the same way an invalid compute_type does --
+    not raised, since the file only ever held a preference."""
+    import json
+
+    settings_file.write_text(json.dumps({"hotkey_mic": "NotAKey"}), encoding="utf-8")
+    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+
+
+def test_a_blank_hotkey_in_the_file_is_ignored(settings_file) -> None:
+    import json
+
+    settings_file.write_text(json.dumps({"hotkey_quit": "   "}), encoding="utf-8")
+    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+
+
+def test_set_hotkeys_rejects_an_unparseable_chord(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_hotkeys(hotkey_rec="NotAKey")
+
+
+def test_set_hotkeys_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_hotkeys(hotkey_bogus="F9")
+
+
+def test_set_hotkeys_saves_several_keys_in_one_write(settings_file) -> None:
+    assert settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K", hotkey_quit="Ctrl+Alt+L")
+    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_quit() == ("Ctrl+Alt+L", settings.SETTINGS_SOURCE)
+
+
+def test_same_key_different_modifiers_is_accepted(settings_file) -> None:
+    """F8 and Ctrl+Alt+F8 legitimately coexist -- a chord on the same key as HOTKEY_REC
+    intentionally wins over dictation when its modifiers are held (see config.py's
+    comment on HOTKEY_REC/HOTKEY_MIC)."""
+    assert settings.set_hotkeys(hotkey_rec="F8", hotkey_mic="Ctrl+Alt+F8")
+    assert settings.effective_hotkey_rec() == ("F8", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+F8", settings.SETTINGS_SOURCE)
+
+
+def test_a_real_duplicate_chord_across_two_keys_is_rejected(settings_file) -> None:
+    """Compared as parsed Chord objects, not raw strings -- "Ctrl+Alt+M" and
+    "Alt+Ctrl+M" collide even though the spec text differs."""
+    with pytest.raises(ValueError):
+        settings.set_hotkeys(hotkey_mic="Ctrl+Alt+M", hotkey_quit="Alt+Ctrl+M")
+
+
+def test_a_duplicate_against_an_unchanged_default_is_also_rejected(settings_file) -> None:
+    """The check covers all four *resulting* effective hotkeys, not just the ones being
+    written in this call -- setting hotkey_mic to HOTKEY_QUIT's own (unchanged) default
+    must be caught too."""
+    with pytest.raises(ValueError):
+        settings.set_hotkeys(hotkey_mic=cfg.HOTKEY_QUIT)
+
+
+def test_set_hotkeys_with_nothing_changed_is_a_no_op(settings_file) -> None:
+    assert settings.set_hotkeys()
+
+
+def test_clear_hotkeys_goes_back_to_config(settings_file) -> None:
+    settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K")
+    assert settings.clear_hotkeys("hotkey_mic")
+    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+
+
+def test_clear_hotkeys_with_no_keys_clears_all_four(settings_file) -> None:
+    settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K", hotkey_quit="Ctrl+Alt+L")
+    assert settings.clear_hotkeys()
+    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+
+
+def test_clear_hotkeys_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.clear_hotkeys("hotkey_bogus")

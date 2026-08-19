@@ -128,13 +128,16 @@ def check_gpu(report: Report) -> None:
 
 # ------------------------------------------------------------------ 4. model
 def check_model(report: Report) -> None:
-    directory = Path(cfg.MODEL_DIR)
+    from . import settings
+
+    model_dir, source = settings.effective_model_dir()
+    directory = Path(model_dir)
     gaps = model.missing(directory)
     if gaps:
-        report.fail(f"model incomplete: {', '.join(gaps)} -- run `ptt setup` or "
-                    f"`ptt setup --model-only`")
+        report.fail(f"model incomplete: {', '.join(gaps)} (from {source}) -- run "
+                    f"`ptt setup` or `ptt setup --model-only`")
         return
-    report.ok(f"{directory} ({model.size_gb(directory):.2f} GB)")
+    report.ok(f"{directory} (from {source}) ({model.size_gb(directory):.2f} GB)")
 
 
 # ------------------------------------------------------------------ 5. inference
@@ -153,17 +156,19 @@ def check_inference(report: Report) -> None:
         return
     report.ok(f"loaded {engine.compute_type} (from {engine.compute_type_source}) "
               f"on {cfg.DEVICE} in {took:.1f} s")
-    report.ok(f"batching={engine.batching} (from {engine.batching_source})")
+    report.ok(f"batch_mode={engine.batch_mode!r} (from {engine.batch_mode_source})")
     started = time.monotonic()
     try:
         engine.warm_up()
     except Exception as exc:  # noqa: BLE001
         report.fail(f"decoding failed ({type(exc).__name__}: {exc}); "
                     f"CUBLAS_STATUS_NOT_SUPPORTED here usually means compute_type="
-                    f"{engine.compute_type!r} has no kernel on this GPU -- float16 is "
-                    f"the default that works everywhere tried so far (see CLAUDE.md, "
-                    f"'float16 is mandatory, int8 is broken'); `ptt doctor` reports "
-                    f"where the current value came from above")
+                    f"{engine.compute_type!r} (from {engine.compute_type_source}) has no "
+                    f"kernel on this GPU -- float16 is the default that works everywhere "
+                    f"tried so far (see CLAUDE.md, 'float16 is mandatory, int8 is "
+                    f"broken'); the chooser's \"Model\" tab changes it per machine, and "
+                    f"CTranslate2's own upstream fix for this (CTranslate2#1865/#1937) is "
+                    f"worth re-checking occasionally -- see BACKLOG item 9")
         return
     report.ok(f"decoded 0.3 s of silence in {time.monotonic() - started:.1f} s "
               f"-- the whole CUDA path works")
@@ -186,6 +191,11 @@ def check_microphone(report: Report) -> None:
         resolved = recorder.Recorder(
             mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER
         ).resolve_device()
+    except recorder.MicNotConfigured:
+        # Informational, not a failure: a fresh machine with nothing chosen yet is a
+        # legitimate first-run state now that there is no config.py default to fall
+        # back to. `ptt doctor`/`ptt setup` exit 0 on this, unlike a real mismatch below.
+        report.warn("microphone not configured yet -- Ctrl+Alt+M or `ptt mic` chooses one")
     except recorder.DeviceNotFound:
         names = "\n".join(f"             {d['name']}" for d in devices)
         # Worth spelling out: an HD Audio input endpoint disappears from the list

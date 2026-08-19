@@ -10,7 +10,7 @@ import winreg
 
 import pytest
 
-from pushtotalk import service
+from pushtotalk import cli, config as cfg, service
 from pushtotalk.cli import build_parser
 
 
@@ -33,6 +33,10 @@ def _handler_name(argv: list[str]) -> str:
         (["devices"], "_devices"),
         (["mic"], "_mic"),
         (["mic", "--reset"], "_mic"),
+        (["review"], "_review"),
+        (["fix"], "_fix"),
+        (["fix", "ptt_20260819_120000_1"], "_fix"),
+        (["fix", "--ok"], "_fix"),
         (["setup"], "_setup"),
         (["setup", "--add-to-path", "--autostart"], "_setup"),
         (["doctor"], "_doctor"),
@@ -54,6 +58,81 @@ def test_setup_defaults_are_all_off() -> None:
 def test_mic_defaults_to_opening_the_chooser_not_resetting() -> None:
     assert build_parser().parse_args(["mic"]).reset is False
     assert build_parser().parse_args(["mic", "--reset"]).reset is True
+
+
+def test_fix_defaults_are_newest_and_not_ok() -> None:
+    args = build_parser().parse_args(["fix"])
+    assert args.stamp is None
+    assert args.ok is False
+
+
+# ------------------------------------------------------------------ `ptt fix`
+@pytest.fixture
+def dataset_dir(tmp_path, monkeypatch):
+    """A scratch dataset/ directory -- `_fix` must never touch the real one."""
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    return tmp_path
+
+
+def _make_pair(data_dir, stem: str, text: str = "hello world") -> None:
+    (data_dir / f"{stem}.mp3").write_bytes(b"not really mp3")
+    (data_dir / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
+
+
+def test_fix_with_no_archive_at_all_is_reported_not_raised(dataset_dir) -> None:
+    args = build_parser().parse_args(["fix"])
+    assert cli._fix(args) == 1
+
+
+def test_fix_ok_marks_the_newest_entry_correct(dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_090000_1", text="first")
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="second, newest")
+    args = build_parser().parse_args(["fix", "--ok"])
+    assert cli._fix(args) == 0
+    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
+    assert fixed.read_text(encoding="utf-8") == "second, newest\n"
+    assert not (dataset_dir / "ptt_20260819_090000_1.fixed.txt").exists()
+
+
+def test_fix_ok_with_an_explicit_stamp(dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_090000_1", text="first")
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="second, newest")
+    args = build_parser().parse_args(["fix", "ptt_20260819_090000_1", "--ok"])
+    assert cli._fix(args) == 0
+    assert (dataset_dir / "ptt_20260819_090000_1.fixed.txt").read_text(
+        encoding="utf-8") == "first\n"
+
+
+def test_fix_an_unknown_stamp_is_reported_not_raised(dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    args = build_parser().parse_args(["fix", "does-not-exist", "--ok"])
+    assert cli._fix(args) == 1
+
+
+def test_fix_without_ok_seeds_fixed_txt_and_opens_it(dataset_dir, monkeypatch) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="needs a look")
+    opened = []
+    monkeypatch.setattr(cli.os, "startfile", lambda path: opened.append(path))
+    args = build_parser().parse_args(["fix"])
+    assert cli._fix(args) == 0
+    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
+    assert fixed.read_text(encoding="utf-8") == "needs a look\n"
+    assert opened == [str(fixed)]
+
+
+def test_fix_without_ok_opens_an_existing_fixed_txt_without_reseeding_it(
+    dataset_dir, monkeypatch,
+) -> None:
+    """A previous correction must never be clobbered by running `ptt fix` again."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
+    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
+    fixed.write_text("already corrected\n", encoding="utf-8")
+    opened = []
+    monkeypatch.setattr(cli.os, "startfile", lambda path: opened.append(path))
+    args = build_parser().parse_args(["fix"])
+    assert cli._fix(args) == 0
+    assert fixed.read_text(encoding="utf-8") == "already corrected\n"
+    assert opened == [str(fixed)]
 
 
 def test_bare_invocation_means_run() -> None:

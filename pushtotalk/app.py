@@ -19,6 +19,7 @@ import logging
 import logging.handlers
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -26,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import archive, asr, config as cfg, media, micui, paste, recorder, settings, text
+from . import archive, asr, config as cfg, media, micui, paste, recorder, service, settings, text
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
 from .osd import StatusWindow
@@ -35,10 +36,9 @@ from .tray import MenuItem, Tray
 log = logging.getLogger("pushtotalk")
 
 _MUTEX_NAME = "Local\\PushToTalk.SingleInstance"
-_ACTION_LIST_DEVICES = "list_devices"
-_ACTION_TEST_MODE = "test_mode"
 _ACTION_MIC_UI = "mic_ui"
 _ACTION_QUIT = "quit"
+_ACTION_REVIEW = "review"
 
 
 class _ProgressTicker:
@@ -149,6 +149,13 @@ class App:
         # settings.json wins over config.py; keeping the source around means the log and
         # the device report can say which file the current microphone came from.
         self._mic, self._mic_source = settings.effective_mic()
+        # The four hotkeys: read once here, at startup, same restart-only semantics as
+        # compute_type/model_dir -- there is no live teardown/reinstall of the keyboard
+        # hook, so a settings.json change only takes effect on the next restart.
+        self._hotkey_rec, _ = settings.effective_hotkey_rec()
+        self._hotkey_mic, _ = settings.effective_hotkey_mic()
+        self._hotkey_quit, _ = settings.effective_hotkey_quit()
+        self._hotkey_review, _ = settings.effective_hotkey_review()
         self._recorder = recorder.Recorder(self._mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER)
         self._media = media.MediaController(cfg.PAUSE_MEDIA_APPS)
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
@@ -163,7 +170,6 @@ class App:
         self._rec_started = 0.0
         self._target_hwnd = 0
         self._rec_seq = 0
-        self._test_mode = False  # show the text instead of pasting it
         # Wall-clock seconds of decode per second of *speech* (post-VAD, not raw
         # recording length -- a pause costs nothing to decode), updated after each
         # dictation this session -- what lets the OSD show a real progress bar instead
@@ -190,15 +196,12 @@ class App:
         self._tray = Tray(
             "PushToTalk — starting",
             [
-                MenuItem(f"Test mode ({cfg.HOTKEY_TEST_MODE})",
-                         lambda: self._actions.put(_ACTION_TEST_MODE),
-                         checked=lambda: self._test_mode),
-                MenuItem(f"Choose microphone ({cfg.HOTKEY_MIC})",
+                MenuItem(f"Settings ({self._hotkey_mic})",
                          lambda: self._actions.put(_ACTION_MIC_UI)),
-                MenuItem(f"List microphones ({cfg.HOTKEY_LIST_DEVICES})",
-                         lambda: self._actions.put(_ACTION_LIST_DEVICES)),
+                MenuItem(f"Review dataset ({self._hotkey_review})",
+                         lambda: self._actions.put(_ACTION_REVIEW)),
                 MenuItem("-", lambda: None),
-                MenuItem(f"Quit ({cfg.HOTKEY_QUIT})",
+                MenuItem(f"Quit ({self._hotkey_quit})",
                          lambda: self._actions.put(_ACTION_QUIT)),
             ],
             idle_icon=cfg.ICON_IDLE,
@@ -210,18 +213,17 @@ class App:
         threading.Thread(target=self._load_model, name="loader", daemon=True).start()
 
         listener = HookListener(
-            ptt_key=cfg.HOTKEY_REC,
+            ptt_key=self._hotkey_rec,
             commands={
-                cfg.HOTKEY_LIST_DEVICES: _ACTION_LIST_DEVICES,
-                cfg.HOTKEY_TEST_MODE: _ACTION_TEST_MODE,
-                cfg.HOTKEY_MIC: _ACTION_MIC_UI,
-                cfg.HOTKEY_QUIT: _ACTION_QUIT,
+                self._hotkey_mic: _ACTION_MIC_UI,
+                self._hotkey_quit: _ACTION_QUIT,
+                self._hotkey_review: _ACTION_REVIEW,
             },
             sink=self._enqueue,
         )
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
-        self._status(f"Loading the model — hold {cfg.HOTKEY_REC} to dictate", 2500)
-        self._tray_state(f"hold {cfg.HOTKEY_REC} to dictate")
+        self._status(f"Loading the model — hold {self._hotkey_rec} to dictate", 2500)
+        self._tray_state(f"hold {self._hotkey_rec} to dictate")
         try:
             with listener:
                 pump_messages()
@@ -247,9 +249,9 @@ class App:
                 took += self._engine.warm_up()
             self._model_ready.set()
             self._status(
-                f"Ready — hold {cfg.HOTKEY_REC} to dictate (model {took:.1f}s)", 3000
+                f"Ready — hold {self._hotkey_rec} to dictate (model {took:.1f}s)", 3000
             )
-            self._tray_state(f"hold {cfg.HOTKEY_REC} to dictate")
+            self._tray_state(f"hold {self._hotkey_rec} to dictate")
         except Exception as exc:
             log.exception("loading the model failed")
             self._status(f"Model failed to load: {exc}", 0, error=True)
@@ -274,10 +276,9 @@ class App:
         handlers = {
             HookListener.PTT_DOWN: self._start_recording,
             HookListener.PTT_UP: self._finish_recording,
-            _ACTION_LIST_DEVICES: self._list_devices,
             _ACTION_MIC_UI: self._choose_microphone,
-            _ACTION_TEST_MODE: self._toggle_test_mode,
             _ACTION_QUIT: self._quit,
+            _ACTION_REVIEW: self._open_review,
         }
         while True:
             action = self._actions.get()
@@ -342,7 +343,7 @@ class App:
         if audio.size == 0 or level < cfg.MIN_RMS:
             self._status(
                 f"No audio captured (rms {level:.5f}) from {self._mic} — "
-                f"{cfg.HOTKEY_MIC} opens the microphone chooser", 5000, error=True,
+                f"{self._hotkey_mic} opens the microphone chooser", 5000, error=True,
             )
             return
 
@@ -391,15 +392,6 @@ class App:
                  f"| asr {asr_ms / 1000:.1f}s")
         log.info("%s: %s", stats, clean)
 
-        # Test mode separates "did not recognise" from "did not paste": the text is
-        # shown rather than sent to whatever window happens to have focus.
-        if self._test_mode:
-            if self._osd is not None:
-                self._osd.hide()  # or "Transcribing ..." stays up behind the dialog
-            W.MessageBoxW(None, f"{clean}\n\n{stats}", "PushToTalk test mode",
-                          W.MB_ICONINFORMATION | W.MB_TOPMOST)
-            return
-
         outcome = paste.deliver(clean, self._target_hwnd)
         if outcome is paste.Outcome.OK:
             self._status(stats, 2500)
@@ -435,7 +427,9 @@ class App:
         Not on this one: the worker is the dictation thread, and running a window's
         render loop here would stop dictation working for as long as the window was up.
         """
-        if micui.open_in_thread(self._mic, self._apply_mic) is None:
+        if micui.open_in_thread(
+            self._mic, self._apply_mic, mic_source=self._mic_source
+        ) is None:
             self._status("The microphone window is already open", 2000)
 
     def _apply_mic(self, name: str) -> None:
@@ -446,43 +440,35 @@ class App:
         self._recorder.set_mic(name)
         self._status(f"Microphone: {name}", 3000)
 
-    # ------------------------------------------------------------------ commands
-    def _list_devices(self) -> None:
-        report = [recorder.describe_devices(), "",
-                  f"microphone = {self._mic!r} (from {self._mic_source})"]
-        try:
-            resolved = self._recorder.resolve_device()
-            report.append(
-                f"  -> resolves to [{resolved['index']}] {resolved['name']} "
-                f"({resolved['api']})"
-            )
-        except recorder.DeviceNotFound as exc:
-            report.append(f"  -> NO MATCH: {exc}")
-        report += ["", "Media sessions (SMTC), for PAUSE_MEDIA_APPS in config.py:", ""]
-        sessions = self._media_pool.submit(self._media.sessions).result(timeout=10)
-        if sessions:
-            report += [
-                f"  {s.app_id}\n       status={s.status} can_pause={s.can_pause}"
-                for s in sessions
-            ]
-        else:
-            report.append("  (none -- start a player and press the hotkey again)")
-
-        path = Path(cfg.LOG_DIR) / "devices.txt"
-        path.write_text("\n".join(report), encoding="utf-8")
-        os.startfile(path)  # noqa: S606 -- opening our own report in the default editor
-        self._status(f"Device list written to {path}", 2500)
-
-    def _toggle_test_mode(self) -> None:
-        self._test_mode = not self._test_mode
-        self._status(
-            "Test mode ON — text will be shown, not pasted" if self._test_mode
-            else "Test mode OFF — text will be pasted", 2500,
-        )
-
     def _quit(self) -> None:
         log.info("quit requested")
         W.PostThreadMessageW(self._main_thread_id, W.WM_QUIT, 0, 0)
+
+    # ------------------------------------------------------------------ dataset review
+    def _open_review(self) -> None:
+        """Launch `ptt review` as its own detached process.
+
+        Not in-process: Dear PyGui allows exactly one live context per process (see
+        micui.py's own docstring), and the settings window's chooser may already have one
+        open. review.py's `open_window()` was built to run standalone, with its own
+        module-level "already open" lock scoped to *that* process -- running it here would
+        risk two live DPG contexts at once, which has never been exercised and is not
+        something to find out about live. So this reuses exactly the way service.start()
+        launches the main app: `service.pythonw()` for the windowed interpreter, detached
+        and with no console, `-m pushtotalk review` so it goes through the same CLI
+        argparse entry a console would use.
+        """
+        try:
+            subprocess.Popen(
+                [str(service.pythonw()), "-m", "pushtotalk", "review"],
+                cwd=str(service.PROJECT_ROOT),
+                creationflags=service.DETACHED_PROCESS | service.CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True,
+            )
+        except Exception as exc:
+            log.exception("could not launch the review window")
+            self._status(f"Could not open the review window: {exc}", 5000, error=True)
 
 
 def main() -> int:

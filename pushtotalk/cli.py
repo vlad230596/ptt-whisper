@@ -9,7 +9,9 @@ already running, or to the autostart entry. Kept free of heavy imports -- `statu
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from pathlib import Path
 
 from . import __version__
 
@@ -103,31 +105,45 @@ def _doctor(_args: argparse.Namespace) -> int:
 
 
 def _devices(_args: argparse.Namespace) -> int:
-    """Available without a running instance, unlike the Ctrl+Alt+F8 hotkey."""
+    """Available without a running instance, unlike the microphone chooser."""
     from . import config as cfg
-    from . import recorder, settings
+    from . import media, recorder, settings
 
     print(recorder.describe_devices())
     mic, source = settings.effective_mic()
     print(f"\nmicrophone = {mic!r} (from {source})")
-    if source == settings.SETTINGS_SOURCE:
-        print(f"  config.py default is {cfg.MIC!r}; `ptt mic` changes the choice")
+    default = getattr(cfg, "MIC", None)
+    if source == settings.SETTINGS_SOURCE and default:
+        print(f"  config.py default is {default!r}; `ptt mic` changes the choice")
     compute_type, ct_source = settings.effective_compute_type()
     print(f"compute_type = {compute_type!r} (from {ct_source})")
     if ct_source == settings.SETTINGS_SOURCE:
         print(f"  config.py default is {cfg.COMPUTE_TYPE!r}")
-    batching, batching_source = settings.effective_batching()
-    print(f"batching = {batching!r} (from {batching_source})")
-    if batching_source == settings.SETTINGS_SOURCE:
-        print(f"  config.py default is {cfg.BATCHING_ENABLED!r}")
+    batch_mode, batch_mode_source = settings.effective_batch_mode()
+    print(f"batch_mode = {batch_mode!r} (from {batch_mode_source})")
+    if batch_mode_source == settings.SETTINGS_SOURCE:
+        print(f"  config.py default is {cfg.BATCH_MODE!r}")
+    exit_code = 0
     try:
         resolved = recorder.Recorder(mic, cfg.SAMPLE_RATE,
                                      cfg.HOST_API_ORDER).resolve_device()
+        print(f"  -> resolves to [{resolved['index']}] {resolved['name']} "
+              f"({resolved['api']})")
+    except recorder.MicNotConfigured as exc:
+        # Informational, not an error: exit 0, same distinction doctor makes.
+        print(f"  -> {exc}")
     except recorder.DeviceNotFound as exc:
         print(f"  -> NO MATCH: {exc}")
-        return 1
-    print(f"  -> resolves to [{resolved['index']}] {resolved['name']} ({resolved['api']})")
-    return 0
+        exit_code = 1
+
+    print("\nMedia sessions (SMTC), for PAUSE_MEDIA_APPS in config.py:\n")
+    sessions = media.MediaController().sessions()
+    if sessions:
+        for s in sessions:
+            print(f"  {s.app_id}\n       status={s.status} can_pause={s.can_pause}")
+    else:
+        print("  (none -- start a player and run this again)")
+    return exit_code
 
 
 def _mic(args: argparse.Namespace) -> int:
@@ -145,16 +161,67 @@ def _mic(args: argparse.Namespace) -> int:
         print(f"microphone = {mic!r} (from {source})")
         return 0
 
-    mic, _source = settings.effective_mic()
+    mic, mic_source = settings.effective_mic()
 
     def apply(name: str) -> None:
         if not settings.set_mic(name):
             raise RuntimeError(f"could not write {settings.path()}")
         print(f"microphone = {name!r} (saved to {settings.path()})")
 
-    if not micui.open_window(mic, apply):
+    if not micui.open_window(mic, apply, mic_source=mic_source):
         print("a microphone chooser is already open")
         return 1
+    return 0
+
+
+def _review(_args: argparse.Namespace) -> int:
+    """The dataset review window, standalone: no model, no CUDA up front -- review.py
+    only constructs an Engine when "Re-run" is actually clicked."""
+    from . import review
+
+    if not review.open_window():
+        print("a review window is already open")
+        return 1
+    return 0
+
+
+def _fix(args: argparse.Namespace) -> int:
+    """Record a verdict on an archived dictation -- the CLI half of BACKLOG.md item 6's
+    `.fixed.txt` scheme, meant to be used in the ten seconds after a bad (or a good)
+    paste, not in a review session later.
+
+    `os.startfile` launches the default editor and returns immediately: it cannot itself
+    turn a save into a `.fixed.txt`, so opening `<stamp>.txt` and hoping the owner
+    remembers to "Save As" `<stamp>.fixed.txt` would be optimistic. Instead, when there
+    is no `.fixed.txt` yet, one is seeded from `<stamp>.txt` (via the same
+    `archive.confirm_correct` the review window's "Mark correct as-is" button uses) and
+    *that* file is opened -- so an ordinary Ctrl+S in whatever editor comes up records
+    the correction. An existing `.fixed.txt` is opened as-is rather than reseeded, so a
+    previous correction is never clobbered by running this again.
+    """
+    from . import archive, config as cfg
+
+    entries = archive.list_entries(Path(cfg.DATA_DIR))
+    if not entries:
+        print(f"no archived dictations in {cfg.DATA_DIR}")
+        return 1
+
+    if args.stamp:
+        entry = next((e for e in entries if e.stem == args.stamp), None)
+        if entry is None:
+            print(f"no archived dictation named {args.stamp!r} in {cfg.DATA_DIR}")
+            return 1
+    else:
+        entry = entries[0]  # newest -- list_entries() is sorted newest-first
+
+    if args.ok:
+        fixed = archive.confirm_correct(entry)
+        print(f"marked correct: {fixed}")
+        return 0
+
+    fixed = entry.fixed_txt if entry.fixed_txt is not None else archive.confirm_correct(entry)
+    os.startfile(str(fixed))  # type: ignore[attr-defined]  # Windows-only, by design
+    print(f"opened {fixed} for editing -- save it to record the correction")
     return 0
 
 
@@ -198,6 +265,20 @@ def build_parser() -> argparse.ArgumentParser:
     mic.add_argument("--reset", action="store_true",
                      help="forget the choice and go back to MIC in config.py")
     mic.set_defaults(handler=_mic)
+
+    sub.add_parser(
+        "review", help="browse, replay and correct the dataset/ archive"
+    ).set_defaults(handler=_review)
+
+    fix = sub.add_parser(
+        "fix", help="record a verdict on an archived dictation (.fixed.txt)"
+    )
+    fix.add_argument("stamp", nargs="?", default=None,
+                     help="which recording, e.g. ptt_20260819_120000_1 "
+                          "(default: the most recent)")
+    fix.add_argument("--ok", action="store_true",
+                     help="mark it correct as-is, without opening an editor")
+    fix.set_defaults(handler=_fix)
 
     # First run on a new machine. `deploy/Setup.ps1` calls this once uv and the venv
     # exist; everything it does is re-runnable, so it is also the repair command.

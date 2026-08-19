@@ -5,24 +5,50 @@ config.py is still the file you edit by hand, and it still holds the default for
 tunable. What it cannot be is the destination of a *runtime* choice: picking a
 microphone from a list and then having to open Python to make the choice stick is not a
 setting flow, and a program that rewrites its own source is worse than a program with
-two settings files. So `settings.json` holds the handful of values that are properties of
-*this machine* rather than of the project -- the microphone, the recognition
-`compute_type` (2026-08-16, for a machine whose GPU does not share the RTX 5080's int8
-limitation), and `batching` (2026-08-17, for a machine that measures a real speed win
-from it -- see BACKLOG item 9 for why it defaults off) -- and overrides the matching
-name in config.py.
+two settings files. So `settings.json` holds the handful of values the app changes about
+itself, and overrides the matching name in config.py.
+
+Eleven keys live here now, not one: `mic`, six ASR settings that are genuinely
+per-machine because they depend on the GPU installed, or are worth trying out live
+before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
+`batch_above_sec`, `batch_size`, `hotwords` -- and four hotkey overrides, `hotkey_rec`,
+`hotkey_mic`, `hotkey_quit`, `hotkey_review`. `float16` is mandatory on this machine's
+RTX 5080 (sm_120 has no int8 kernels -- see config.py), but a different GPU may support
+int8 just fine, and hand-editing Python to change it on a second machine is exactly the
+friction this file already removes for the microphone. `batch_mode` exists because a
+huge `batch_above_sec` was being used as a hack to force pure sequential decoding on a
+second machine -- a magic number is not a real setting, so `batch_mode` says
+"sequential"/"batched"/"adaptive" outright. `hotwords` exists so the review window
+(`ptt review`) can change the project vocabulary and re-transcribe a recording
+immediately, to see whether a tweak actually helps, without restarting the whole app --
+see `initial_prompt_for()` below for the other half of that: the prompt has to be
+recomputed from whichever hotwords are in effect, not read from a module-level constant
+computed once at import. Restart semantics differ by key, because the resident model is
+built once at startup and there is no reload path: changing `compute_type` or
+`model_dir` needs a restart to take effect, same as editing config.py directly would;
+`batch_mode`, `batch_above_sec`, `batch_size` and `hotwords` are read fresh on every
+transcription, so they apply to the very next dictation. The four `hotkey_*` keys are a
+third restart tier of their own: `app.py` reads them once at startup to build the
+keyboard hook and the tray menu, so a change here needs a restart same as
+`compute_type`/`model_dir` do, but for a different reason -- there is no live
+teardown/reinstall of `WH_KEYBOARD_LL` (that is real, separate work, tracked in
+BACKLOG.md), not because the model is resident.
 
 Two rules make the split debuggable rather than confusing:
 
-* `effective_mic()`, `effective_compute_type()` and `effective_batching()` each return
-  the value *and* where it came from, and app.py logs that at startup while
-  `ptt devices` and `ptt doctor` print it. "Why is it recording from the wrong device" or
-  "why is it running int8 on the RTX 5080" is then one line in the log instead of a guess
-  between two files.
+* every `effective_*()` accessor returns the value *and* where it came from, and app.py
+  logs the microphone one at startup while `ptt devices` prints it. "Why is it recording
+  from the wrong device" is then one line in the log instead of a guess between two
+  files.
 * nothing here raises. A settings.json that is missing, empty, truncated by a power cut
   or hand-edited into invalid JSON degrades to the config.py default and says so in the
   log. Dictation must not become unstartable because of a file that only exists to hold
   a preference.
+
+There is no config.py default for the microphone any more (see config.py for why); a
+fresh machine with nothing in settings.json and nothing in config.py gets `(None,
+UNCONFIGURED_SOURCE)` rather than a device name that belongs to someone else's machine.
+Callers must be ready for `None`.
 
 Writes go through a temporary file and `os.replace`, so an interrupted save leaves the
 previous settings intact rather than a half-written file that then fails to parse.
@@ -38,11 +64,37 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
+from . import hotkeys as hk
 
 log = logging.getLogger(__name__)
 
 CONFIG_SOURCE = "config.py"
 SETTINGS_SOURCE = "settings.json"
+UNCONFIGURED_SOURCE = "unconfigured"
+
+# CTranslate2's own set -- see the "float16 is mandatory" decision in CLAUDE.md for why
+# the default here is float16 and not one of the others.
+VALID_COMPUTE_TYPES = ("float16", "float32", "int8", "int8_float16", "int8_float32")
+
+# The three values transcribe() understands -- see BATCH_MODE in config.py for what
+# each one does.
+VALID_BATCH_MODES = ("adaptive", "sequential", "batched")
+
+_ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
+            "hotwords")
+
+# Parallel to _ASR_KEYS but kept separate on purpose: hotkeys are not an ASR setting,
+# they are read once at startup rather than fresh per transcription, and their
+# validation (parse_chord + the cross-key duplicate check) has nothing to do with the
+# ASR one. Folding them into set_asr_override would blur a distinction that matters --
+# see the module docstring.
+_HOTKEY_KEYS = ("hotkey_rec", "hotkey_mic", "hotkey_quit", "hotkey_review")
+_HOTKEY_CFG_NAMES = {
+    "hotkey_rec": "HOTKEY_REC",
+    "hotkey_mic": "HOTKEY_MIC",
+    "hotkey_quit": "HOTKEY_QUIT",
+    "hotkey_review": "HOTKEY_REVIEW",
+}
 
 
 def path(override: str | Path | None = None) -> Path:
@@ -102,20 +154,44 @@ def save(values: dict[str, Any], override: str | Path | None = None) -> bool:
     return True
 
 
+def _clear_keys(keys: tuple[str, ...], override: str | Path | None = None) -> bool:
+    values = load(override)
+    if not any(key in values for key in keys):
+        return True
+    for key in keys:
+        values.pop(key, None)
+    file = path(override)
+    try:
+        file.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8")
+    except OSError as exc:
+        log.error("could not write %s (%s)", file, exc)
+        return False
+    return True
+
+
 # ------------------------------------------------------------------ microphone
-def effective_mic(override: str | Path | None = None) -> tuple[str, str]:
-    """(device name, which file it came from).
+def effective_mic(override: str | Path | None = None) -> tuple[str | None, str]:
+    """(device name, which file it came from) -- name is None if nothing is configured.
 
     A blank or non-string value in the settings file is treated as "not set" rather
     than as "match every device": an empty MIC would resolve to the first input in the
     list, which is exactly the silent wrong-device failure this is meant to prevent.
+
+    There is deliberately no config.py default any more: a device name baked into the
+    source belongs to whichever machine wrote it, which is exactly the friction this
+    file exists to remove. A fresh machine with no choice made yet is `UNCONFIGURED_SOURCE`,
+    a legitimate first-run state rather than an error.
     """
     chosen = load(override).get("mic")
     if isinstance(chosen, str) and chosen.strip():
         return chosen.strip(), SETTINGS_SOURCE
     if chosen is not None:
         log.warning("ignoring mic=%r in %s: not a non-empty string", chosen, path(override))
-    return cfg.MIC, CONFIG_SOURCE
+    default = getattr(cfg, "MIC", None)
+    if isinstance(default, str) and default.strip():
+        return default, CONFIG_SOURCE
+    return None, UNCONFIGURED_SOURCE
 
 
 def set_mic(name: str, override: str | Path | None = None) -> bool:
@@ -126,98 +202,249 @@ def set_mic(name: str, override: str | Path | None = None) -> bool:
 
 
 def clear_mic(override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says."""
-    values = load(override)
-    if "mic" not in values:
-        return True
-    del values["mic"]
-    file = path(override)
-    try:
-        file.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-    except OSError as exc:
-        log.error("could not write %s (%s)", file, exc)
-        return False
-    return True
+    """Go back to whatever config.py says (or "unconfigured" if it says nothing)."""
+    return _clear_keys(("mic",), override)
 
 
-# ------------------------------------------------------------------ compute type
+# ------------------------------------------------------------------ ASR settings
+def _effective_str(
+    key: str, cfg_name: str, *,
+    valid: tuple[str, ...] | None = None, override: str | Path | None = None,
+) -> tuple[str, str]:
+    value = load(override).get(key)
+    if isinstance(value, str) and value.strip():
+        candidate = value.strip()
+        if valid is None or candidate in valid:
+            return candidate, SETTINGS_SOURCE
+        log.warning("ignoring %s=%r in %s: not one of %s",
+                    key, value, path(override), ", ".join(valid))
+    elif value is not None:
+        log.warning("ignoring %s=%r in %s: not a non-empty string",
+                    key, value, path(override))
+    return getattr(cfg, cfg_name), CONFIG_SOURCE
+
+
+def _effective_positive_number(
+    key: str, cfg_name: str, *, integer: bool, override: str | Path | None = None,
+) -> tuple[float, str]:
+    value = load(override).get(key)
+    # bool is a subclass of int in Python, and json.dumps({"batch_size": true}) is a
+    # value someone could plausibly hand-write, so it is rejected rather than treated
+    # as 1 or 0.
+    valid_type = int if integer else (int, float)
+    if not isinstance(value, bool) and isinstance(value, valid_type) and value > 0:
+        return value, SETTINGS_SOURCE
+    if value is not None:
+        log.warning("ignoring %s=%r in %s: not a positive %s",
+                    key, value, path(override), "integer" if integer else "number")
+    return getattr(cfg, cfg_name), CONFIG_SOURCE
+
+
 def effective_compute_type(override: str | Path | None = None) -> tuple[str, str]:
-    """(compute type, which file it came from).
+    return _effective_str("compute_type", "COMPUTE_TYPE",
+                          valid=VALID_COMPUTE_TYPES, override=override)
 
-    Same shape and the same reasons as `effective_mic()`: `COMPUTE_TYPE = "float16"` in
-    config.py is a hardware fact on the reference RTX 5080 (see CLAUDE.md), not a
-    universal one -- a machine whose GPU has real int8 support can override it here
-    instead of hand-editing config.py, and a blank or non-string value is treated as
-    "not set" rather than passed to WhisperModel, which would fail late inside
-    CTranslate2 instead of here.
+
+def effective_model_dir(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_str("model_dir", "MODEL_DIR", override=override)
+
+
+def effective_batch_mode(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_str("batch_mode", "BATCH_MODE",
+                          valid=VALID_BATCH_MODES, override=override)
+
+
+def effective_batch_above_sec(override: str | Path | None = None) -> tuple[float, str]:
+    return _effective_positive_number("batch_above_sec", "BATCH_ABOVE_SEC",
+                                      integer=False, override=override)
+
+
+def effective_batch_size(override: str | Path | None = None) -> tuple[int, str]:
+    return _effective_positive_number("batch_size", "BATCH_SIZE",
+                                      integer=True, override=override)
+
+
+def effective_hotwords(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_str("hotwords", "HOTWORDS", override=override)
+
+
+def initial_prompt_for(hotwords: str) -> str:
+    """The `initial_prompt` formula: the same terms, comma-joined, with the framing that
+    teaches the model to spell them the way they are written.
+
+    Deliberately a pure function of `hotwords` and nothing else -- `INITIAL_PROMPT` in
+    config.py used to be a module-level constant computed once from `HOTWORDS` at import
+    time, which is exactly what made a `hotwords` override in settings.json silently
+    inert: the prompt never got recomputed. asr.py now calls this with whatever
+    `effective_hotwords()` returns, on every transcription, so a hotwords change applies
+    to the very next one.
+
+    Not imported into config.py to compute *its* `INITIAL_PROMPT`: config.py has no
+    dependency on settings.py today, and this module already imports config.py, so that
+    would be a circular import. config.py keeps its own copy of this one-line formula
+    instead -- duplicating an expression this small costs less than the alternative.
     """
-    chosen = load(override).get("compute_type")
-    if isinstance(chosen, str) and chosen.strip():
-        return chosen.strip(), SETTINGS_SOURCE
-    if chosen is not None:
-        log.warning("ignoring compute_type=%r in %s: not a non-empty string",
-                    chosen, path(override))
-    return cfg.COMPUTE_TYPE, CONFIG_SOURCE
+    return "Термины проекта: " + ", ".join(hotwords.split()) + "."
 
 
-def set_compute_type(value: str, override: str | Path | None = None) -> bool:
-    value = value.strip()
-    if not value:
-        raise ValueError("the compute type must not be empty")
-    return save({"compute_type": value}, override)
+def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save whichever of compute_type/model_dir/batch_mode/batch_above_sec/
+    batch_size/hotwords are passed, in one write.
 
-
-def clear_compute_type(override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says."""
-    values = load(override)
-    if "compute_type" not in values:
-        return True
-    del values["compute_type"]
-    file = path(override)
-    try:
-        file.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-    except OSError as exc:
-        log.error("could not write %s (%s)", file, exc)
-        return False
-    return True
-
-
-# ------------------------------------------------------------------ batching
-def effective_batching(override: str | Path | None = None) -> tuple[bool, str]:
-    """(batching enabled, which file it came from).
-
-    Same shape and the same reasons as `effective_compute_type()`: `BATCHING_ENABLED =
-    False` in config.py is the default measured on one machine (see BACKLOG item 9), not
-    a universal answer -- a machine that measures a real speed win from batching can
-    override it here instead of hand-editing config.py. Anything other than an actual
-    bool (a string "true", a number) is treated as "not set" rather than coerced, since a
-    coerced typo would silently flip decoding behaviour.
+    Unknown keys are a programming error, not a user one, so they raise rather than
+    being silently dropped like an invalid *value* is elsewhere in this module.
     """
-    chosen = load(override).get("batching")
-    if isinstance(chosen, bool):
-        return chosen, SETTINGS_SOURCE
-    if chosen is not None:
-        log.warning("ignoring batching=%r in %s: not a bool", chosen, path(override))
-    return cfg.BATCHING_ENABLED, CONFIG_SOURCE
-
-
-def set_batching(value: bool, override: str | Path | None = None) -> bool:
-    return save({"batching": bool(value)}, override)
-
-
-def clear_batching(override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says."""
-    values = load(override)
-    if "batching" not in values:
+    unknown = set(kwargs) - set(_ASR_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json ASR key: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    if "compute_type" in kwargs:
+        compute_type = str(kwargs["compute_type"]).strip()
+        if compute_type not in VALID_COMPUTE_TYPES:
+            raise ValueError(
+                f"compute_type must be one of {', '.join(VALID_COMPUTE_TYPES)}, "
+                f"not {kwargs['compute_type']!r}"
+            )
+        values["compute_type"] = compute_type
+    if "model_dir" in kwargs:
+        model_dir = str(kwargs["model_dir"]).strip()
+        if not model_dir:
+            raise ValueError("model_dir must not be empty")
+        values["model_dir"] = model_dir
+    if "batch_mode" in kwargs:
+        batch_mode = str(kwargs["batch_mode"]).strip()
+        if batch_mode not in VALID_BATCH_MODES:
+            raise ValueError(
+                f"batch_mode must be one of {', '.join(VALID_BATCH_MODES)}, "
+                f"not {kwargs['batch_mode']!r}"
+            )
+        values["batch_mode"] = batch_mode
+    if "batch_above_sec" in kwargs:
+        batch_above_sec = kwargs["batch_above_sec"]
+        if isinstance(batch_above_sec, bool) or not isinstance(batch_above_sec, (int, float)) \
+                or batch_above_sec <= 0:
+            raise ValueError("batch_above_sec must be a positive number")
+        values["batch_above_sec"] = batch_above_sec
+    if "batch_size" in kwargs:
+        batch_size = kwargs["batch_size"]
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer")
+        values["batch_size"] = batch_size
+    if "hotwords" in kwargs:
+        hotwords = str(kwargs["hotwords"]).strip()
+        if not hotwords:
+            raise ValueError("hotwords must not be empty")
+        values["hotwords"] = hotwords
+    if not values:
         return True
-    del values["batching"]
-    file = path(override)
-    try:
-        file.write_text(json.dumps(values, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8")
-    except OSError as exc:
-        log.error("could not write %s (%s)", file, exc)
-        return False
-    return True
+    return save(values, override)
+
+
+def clear_asr_override(*keys: str, override: str | Path | None = None) -> bool:
+    """Go back to whatever config.py says for the given ASR keys (all six if none given)."""
+    unknown = set(keys) - set(_ASR_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json ASR key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _ASR_KEYS, override)
+
+
+# ------------------------------------------------------------------ hotkeys
+def _effective_hotkey(key: str, cfg_name: str,
+                      override: str | Path | None = None) -> tuple[str, str]:
+    """Same shape as `_effective_str`, but "valid" here means "parses as a chord" rather
+    than "is one of a fixed list" -- there is no closed set of hotkey specs the way there
+    is for compute_type or batch_mode."""
+    value = load(override).get(key)
+    if isinstance(value, str) and value.strip():
+        candidate = value.strip()
+        try:
+            hk.parse_chord(candidate)
+        except ValueError as exc:
+            log.warning("ignoring %s=%r in %s: %s", key, value, path(override), exc)
+        else:
+            return candidate, SETTINGS_SOURCE
+    elif value is not None:
+        log.warning("ignoring %s=%r in %s: not a non-empty string",
+                    key, value, path(override))
+    return getattr(cfg, cfg_name), CONFIG_SOURCE
+
+
+def effective_hotkey_rec(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_rec", "HOTKEY_REC", override)
+
+
+def effective_hotkey_mic(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_mic", "HOTKEY_MIC", override)
+
+
+def effective_hotkey_quit(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_quit", "HOTKEY_QUIT", override)
+
+
+def effective_hotkey_review(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_review", "HOTKEY_REVIEW", override)
+
+
+def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save whichever of hotkey_rec/hotkey_mic/hotkey_quit/hotkey_review are
+    passed, in one write. View-and-restart only: nothing here touches the live keyboard
+    hook, which app.py builds once at startup from these same four `effective_hotkey_*()`
+    accessors -- see the module docstring and CLAUDE.md for why live re-registration is
+    separate, open work.
+
+    Each provided spec must parse via `hotkeys.parse_chord`, exactly like an invalid
+    compute_type is rejected in `set_asr_override`. On top of that, the four *resulting*
+    effective hotkeys (the ones being changed here, plus whichever of the other three are
+    not) must not collide: two chords are compared as parsed `Chord` objects, not as raw
+    strings, so "Ctrl+Alt+M" and "Alt+Ctrl+M" collide (same Chord) while "F8" and
+    "Ctrl+Alt+F8" do not (HOTKEY_REC's own documented exception -- a chord on the same key
+    as HOTKEY_REC intentionally wins over dictation when its modifiers are held).
+    """
+    unknown = set(kwargs) - set(_HOTKEY_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json hotkey key: {', '.join(sorted(unknown))}")
+
+    accessors = {
+        "hotkey_rec": effective_hotkey_rec,
+        "hotkey_mic": effective_hotkey_mic,
+        "hotkey_quit": effective_hotkey_quit,
+        "hotkey_review": effective_hotkey_review,
+    }
+
+    values: dict[str, Any] = {}
+    resulting_chords: dict[str, hk.Chord] = {}
+    for key in _HOTKEY_KEYS:
+        if key in kwargs:
+            spec = str(kwargs[key]).strip()
+            if not spec:
+                raise ValueError(f"{key} must not be empty")
+            try:
+                chord = hk.parse_chord(spec)
+            except ValueError as exc:
+                raise ValueError(f"{key}: {exc}") from exc
+            values[key] = spec
+            resulting_chords[key] = chord
+        else:
+            current, _source = accessors[key](override)
+            resulting_chords[key] = hk.parse_chord(current)
+
+    seen: dict[hk.Chord, str] = {}
+    for key in _HOTKEY_KEYS:
+        chord = resulting_chords[key]
+        clash = seen.get(chord)
+        if clash is not None:
+            raise ValueError(f"{key} and {clash} would both be bound to the same chord")
+        seen[chord] = key
+
+    if not values:
+        return True
+    return save(values, override)
+
+
+def clear_hotkeys(*keys: str, override: str | Path | None = None) -> bool:
+    """Go back to whatever config.py says for the given hotkey keys (all four if none
+    given)."""
+    unknown = set(keys) - set(_HOTKEY_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json hotkey key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _HOTKEY_KEYS, override)
