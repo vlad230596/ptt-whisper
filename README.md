@@ -54,17 +54,20 @@ Two things the installer cannot do for you, in the order you will hit them:
    ptt start            # in any shell opened afterwards
    ```
 
-2. **The microphone default belongs to someone else's machine.** `MIC` in `config.py` is
-   the developer's device name, so on your machine setup ends with a `[FAIL]` on the
-   microphone check and a list of what it found instead. That is expected on a first run,
-   and it is one command to fix:
+2. **Nothing is listening yet — there is no built-in default microphone.** `config.py`
+   ships with no `MIC` at all, on purpose: a device name baked into the source would
+   belong to whichever machine wrote it. So on a fresh machine setup ends with a
+   `[warn]` on the microphone check rather than a device name that is not yours, and it
+   is one command to fix:
 
    ```powershell
    .\ptt mic            # pick from a list, with a live level meter
    ```
 
    The choice is written to `settings.json` and takes effect immediately — no restart, and
-   nothing to edit in Python.
+   nothing to edit in Python. The same window's "ASR (this machine)" section is where a
+   second machine with a different GPU changes `compute_type` or the model location; see
+   [Choosing the microphone](#choosing-the-microphone).
 
 Then hold **F8**, say something, release. If nothing happens, `ptt doctor` prints what it
 found at every step rather than a verdict.
@@ -115,7 +118,10 @@ billing.
 
 Pure Python. No pywin32, no AutoHotkey, no external processes at run time, no service.
 Developed against an RTX 5080 (Blackwell, sm_120), where `float16` is mandatory —
-CTranslate2 has no sm_120 IMMA kernels, so `int8` fails outright.
+CTranslate2 has no sm_120 IMMA kernels, so `int8` fails outright. That is a fact about
+this GPU, not a universal one, so `compute_type` (with `model_dir` and the batching
+pair) is a per-machine override in `settings.json` now — see [Choosing the
+microphone](#choosing-the-microphone).
 
 ## Features
 
@@ -136,18 +142,24 @@ CTranslate2 has no sm_120 IMMA kernels, so `int8` fails outright.
   through SMTC, the channel the hardware media keys use, so it reaches the actual player
   instead of broadcasting a blind play/pause keystroke, and it *pauses* rather than muting
   — nothing plays on unheard. On by default (`PAUSE_MEDIA`); `PAUSE_MEDIA_APPS` narrows it
-  to chosen players, and **Ctrl+Alt+F8** dumps the live session list with the ids to put
+  to chosen players, and **`ptt devices`** prints the live session list with the ids to put
   in it.
-- **A microphone chooser with a live level meter** (Ctrl+Alt+M), one entry per physical
-  jack rather than one per host API, saying which devices are silent, clipping, or refuse
-  to open at all. The choice takes effect without a restart.
+- **A settings window** (Ctrl+Alt+M, or the tray menu's "Settings"), with a "Microphone"
+  tab — one entry per physical jack rather than one per host API, saying which devices
+  are silent, clipping, or refuse to open at all, and taking effect without a restart —
+  plus "Model" and "Hotkeys" tabs (see below).
 - **Self-installing**: `ptt setup` fetches the model, generates icons, wires up PATH and
   autostart; `ptt doctor` checks every step a fresh machine can fail.
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
   dictating into elevated windows without a UAC prompt at every login.
 - **Every utterance archived** as an `.mp3` + `.txt` pair, which is the raw material for
   extending the vocabulary from your own misses.
-- **150 tests**, including ones that build a real window and inject real keystrokes into
+- **A review window (`ptt review`, or Ctrl+Alt+R / the tray menu's "Review dataset")**
+  over that archive: search it, replay a recording, correct or confirm its transcription,
+  edit `HOTWORDS` and re-transcribe the same recording immediately to see whether the
+  change actually helped — no restart. `ptt fix` is the console equivalent for the ten
+  seconds right after a bad paste.
+- **329 tests**, including ones that build a real window and inject real keystrokes into
   it, so focus handling and Ctrl+V are covered rather than assumed.
 
 ## Running it
@@ -162,8 +174,11 @@ ptt autostart on             # start with Windows, per user, no admin
 ptt autostart on --elevated  # ...with full privileges, via a logon task (needs admin once)
 ptt autostart off
 ptt mic                      # choose the microphone, with a live level meter
-ptt mic --reset              # forget the choice, go back to MIC in config.py
-ptt devices                  # list microphones and resolve the chosen one
+ptt mic --reset              # forget the choice, go back to config.py's default (if any)
+ptt devices                  # list microphones (+ media sessions) and resolve the chosen one
+ptt review                   # browse dataset/, replay audio, correct it, tweak HOTWORDS and re-run
+ptt fix                      # mark the most recent dictation correct, or open it to correct
+ptt fix --ok                 # mark it correct as-is, no editor
 ptt run                      # foreground, logs on the console
 ```
 
@@ -208,10 +223,17 @@ the tray menu always work, since those come from your own input.
 | Hotkey | What it does |
 | --- | --- |
 | **F8** (hold) | Record; release to transcribe and paste |
-| **Ctrl+Alt+M** | Choose the microphone, watching a live level meter |
-| **Ctrl+Alt+F8** | Write the microphone and media-session list to `logs/devices.txt` and open it |
-| **Ctrl+Alt+T** | Test mode: show the recognised text in a dialog instead of pasting it |
+| **Ctrl+Alt+M** | Open the settings window (microphone, model, hotkeys) |
+| **Ctrl+Alt+R** | Open the dataset review window (`ptt review`, as its own process) |
 | **Ctrl+Alt+Q** | Quit (also in the tray icon's menu) |
+
+The tray menu has grown past "choose a microphone" — it now says **Settings** for
+Ctrl+Alt+M, since that window also has "Model" and "Hotkeys" tabs, and a matching
+**Review dataset** item for Ctrl+Alt+R.
+
+`ptt devices` replaces the old device-list/media-session hotkey, and there is no test
+mode any more -- both were console-era debugging aids the chooser and the `dataset/`
+archive now cover better.
 
 Everything tunable is in [`pushtotalk/config.py`](pushtotalk/config.py) — microphone,
 hotkeys, project vocabulary, the hallucination filter, timings, and which media players
@@ -219,17 +241,25 @@ get paused while you dictate. The comments there record what was measured, not j
 was chosen; read them before changing a number.
 
 > [!IMPORTANT]
-> **Editing Python to change a setting is temporary, and so is `F8`.** The vocabulary, the
-> key bindings and the rest belong in a settings file that can be edited — and, for
-> hotwords, switched per project — without touching the source; `config.py` holding them
-> is a stage this project has not moved past yet, and `settings.json` (the microphone) is
-> so far the only thing that has. Item 5 in [BACKLOG.md](BACKLOG.md) is that work.
+> **Editing Python to change a setting is temporary, and so is `F8`.** The key bindings and
+> the rest belong in a settings file that can be edited without touching the source;
+> `config.py` holding them is a stage this project has not moved past yet. `settings.json`
+> already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
+> `batch_size` under the chooser's "Model" tab, `HOTWORDS` from the review window
+> (`ptt review`, see [Reviewing and correcting the
+> archive](#reviewing-and-correcting-the-archive)), and now the four hotkeys themselves
+> under the chooser's "Hotkeys" tab — eleven settings so far. That last one is
+> view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
+> because the keyboard hook is built once at startup and there is no live
+> teardown/reinstall of it yet. That live re-registration remains open work; item 5 in
+> [BACKLOG.md](BACKLOG.md) is that.
 >
 > `HOTKEY_REC = "F8"` in particular is a poor default and is only the default because it
 > was convenient here: F8 is swallowed globally, so a debugger's step-over and VS Code's
 > "Go to Next Problem" stop working while this runs. Pick a key you do not use — something
 > like `Ctrl+Alt+Space`, or a side button mapped by your mouse driver — before deciding
-> whether the tool is any good.
+> whether the tool is any good. Change it either in `config.py` or in the chooser's
+> "Hotkeys" tab, then restart.
 
 ## Choosing the microphone
 
@@ -237,16 +267,69 @@ was chosen; read them before changing a number.
 a level meter on the selected one: speak, and the bar should follow your voice. It says
 which devices are silent, which are clipping, and which refuse to open at all. "Use this
 microphone" takes effect immediately — there is nothing to restart, and a choice made
-from a console reaches a running instance at the next dictation.
+from a console reaches a running instance at the next dictation. "Reset to default" goes
+back to whatever `config.py` says (nothing, unless you hand-add a `MIC = "..."` line) —
+the same thing `ptt mic --reset` does from a console.
 
 Each microphone is listed once, not once per host API: WASAPI, DirectSound and MME all
 expose the same jack, and which one gets opened is decided by `HOST_API_ORDER` rather
 than by you.
 
-The choice is written to `settings.json` and overrides `MIC` in `config.py`, which stays
-the default. That is the *only* setting kept outside `config.py`. `ptt devices`,
-`ptt doctor` and the log all say which of the two files the current microphone came from,
-and `ptt mic --reset` goes back to the default.
+The choice is written to `settings.json`, which is otherwise empty until you make one:
+there is no built-in default microphone any more, because a device name baked into
+`config.py` would belong to whichever machine wrote it. `ptt devices`, `ptt doctor` and
+the log all say whether the current microphone came from `settings.json` or `config.py`
+— or say `unconfigured` if neither has one, which `ptt doctor`/`ptt setup` treat as a
+warning to fix rather than a failure.
+
+The same window has an **"ASR (this machine)" section** for the four recognition
+settings that are genuinely per-GPU rather than per-user: `compute_type`, `model_dir`,
+`batch_above_sec`, `batch_size`. They work the same way — `settings.json` overrides
+`config.py`, and the field shows which one is in force — but the restart story differs
+from the microphone's: `compute_type` and `model_dir` need PushToTalk restarted, because
+the model is loaded once at startup and there is no live-reload path; `batch_above_sec`
+and `batch_size` are read fresh on every dictation, so "Save" makes them take effect
+immediately, same as the microphone. The window says which applies after you save.
+Developed against an RTX 5080, where `float16` is mandatory (see [Built
+on](#built-on)) — a machine with a different GPU is exactly what this section is for.
+
+A third tab, **"Hotkeys"**, shows all four bindings — dictate, this settings window,
+quit, review dataset — pre-filled from whichever of `settings.json` or `config.py` is in
+force, editable, and validated the same way a chord typed at the keyboard would be
+(`hotkeys.parse_chord`), including a check that no two of the four end up on the same key
+*and* the same modifiers (`Ctrl+Alt+M` and `Alt+Ctrl+M` collide; `F8` and `Ctrl+Alt+F8` do
+not — the latter is the documented, intentional exception where a chord on `HOTKEY_REC`'s
+own key wins over dictation whenever its modifiers are held). Unlike the ASR fields,
+there is no live half here: every save is restart-only, because the keyboard hook is
+built once when PushToTalk starts and there is no live teardown/reinstall of it — the
+window says so on every successful save.
+
+## Reviewing and correcting the archive
+
+**`ptt review`** opens a standalone window over `dataset/`: search the archived
+dictations by their text, select one to see the full transcript, replay its audio, and
+either **Save correction** (edit the text field first) or **Mark correct as-is** — both
+write a `<stamp>.fixed.txt` next to the pair, which is the verdict: absent means not
+reviewed, identical to the archived `.txt` means confirmed correct, differing means a
+recorded correction. The same window has a `HOTWORDS` field, pre-filled with whatever is
+currently in effect: edit it and click **Re-run with these hotwords** to re-transcribe
+the selected recording immediately and read the new text next to the old one — the
+change is saved to `settings.json` (the same override mechanism the "ASR (this machine)"
+section above uses) and takes effect with no restart, so trying a vocabulary tweak no
+longer means editing `config.py` and restarting the app per attempt. Re-running never
+writes `.fixed.txt` by itself; that stays an explicit, separate click.
+
+**`ptt fix`** is the same verdict mechanism from the console, for the moment right after
+a paste comes out wrong — the ten seconds where a correction is actually worth making,
+not a review session hours later. `ptt fix --ok` marks the most recent dictation correct
+as-is; `ptt fix <stamp>` targets a specific one; `ptt fix` with neither seeds a
+`.fixed.txt` from the archived `.txt` (unless one already exists, in which case it is
+left alone) and opens it in the default editor — save it there to record the correction.
+
+None of this is a fine-tuning pipeline yet; it is the material one would need for one,
+and the browsing/correcting/re-running half of BACKLOG.md item 6. The other half —
+an automated character-error-rate regression sweep across every `.fixed.txt` pair,
+run before and after a change to `HOTWORDS` or the model — is still open.
 
 ## What happens on a dictation
 
@@ -289,9 +372,26 @@ rewrites either, and the archived `.mp3` for such an utterance plays back perfec
 Suspected cause, unproven: a decode where the initial prompt stops steering the output —
 Whisper is known to produce unpunctuated lower-case text when its context does not
 establish a written style, and a temperature fallback after a failed decode is the usual
-trigger. Not fixed, and not currently worked around. The material for diagnosing it is
-already on disk: when it happens, keep the `dataset/ptt_<stamp>.mp3` + `.txt` pair — the
-audio decoded a second time is the experiment.
+trigger. Not fixed, and not currently worked around.
+
+**The archived `.mp3` cannot be used to reproduce it.** Re-decoding four affected archives
+six times each came back fully punctuated and correctly cased every single time — decoding
+is perfectly deterministic in both directions (bad archives always redecode clean, clean
+archives always redecode clean), so it is not ordinary sampling jitter. The suspected
+reason: `archive.store` mp3-encodes the *same* array that was transcribed, but through
+lossy `float32 → int16 → libmp3lame → float32`, and that is evidently enough to move a
+borderline decode (temperature-fallback or a VAD chunk boundary) onto the other branch,
+even though the audio sounds identical. Reproducing it needs a bit-identical float32 dump
+taken at the moment of a live bad decode, not a replay of the mp3 archive.
+
+**The first word can be clipped, and how badly depends on the machine.** The capture stream
+is opened when you press the key, so whatever the device takes to open — negotiation, the
+WASAPI period, resampling — is speech that was never recorded. It is unnoticeable on one
+machine here and regular on another, which is the shape of the problem: there is a
+`TAIL_MS` grace period for speech that trails the key release and nothing yet for speech
+that precedes the first sample. Workaround until there is: press, take a breath, then talk.
+Item 8 in [BACKLOG.md](BACKLOG.md) has the mechanism, what to measure and the three ways
+out.
 
 **`F8` is swallowed globally.** VS Code's "Go to Next Problem" and every debugger's
 step-over stop working while this runs. Change `HOTKEY_REC`; see the note above about it
@@ -317,7 +417,7 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 150 tests, ~11 s
+uv run pytest                        # 298 tests, ~11 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F8 into the real app
 ```
@@ -349,7 +449,7 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | File | Responsibility |
 | --- | --- |
 | `config.py` | Every tunable, with the measurements behind it |
-| `settings.py` | The one file the app writes: the chosen microphone, over `config.py` |
+| `settings.py` | The one file the app writes: microphone + per-machine ASR settings, over `config.py` |
 | `app.py` | Orchestration and the thread model |
 | `hotkeys.py` | Low-level keyboard hook, chord parsing, the message loop |
 | `recorder.py` | Microphone capture, rate negotiation, resampling, the level meter |
@@ -358,7 +458,8 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `text.py` | Segment joining and the hallucination filter |
 | `paste.py` | Clipboard, focus, synthetic Ctrl+V |
 | `media.py` | Pausing and resuming players over SMTC |
-| `archive.py` | mp3 + txt archiving via PyAV |
+| `archive.py` | mp3 + txt archiving via PyAV, and reading it back (`.fixed.txt` verdicts) |
+| `review.py` | The dataset review window (`ptt review`): browse, replay, correct, re-run |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |
 | `cudalibs.py` | Loading the pip CUDA libraries so CTranslate2 can find them |

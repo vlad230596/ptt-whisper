@@ -128,13 +128,16 @@ def check_gpu(report: Report) -> None:
 
 # ------------------------------------------------------------------ 4. model
 def check_model(report: Report) -> None:
-    directory = Path(cfg.MODEL_DIR)
+    from . import settings
+
+    model_dir, source = settings.effective_model_dir()
+    directory = Path(model_dir)
     gaps = model.missing(directory)
     if gaps:
-        report.fail(f"model incomplete: {', '.join(gaps)} -- run `ptt setup` or "
-                    f"`ptt setup --model-only`")
+        report.fail(f"model incomplete: {', '.join(gaps)} (from {source}) -- run "
+                    f"`ptt setup` or `ptt setup --model-only`")
         return
-    report.ok(f"{directory} ({model.size_gb(directory):.2f} GB)")
+    report.ok(f"{directory} (from {source}) ({model.size_gb(directory):.2f} GB)")
 
 
 # ------------------------------------------------------------------ 5. inference
@@ -143,22 +146,26 @@ def check_inference(report: Report) -> None:
     if report.failures:
         report.warn("skipped -- fix the failures above first")
         return
+    from . import settings
     from .asr import Engine
 
+    compute_type, type_source = settings.effective_compute_type()
     engine = Engine()
     try:
         took = engine.load()
     except Exception as exc:  # noqa: BLE001 -- whatever it is, it is the answer
         report.fail(f"the model would not load ({type(exc).__name__}: {exc})")
         return
-    report.ok(f"loaded {cfg.COMPUTE_TYPE} on {cfg.DEVICE} in {took:.1f} s")
+    report.ok(f"loaded {compute_type} (from {type_source}) on {cfg.DEVICE} in {took:.1f} s")
     started = time.monotonic()
     try:
         engine.warm_up()
     except Exception as exc:  # noqa: BLE001
         report.fail(f"decoding failed ({type(exc).__name__}: {exc}); "
-                    f"CUBLAS_STATUS_NOT_SUPPORTED here means the compute type is wrong "
-                    f"for this GPU -- COMPUTE_TYPE must stay float16 on RTX 50xx")
+                    f"CUBLAS_STATUS_NOT_SUPPORTED here means compute_type={compute_type!r} "
+                    f"(from {type_source}) is wrong for this GPU -- the chooser's "
+                    f"\"ASR (this machine)\" section changes it (float16 is right for "
+                    f"an RTX 50xx)")
         return
     report.ok(f"decoded 0.3 s of silence in {time.monotonic() - started:.1f} s "
               f"-- the whole CUDA path works")
@@ -181,6 +188,11 @@ def check_microphone(report: Report) -> None:
         resolved = recorder.Recorder(
             mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER
         ).resolve_device()
+    except recorder.MicNotConfigured:
+        # Informational, not a failure: a fresh machine with nothing chosen yet is a
+        # legitimate first-run state now that there is no config.py default to fall
+        # back to. `ptt doctor`/`ptt setup` exit 0 on this, unlike a real mismatch below.
+        report.warn("microphone not configured yet -- Ctrl+Alt+M or `ptt mic` chooses one")
     except recorder.DeviceNotFound:
         names = "\n".join(f"             {d['name']}" for d in devices)
         # Worth spelling out: an HD Audio input endpoint disappears from the list

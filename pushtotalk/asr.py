@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from . import config as cfg
+from . import settings
 
 if TYPE_CHECKING:
     from faster_whisper import BatchedInferencePipeline, WhisperModel
@@ -33,8 +34,16 @@ class Engine:
         return self._model is not None
 
     def load(self) -> float:
-        """Construct the model. Returns seconds taken."""
+        """Construct the model. Returns seconds taken.
+
+        `model_dir`/`compute_type` are read once here rather than through `cfg`
+        directly, so a settings.json override (chooser -> "ASR (this machine)") is what
+        actually gets loaded. Unlike batching below, this only takes effect on the next
+        process start -- there is no reload path for a model already resident in VRAM.
+        """
         started = time.monotonic()
+        model_dir, dir_source = settings.effective_model_dir()
+        compute_type, type_source = settings.effective_compute_type()
         # Imported here, and only after the CUDA libraries have been pulled into the
         # process, so import order in the rest of the program cannot break CUDA.
         from . import cudalibs
@@ -43,11 +52,12 @@ class Engine:
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
         self._model = WhisperModel(
-            cfg.MODEL_DIR, device=cfg.DEVICE, compute_type=cfg.COMPUTE_TYPE
+            model_dir, device=cfg.DEVICE, compute_type=compute_type
         )
         self._batched = BatchedInferencePipeline(model=self._model)
         took = time.monotonic() - started
-        log.info("model loaded from %s in %.1f s", cfg.MODEL_DIR, took)
+        log.info("model loaded from %s (%s) in %.1f s, compute_type=%s (%s)",
+                 model_dir, dir_source, took, compute_type, type_source)
         return took
 
     def warm_up(self) -> float:
@@ -75,11 +85,16 @@ class Engine:
             raise RuntimeError("the model is not loaded yet")
 
         duration = len(audio) / cfg.SAMPLE_RATE
+        # Read fresh on every call, like the batching pair below -- a settings.json
+        # `hotwords` override (the review window, `ptt review`) has to change both the
+        # word list *and* the prompt that teaches casing, or the override would be half
+        # applied. cfg.HOTWORDS/cfg.INITIAL_PROMPT are only the defaults now.
+        hotwords, _ = settings.effective_hotwords()
         options = dict(
             language=cfg.LANGUAGE,
             multilingual=True,
-            hotwords=cfg.HOTWORDS,
-            initial_prompt=cfg.INITIAL_PROMPT,
+            hotwords=hotwords,
+            initial_prompt=settings.initial_prompt_for(hotwords),
             # Not optional, and not a default: faster-whisper's Python API leaves
             # vad_filter off, while the bundled engine had it on. Without it an
             # accidental tap on a quiet room produces a confident hallucination --
@@ -90,14 +105,31 @@ class Engine:
             # decoded to a byte-identical 526 characters either way.
             vad_filter=vad,
         )
-        # Only worth batching once the utterance is long enough to contain several VAD
-        # chunks; on a short clip there is nothing to parallelise and it is slower.
-        if duration > cfg.BATCH_ABOVE_SEC:
+        # Read fresh on every call (unlike load() above) -- this is the entire mechanism
+        # that makes a settings.json change apply to the very next dictation instead of
+        # needing a restart. batch_mode picks the strategy outright: "sequential"/
+        # "batched" bypass the threshold entirely; "adaptive" -- and anything
+        # unrecognised, as a safe fallback -- is today's threshold behaviour.
+        mode, _ = settings.effective_batch_mode()
+        if mode == "sequential":
+            segments, _info = self._model.transcribe(audio, **options)
+        elif mode == "batched":
+            batch_size, _ = settings.effective_batch_size()
             segments, _info = self._batched.transcribe(
-                audio, batch_size=cfg.BATCH_SIZE, **options
+                audio, batch_size=batch_size, **options
             )
         else:
-            segments, _info = self._model.transcribe(audio, **options)
+            # Only worth batching once the utterance is long enough to contain several
+            # VAD chunks; on a short clip there is nothing to parallelise and it is
+            # slower.
+            batch_above_sec, _ = settings.effective_batch_above_sec()
+            if duration > batch_above_sec:
+                batch_size, _ = settings.effective_batch_size()
+                segments, _info = self._batched.transcribe(
+                    audio, batch_size=batch_size, **options
+                )
+            else:
+                segments, _info = self._model.transcribe(audio, **options)
         # faster-whisper decodes lazily; the generator must be drained here, inside the
         # call the caller timed.
         return [segment.text for segment in segments]

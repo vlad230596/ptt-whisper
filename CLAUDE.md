@@ -48,12 +48,12 @@ No pywin32, no AutoHotkey, no external processes at run time.
 ```
 D:\Git\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             150 unit + integration tests, pytest
+├─ tests\             214 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
 ├─ dataset\           ptt_<stamp>.mp3 + .txt pairs, kept for tuning recognition
-├─ logs\              pushtotalk.log (rotating), devices.txt
+├─ logs\              pushtotalk.log (rotating)
 ├─ assets\            generated .ico files
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
 ├─ settings.json      written by the app: the chosen microphone (absent until one is)
@@ -75,10 +75,29 @@ exactly one exception, `settings.json`, described below.
 
 ## Decisions, with the evidence behind them
 
-### float16 is mandatory, int8 is broken
-CTranslate2 with cuBLAS 12.x has no sm_120 IMMA kernels; int8 fails with
+### float16 is mandatory on this GPU, int8 is broken here — but it is now a per-machine setting
+CTranslate2 with cuBLAS 12.x has no sm_120 IMMA kernels on this RTX 5080; int8 fails with
 `CUBLAS_STATUS_NOT_SUPPORTED`. float16 works (generic GEMM + PTX JIT). `DEVICE = "cuda"`
 is explicit so a CPU fallback fails loudly instead of quietly making dictation slow.
+That evidence is why `COMPUTE_TYPE = "float16"` is the *default* in `config.py`, but it
+is a fact about *this* GPU, not a universal one — the owner's second machine has an RTX
+4060 Ti (Ada), which does have int8 kernels. So `compute_type` is one of the five ASR
+settings `settings.json` can override per machine (chooser -> "Model" tab, alongside
+`model_dir`, `batch_mode`, `batch_above_sec`, `batch_size`), the same mechanism the
+microphone already used. Unlike the microphone, it needs a restart: the resident
+`WhisperModel` is built once at startup in `Engine.load()` and there is no reload path,
+so switching `compute_type` or `model_dir` live is untested territory (unclear whether
+the old model's CUDA/VRAM handles would even be released). `batch_mode`/`batch_above_sec`/
+`batch_size` are the opposite case — read fresh from `cfg` on every `transcribe()` call,
+so pointing that same read at `settings.effective_batch_mode()` /
+`effective_batch_above_sec()` / `effective_batch_size()` makes them apply to the very
+next dictation for free, no restart, covered by `tests/test_asr.py`. `batch_mode` itself
+was added because the owner's second machine needed pure sequential decoding (no
+batching at all), and setting `batch_above_sec` to a huge number to fake that is a
+magic-number hack, not a real setting — `batch_mode = "sequential"` says it outright
+(`"batched"` is the mirror image, always batched; `"adaptive"` is today's threshold
+behaviour and the default). See `asr.py`'s `transcribe()` for the three-way branch and
+`settings.VALID_BATCH_MODES` for the values.
 
 ### The model stays in VRAM — this is what the rewrite bought
 The subprocess engine mapped ~1.5 GB of DLLs and the 3 GB model on *every* utterance:
@@ -179,20 +198,197 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only setting outside `config.py`, and only because of the chooser
+### `settings.json` is the only file outside `config.py` the app writes to — eleven keys now, not one
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
-settings files. So the chooser writes `settings.json`, whose `mic` key overrides `MIC`;
-`config.py` remains the default and the hand-edited file. What keeps that from being
-confusing is that **the source is always reported**: `settings.effective_mic()` returns
-the value *and* which file it came from, and that is logged at startup, printed by
-`ptt devices` and `ptt doctor`, and shown in the chooser. Nothing in `settings.py` raises
-— a truncated or hand-mangled file degrades to the `config.py` default and says so, since
-it only ever held a preference. Writes go through a temp file and `os.replace`. Do not
-add a second override mechanism (registry, env vars); extend this one.
+settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
+overriding `MIC`) and now holds eleven: `mic`, six ASR keys (`compute_type`, `model_dir`,
+`batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, for the reasons under "float16
+is mandatory on this GPU..." above and "The review window ... and `HOTWORDS` had to
+become live first" below), and four hotkey keys (`hotkey_rec`, `hotkey_mic`,
+`hotkey_quit`, `hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision
+below). `config.py` remains the default for all eleven and the hand-edited file. What
+keeps that from being confusing is that **the source is always reported**: every
+`effective_*()` accessor in `settings.py` (`effective_mic`, `effective_compute_type`,
+`effective_model_dir`, `effective_batch_mode`, `effective_batch_above_sec`,
+`effective_batch_size`, `effective_hotwords`, `effective_hotkey_rec`,
+`effective_hotkey_mic`, `effective_hotkey_quit`, `effective_hotkey_review`) returns the
+value *and* which file it came from. The microphone one is logged at startup, printed by
+`ptt devices` and `ptt doctor`, and shown in the chooser; the ASR ones are shown in the
+chooser's "Model" tab and by `ptt doctor`; the hotkeys are shown in the chooser's
+"Hotkeys" tab; `hotwords` is shown and edited in the review window instead (see below) —
+it did not make sense to duplicate a field that already exists there into the
+microphone/model chooser too. Nothing in `settings.py` raises when *reading* — a
+truncated or hand-mangled file, or an invalid value for one key, degrades that one value
+to its `config.py` default and says so in the log, since the file only ever holds a
+preference. `set_mic`/`set_asr_override`/`set_hotkeys` *do* raise on an invalid value
+being written, same distinction `micui.py` and `cli.py` already made for the microphone.
+Writes go through a temp file and `os.replace`. Do not add a second override mechanism
+(registry, env vars); extend this one.
 
-The running instance re-reads it on every key-down, which is what lets `ptt mic` in a
-console repoint a background instance without a restart.
+`set_hotkeys` is deliberately a separate function family from `set_asr_override`
+(`_HOTKEY_KEYS`, not folded into `_ASR_KEYS`) even though the shape rhymes: hotkeys are
+not an ASR setting, and their validation is different in kind, not just in field names.
+Each provided chord spec must parse via `hotkeys.parse_chord` — the same parser the
+keyboard hook itself uses, so a spec that would fail at hook-install time is rejected at
+save time instead — and on top of that, the four *resulting* effective hotkeys (the ones
+just written, plus whichever of the other three were not touched by this call) must not
+collide. The comparison is on parsed `Chord` objects, not raw strings, on purpose:
+`"Ctrl+Alt+M"` and `"Alt+Ctrl+M"` must collide (same `Chord`) while `"F8"` and
+`"Ctrl+Alt+F8"` must not — the latter is `HOTKEY_REC`'s own documented, intentional
+exception in `config.py` ("a chord on the same key as HOTKEY_REC wins over dictation when
+its modifiers are held"), and a naive string-equality check would have no way to
+distinguish that legitimate case from an actual duplicate.
+
+There is no `config.py` default for the microphone any more (see `MIC`'s removal below);
+`effective_mic()` can therefore return `(None, "unconfigured")`, which every caller —
+`recorder.resolve()` (raises `MicNotConfigured`, a `DeviceNotFound` subclass), `app.py`,
+`cli.py`, `doctor.py`, `setup.py`, `micui.py` — has to treat as a legitimate first-run
+state, not an error. `compute_type`/`model_dir` still fall back to a `config.py` default
+because removing the GPU-specific default the way `MIC` was removed would leave a fresh
+machine with no working ASR settings at all, which is a worse first run than "no
+microphone yet" (a warning) ever was.
+
+The running instance re-reads `mic` on every key-down, which is what lets `ptt mic` in a
+console repoint a background instance without a restart — see `App._sync_mic()`. The
+same is true of `batch_mode`/`batch_above_sec`/`batch_size`/`hotwords`, read fresh by
+`asr.py` on every `transcribe()` call. `compute_type` and `model_dir` are not: the resident model is
+built once in `Engine.load()` at process startup and there is no reload/unload path, so
+those two need an actual restart of PushToTalk, same as editing `config.py` always did —
+the chooser says so in its hint text after saving. The four `hotkey_*` keys are a third
+restart tier, for a different reason again: `App.__init__` reads all four
+`effective_hotkey_*()` accessors exactly once, and `App.run()` builds `HookListener` and
+the tray menu from that snapshot — there is no live teardown/reinstall of
+`WH_KEYBOARD_LL`, so a saved hotkey change needs a restart to reach the hook at all. The
+"Hotkeys" tab's save hint is unconditional for this reason (see below) rather than mixed
+restart/live the way the ASR tab's is.
+
+The chooser window itself is a `dpg.tab_bar()` with three tabs now — "Microphone" (the
+device table, level meter, and its buttons/footer, unchanged), "Model" (the ASR section,
+unchanged apart from the new `batch_mode` combo), and "Hotkeys" (new — see below).
+Viewport title changed from "PushToTalk - microphone" to "PushToTalk - settings" to
+match. Pure layout: no new mechanism, same `_build()`, same callbacks, same tags. The
+`batch_mode` combo hides only `batch_above_sec` when set to `"sequential"` (it plays no
+part there); `batch_size` is a sibling widget outside that sub-group, so it always stays
+visible — it still matters for `"batched"` and for `"adaptive"` once triggered, in every
+mode — see `micui._batch_above_visible()` and `_on_batch_mode_changed`.
+
+### The "Hotkeys" tab is view/edit/restart-only, not live rebinding
+The owner asked specifically for the narrower scope: see the four bindings, edit them,
+save to `settings.json`, apply on the next restart. **Not** in scope here: conflict
+detection against whatever else on the system might already be bound to the same chord,
+or safely tearing down and reinstalling `WH_KEYBOARD_LL` while the app keeps running —
+that is real, separate work, tracked as the still-open half of BACKLOG.md item 5. Four
+`dpg.add_input_text` fields, pre-filled from `settings.effective_hotkey_*()` and labelled
+with the source, feed a "Save hotkeys" button that calls the new `settings.set_hotkeys()`
+(mirroring the "Model" tab's `_apply_asr_values`/`_on_asr_save_clicked` shape almost
+exactly — `_apply_hotkey_values`/`_on_hotkeys_save_clicked`, `micui._HOTKEY_TAGS`,
+`_HK_REC`/`_HK_MIC`/`_HK_QUIT`/`_HK_REVIEW`). The one deliberate divergence from the ASR
+tab: `_asr_save_hint` has to combine a restart clause and a live-apply clause because
+`compute_type`/`model_dir` need a restart while `batch_mode`/`batch_above_sec`/
+`batch_size` do not; every one of the four hotkeys needs a restart, so the hotkeys tab's
+success hint is the single fixed string `"Saved -- restart PushToTalk to apply."` rather
+than a second dual-clause formula copied from the ASR tab for no reason.
+
+### The tray's "Choose microphone" became "Settings", and dataset review is now a tray item and a hotkey — but still a subprocess, never in-process
+Once the settings window grew a "Model" tab (and now "Hotkeys"), the tray item that opens
+it — `f"Choose microphone ({...})"` — was describing only a third of what it does. The
+label is now `f"Settings ({self._hotkey_mic})"`. The CLI command stays `ptt mic`
+regardless: the owner asked only about what is on screen, not about renaming a stable
+command someone might already have muscle memory or a script for.
+
+The owner also wanted the dataset review window reachable without a console — a new
+`Ctrl+Alt+R` hotkey (`HOTKEY_REVIEW` in `config.py`, `hotkey_review` override in
+`settings.json`) and a matching "Review dataset" tray item, wired through
+`HookListener`/the action queue exactly the way "Settings" and "Quit" already are.
+
+**Both of those launch `ptt review` as a brand new detached process — `App._open_review()`
+never imports or calls into `review.py` directly.** This is not a shortcut; it is the
+direct consequence of the one-DPG-context-per-process rule documented in `micui.py`'s own
+module docstring: *"any dpg.* call before create_context() is an access violation"* and
+context reuse was only ever proven safe *sequentially* (create, destroy, create again in
+the same process) — never two live contexts at once. The settings window
+(`micui.py`) may already have a live Dear PyGui context open in this same process at the
+moment "Review dataset" is pressed, and `review.py`'s `open_window()` was built with its
+own module-level lock scoped to make sense for a standalone `ptt review` process, not for
+coexisting with another window's context in the same interpreter. Running it in-process —
+even on a third thread — was never measured to be safe and is exactly the kind of thing
+this project does not ship on a hypothesis (see the top of this file). So
+`App._open_review()` reuses the same mechanism `service.start()` already uses to launch
+the whole app: `service.pythonw()` for the windowed interpreter (no console), `-m
+pushtotalk review` so it goes through the same `cli.py` argparse entry a console would,
+`service.PROJECT_ROOT` as the cwd, `service.DETACHED_PROCESS | service.CREATE_NO_WINDOW`,
+and all three standard streams to `DEVNULL` — the exact same five `subprocess.Popen`
+arguments, not reimplemented. A spawn failure is caught and shown via `self._status(...,
+error=True)`, the same pattern `_start_recording` and `_apply_mic` already use for their
+own failures, rather than raising out of the worker thread's action loop. `review.py`
+itself was not touched for this — no `open_in_thread`, no new entry point — it already did
+the right thing for what it was built to be run as.
+
+### The review window (`ptt review`) is a separate window, not a third tab — and `HOTWORDS`/`INITIAL_PROMPT` had to become live first
+`dataset/` accumulates a `.mp3` + `.txt` pair per successful dictation (386 and growing)
+but was write-only until now — BACKLOG.md item 6 called it exactly that. `ptt review`
+closes the loop: browse the archive, replay a recording, correct or confirm its
+transcription, edit `HOTWORDS` and re-transcribe the same recording on the spot to see
+whether the edit actually helped, without hand-editing `config.py` and restarting the app
+per attempt.
+
+**A separate window, not a tab on `micui.py`'s chooser — the owner's call, not derived.**
+Browsing, replaying and correcting a list that only grows is a different task from a
+quick microphone or ASR-settings tweak, and the chooser's fixed size and "opened for a
+few seconds via a hotkey" feel do not fit it. `review.py` copies `micui.py`'s threading,
+DPI, font and context-lifetime conventions verbatim (own thread, lazy `dpg` import,
+`create_context()`/`destroy_context()` per open, Segoe UI loaded explicitly, DPI scale
+read after `winapi.set_dpi_aware()`) because those were measured there — see the section
+below — not because re-measuring them here found a different answer. Run standalone via
+`ptt review`, same as `ptt mic`: no dependency on a running background instance.
+
+**`.fixed.txt` is BACKLOG.md item 6's scheme, and this window is a GUI front end over
+it, not a second source of truth.** Absent means not reviewed; identical to `.txt` means
+confirmed correct; differing means a recorded correction. `archive.list_entries()` +
+`archive.verdict()` classify what is on disk; `archive.confirm_correct()` /
+`archive.write_correction()` are the *only* two ways a `.fixed.txt` gets written, and
+`ptt fix` (the CLI half, for the ten seconds right after a bad paste — item 6's own
+argument for why this cannot wait for a review session) calls the same two functions, so
+the two front ends cannot drift apart. Re-running a recording with edited hotwords never
+writes `.fixed.txt` by itself; "Save correction" and "Mark correct as-is" are separate,
+explicit clicks, so a side-by-side comparison can never be mistaken for a verdict.
+
+**`ptt fix` seeds `.fixed.txt` before opening it, rather than opening `.txt` and hoping.**
+`os.startfile` launches the default editor and returns immediately; it cannot itself turn
+a save into a `.fixed.txt`. Opening `<stamp>.txt` and expecting the owner to "Save As"
+`<stamp>.fixed.txt` — what item 6's spec text literally says — depends on a step that is
+easy to forget under exactly the "ten seconds after a bad paste" pressure the feature is
+for. So when no `.fixed.txt` exists yet, one is seeded from `.txt` first (via
+`confirm_correct`, the same function "Mark correct as-is" uses) and *that* copy is opened
+— an ordinary Ctrl+S then does the right thing. An existing `.fixed.txt` is opened as-is,
+never reseeded, so a previous correction is never clobbered by running the command again.
+
+**`HOTWORDS`/`INITIAL_PROMPT` were not actually live before this, which would have made
+"edit and re-run" silently useless.** `asr.py` already re-read
+`batch_mode`/`batch_above_sec`/`batch_size` from `settings.py` on every `transcribe()`
+call, but it still read `cfg.HOTWORDS` and `cfg.INITIAL_PROMPT` directly — and
+`INITIAL_PROMPT` was a module-level constant computed once from `HOTWORDS` at *import*
+time (`"Термины проекта: " + ", ".join(HOTWORDS.split()) + "."`). Overriding `hotwords`
+alone in `settings.json` would therefore have changed the word list fed to `hotwords=`
+but left the *prompt* — the thing that actually teaches casing, per the decision above on
+`initial_prompt` — stale. Fixed by adding `hotwords` as a seventh `settings.json` key
+(mirroring `model_dir`: non-empty string, no restart needed, read fresh) and moving the
+one-line prompt formula into `settings.initial_prompt_for(hotwords)`, a pure function of
+whatever hotwords string is in effect, called by `asr.py` on every `transcribe()` right
+after `settings.effective_hotwords()`. **Measured on a real GPU decode, not just
+`test_asr.py`'s fakes**: on an archived 4 s recording ("Закоммите изменения в git и
+запусти numpy."), the default hotwords decode both terms exactly cased (`git`, `numpy`);
+overriding `hotwords` to an unrelated single term on the *same, already-loaded* `Engine`
+— no reload, no restart — changed the very next `transcribe()` call's output to `гид` and
+`NAMP`, proving the override reaches real CTranslate2 inference rather than only the
+settings-layer accessor.
+
+`config.py`'s own `INITIAL_PROMPT` constant keeps its own copy of that one-line formula
+rather than calling `settings.initial_prompt_for()`: `config.py` has no dependency on
+`settings.py` today and `settings.py` already imports `config.py`, so the reverse would
+be circular. Duplicating one short expression was judged cheaper than restructuring that
+import direction.
 
 ### The chooser is Dear PyGui, on its own thread, and everything about that was measured
 A level meter is an animation; hand-painting one in GDI the way `osd.py` does would be
@@ -257,7 +453,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 150 tests, ~11 s
+uv run pytest                        # 329 tests, ~12 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real F8 into the real app
 ptt doctor                           # environment, GPU, model, microphone
@@ -280,18 +476,44 @@ on live speech.
   on 2026-08-13, from ordinary use: now and then a whole dictation arrives as one run-on
   line — no sentence breaks, no punctuation, every word lower-cased including `HOTWORDS`
   terms that are normally cased correctly. Repeating the same sentence gives correct output.
-  **Not reproduced under test, so nothing below is measured — do not write it up as if it
-  were.** What is known: `text.py` cannot cause it (it drops whole segments, and never
-  touches case or punctuation), and the archived mp3 is clean, which rules out capture.
-  That leaves decoding. The likely mechanism is a decode in which the initial prompt stops
+  What is known: `text.py` cannot cause it (it drops whole segments, and never touches case
+  or punctuation), and the archived mp3 plays back clean, which rules out capture. That
+  leaves decoding. The likely mechanism is a decode in which the initial prompt stops
   steering the written style — a temperature fallback after a failed decode is the usual
   trigger in Whisper, and `initial_prompt` is exactly what teaches casing here (see the
-  decision above). **The experiment is cheap and has not been run**: take the `.mp3` of an
-  affected utterance from `dataset/`, decode it repeatedly, and see whether the bad output
-  is reproducible from that audio (a decoding-path bug) or appears only sometimes (a
-  sampling one). Only then is it worth touching `temperature`, `condition_on_previous_text`
-  or the prompt. Because the pair is archived automatically, the evidence for the next
-  occurrence already exists — ask for the stamp rather than asking the owner to reproduce.
+  decision above).
+
+  **The experiment was run on 2026-08-19, and it ruled out the archive as evidence rather
+  than confirming either branch.** Four affected `dataset/` pairs (`ptt_20260812_104609_76`,
+  `ptt_20260803_104857_74`, `ptt_20260810_190704_11`, `ptt_20260811_154151_57`) and two
+  clean controls were each decoded 6 times with the production model, VAD, hotwords and
+  batching threshold. Every decode was byte-identical across all 6 repeats, in both
+  directions — no jitter, confirming the pipeline itself is deterministic. But **none of the
+  four bad archives reproduced the bad transcript even once**; all six redecoded fully
+  punctuated and correctly cased. So the dichotomy this section used to pose (reproducible
+  every time = decoding-path bug, intermittent = sampling) did not fire — a third thing
+  happened that the writeup did not anticipate.
+
+  The suspected reason: `archive.store` mp3-encodes the *same* `audio` array that was
+  transcribed (`app.py`'s `audio` variable is unmodified between the two calls), but through
+  lossy `float32 → int16 → libmp3lame → float32`. That is evidently enough, on every case
+  tried, to move a borderline decode onto the other branch — a temperature-fallback trigger
+  or a VAD chunk-boundary decision sensitive to sub-perceptual differences the ear can't
+  hear but the spectrogram can. **This means the archived `.mp3` corpus cannot be used to
+  reproduce this bug at all**, which the "ask for the stamp" plan above assumed it could.
+  What is needed instead is a bit-identical float32 dump taken at the moment of a live bad
+  decode — e.g. a temporary raw-PCM dump alongside the existing mp3 archiving, kept only
+  long enough to catch one occurrence — not a replay of anything already on disk. Only once
+  that exists is it worth touching `temperature`, `condition_on_previous_text` or the
+  prompt.
+- **The front of the utterance is unprotected, and the loss is machine-dependent.**
+  Reported 2026-08-13 on a second machine: the first word is regularly clipped. `TAIL_MS`
+  guards the trailing edge; nothing guards the leading one, because `Recorder.start()` opens
+  and negotiates the stream *after* the key goes down, so the device-open cost is speech
+  that was never captured. Unmeasured so far — item 8 in `BACKLOG.md` says what to time and
+  the three fixes, and note its consequence for the settings work: this is the second
+  provably per-machine value after the microphone, so `LEAD_MS` belongs in the settings file
+  rather than in `config.py`.
 - **`F8` is swallowed globally**, so VS Code's "Go to Next Problem" and debugger F8 stop
   working while it runs. Change `HOTKEY_REC` if that matters.
 - **Elevated windows** need the elevated logon task; an ordinary process cannot hook them.
@@ -300,6 +522,13 @@ on live speech.
   when nothing is plugged into the jack, which presents as "matches nothing" rather than
   as silence — deliberately an error at the next dictation, not a silent fallback to some
   other device. Ctrl+Alt+M is the fix.
+- **"Unconfigured" is now a legitimate first-run state, not just "wrong device".** Since
+  `MIC` was removed from `config.py` (see the `settings.json` decision above), a fresh
+  clone with nothing chosen yet resolves to `(None, "unconfigured")` rather than to the
+  previous owner's device name. `ptt doctor`/`ptt setup` report that as a **warning** and
+  exit 0; a device name that *is* configured but matches nothing is still a **failure**
+  and exits 1 — the two must not be conflated, which is what `recorder.MicNotConfigured`
+  (raised for `mic=None`, before any substring matching runs) exists to keep separate.
 - **Folding devices by name is tolerant, and tolerance costs**: two microphones whose
   names are a prefix of one another would appear in the chooser as one entry. It has not
   happened here, and the alternative loses the MME truncation.

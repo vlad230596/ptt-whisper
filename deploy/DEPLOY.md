@@ -78,9 +78,10 @@ packages listed in `pyproject.toml`), **no ffmpeg** (PyAV bundles it), **no Pyth
    With no flags at all, setup changes nothing outside the project directory: it is also
    the repair command, so re-running it on a working machine is safe and cheap.
 
-3. Tell it which microphone to use. The check at the end almost certainly failed on this,
-   because the default `MIC` in `pushtotalk\config.py` is the previous machine's device
-   name:
+3. Tell it which microphone to use. The check at the end almost certainly ended in a
+   `[warn]` on this, because `config.py` ships with no `MIC` at all — a device name baked
+   into the source would belong to whichever machine wrote it, so a fresh machine waits
+   for a choice instead of inheriting one:
 
    ```powershell
    .\ptt mic            # pick one from a list, with a level meter to prove it hears you
@@ -95,9 +96,15 @@ packages listed in `pyproject.toml`), **no ffmpeg** (PyAV bundles it), **no Pyth
    directory either. Open a new terminal and `ptt <command>` works everywhere; stay in this
    one and prefix it. Setup's closing hints spell out whichever applies.
 
-   `ptt mic` writes `settings.json`, which overrides `MIC` and takes effect at the next
-   dictation — no restart. Editing `MIC` in `config.py` still works and is what a machine
-   without a display would do.
+   `ptt mic` writes `settings.json` and takes effect at the next dictation — no restart.
+   Adding a `MIC = "..."` line to `config.py` still works as a fallback default (e.g. a
+   machine with no display), and `settings.json` still wins over it if both are set.
+
+   If this machine's GPU is not an RTX 50xx, the chooser's **"ASR (this machine)"**
+   section is also worth a look: `compute_type` defaults to `float16` because that is
+   what this project's RTX 5080 needs (no sm_120 int8 kernels), but a GPU that does
+   support int8 can use it there instead. Unlike the microphone, `compute_type` and
+   `model_dir` need `ptt restart` to take effect — the model is loaded once at startup.
 
 4. Hold **F8**, say something, release. Text appears where the caret was.
 
@@ -124,10 +131,15 @@ from the old machine, copy the parts that are actually yours:
 - `HALLUCINATIONS` — any patterns you added beyond the shipped list.
 - `PAUSE_MEDIA_APPS`, hotkey bindings, OSD appearance, if you changed them.
 
-`MIC` is machine-specific and must not be copied — nor is `settings.json`, which holds
-the microphone chosen on the *old* machine and would override the default on the new one.
-Delete it, or run `ptt mic --reset`. `MODEL_DIR`, `LOG_DIR` and `DATA_DIR` are derived
-from the project root, so they follow the directory wherever you put it.
+`settings.json` must not be copied either: it holds the microphone (and any ASR
+overrides) chosen on the *old* machine, and would apply them on the new one — including a
+`compute_type` picked for a different GPU. Delete it, or run `ptt mic --reset` and clear
+the ASR fields in the chooser's "ASR (this machine)" section, then let this machine make
+its own choices. A hand-added `MIC = "..."` in `config.py` is the one exception: that
+*is* machine-specific and must not be copied, since it names a device on the old machine.
+`MODEL_DIR`, `LOG_DIR` and `DATA_DIR` are derived from the project root, so they follow
+the directory wherever you put it, unless a `model_dir` override in `settings.json`
+points somewhere else (also machine-specific, also not to be copied).
 
 ## When something is wrong
 
@@ -137,8 +149,9 @@ it found at each step rather than a verdict. The cases it distinguishes:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `The term 'ptt' is not recognized` | the PATH entry reaches only processes started after setup, and PowerShell never runs a command from the current directory | `.\ptt <command>` here, or open a new terminal |
-| `microphone ... matches none of these` | device name differs, or the jack is unplugged — an HD Audio input endpoint disappears entirely when nothing is in the socket | `ptt mic` and pick one; the report says whether the name came from `settings.json` or `config.py` |
-| `CUBLAS_STATUS_NOT_SUPPORTED` on the first decode | wrong compute type for the GPU | `COMPUTE_TYPE` must stay `float16`; int8 selects IMMA kernels that do not exist for sm_120 |
+| `microphone not configured yet` (warning, not a failure) | nothing has ever been chosen on this machine — normal on a fresh clone, since there is no built-in default | `ptt mic` and pick one |
+| `microphone ... matches none of these` (failure) | a device *is* configured but the name differs, or the jack is unplugged — an HD Audio input endpoint disappears entirely when nothing is in the socket | `ptt mic` and pick one; the report says whether the name came from `settings.json` or `config.py` |
+| `CUBLAS_STATUS_NOT_SUPPORTED` on the first decode | wrong `compute_type` for the GPU | `float16` is right for an RTX 50xx (no sm_120 int8 kernels); the chooser's "ASR (this machine)" section changes it for a GPU that does support int8 |
 | `Library cublas64_12.dll is not found` | the pip CUDA packages did not install | `uv sync` again; see `pushtotalk\cudalibs.py` for why the DLLs are loaded by absolute path |
 | model loads, decode hangs or crashes | driver too old for the GPU | update to r570+ on Blackwell |
 | `model incomplete` | interrupted download, or an LFS pointer instead of the weights | `ptt setup` — it re-fetches only what is missing |

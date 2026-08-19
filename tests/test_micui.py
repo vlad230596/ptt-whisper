@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import pytest
 
-from pushtotalk import micui
+from pushtotalk import config as cfg
+from pushtotalk import micui, recorder, settings
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +20,25 @@ def clean_state():
     if micui._open.locked():
         micui._open.release()
     micui._close_requested.clear()
+
+
+@pytest.fixture
+def settings_file(tmp_path, monkeypatch):
+    """A scratch settings.json -- the ASR-section tests read and write through
+    `settings`, and must never touch the real file this machine dictates from."""
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(path))
+    monkeypatch.delattr(cfg, "MIC", raising=False)
+    return path
+
+
+@pytest.fixture
+def chooser(settings_file):
+    """A `_Chooser` built without ever touching Dear PyGui -- `__init__` makes no
+    `dpg.*` call, so this is safe alongside the "no context" rule this file is built
+    around."""
+    return micui._Chooser("Some microphone", settings.SETTINGS_SOURCE, None,
+                          16000, ("Windows WASAPI", "Windows DirectSound", "MME"))
 
 
 def test_nothing_is_open_to_begin_with() -> None:
@@ -47,3 +67,512 @@ def test_the_import_alone_does_not_touch_dearpygui() -> None:
     import sys
 
     assert "dearpygui.dearpygui" not in sys.modules
+
+
+# ------------------------------------------------------------------ mic footer
+def test_footer_text_with_no_microphone_configured() -> None:
+    assert micui._mic_footer_text(None, settings.UNCONFIGURED_SOURCE) == \
+        "In use: no microphone chosen yet"
+
+
+def test_footer_text_shows_the_source() -> None:
+    text = micui._mic_footer_text("Yeti Stereo Microphone", settings.SETTINGS_SOURCE)
+    assert "Yeti Stereo Microphone" in text
+    assert "settings.json" in text
+
+
+def test_footer_text_folds_a_multiline_device_name() -> None:
+    """The same CR/LF-in-a-name trap display_name() exists for elsewhere in this file."""
+    raw = "Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0\r\n;(JBL))"
+    text = micui._mic_footer_text(raw, settings.CONFIG_SOURCE)
+    assert "\n" not in text and "\r" not in text
+
+
+# ------------------------------------------------------------------ chooser construction
+def test_a_chooser_can_be_built_with_no_microphone_configured() -> None:
+    """__init__ makes no dpg call, so this is safe without a context -- and it must not
+    raise just because there is nothing configured yet on a fresh machine."""
+    chooser = micui._Chooser(None, settings.UNCONFIGURED_SOURCE, None, 16000,
+                             ("Windows WASAPI",))
+    assert chooser._configured is None
+    assert chooser._selected == ""
+
+
+def test_index_of_treats_no_microphone_as_no_match(chooser) -> None:
+    chooser._devices = [{"name": "Some microphone", "api": "MME", "channels": 1,
+                        "default_samplerate": 44100.0, "index": 0, "apis": ["MME"]}]
+    assert chooser._index_of(None) is None
+
+
+# ------------------------------------------------------------------ ASR settings section
+def test_asr_snapshot_reflects_the_effective_settings(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    assert chooser._asr_snapshot["compute_type"] == (cfg.COMPUTE_TYPE,
+                                                      settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["model_dir"] == (cfg.MODEL_DIR, settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["batch_mode"] == (cfg.BATCH_MODE, settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["batch_above_sec"] == (cfg.BATCH_ABOVE_SEC,
+                                                        settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["batch_size"] == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
+
+
+def test_asr_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
+    settings.set_asr_override(compute_type="int8")
+    chooser._refresh_asr_snapshot()
+    assert chooser._asr_snapshot["compute_type"] == ("int8", settings.SETTINGS_SOURCE)
+
+
+def test_asr_snapshot_picks_up_a_batch_mode_override(chooser, settings_file) -> None:
+    settings.set_asr_override(batch_mode="sequential")
+    chooser._refresh_asr_snapshot()
+    assert chooser._asr_snapshot["batch_mode"] == ("sequential", settings.SETTINGS_SOURCE)
+
+
+def test_saving_unchanged_asr_values_reports_nothing_changed(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
+        snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+    )
+    assert hint == "Nothing changed."
+
+
+def test_saving_a_restart_field_says_restart(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
+        snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+    )
+    assert "restart PushToTalk to apply" in hint
+    assert "next dictation" not in hint
+    assert settings.effective_compute_type() == ("int8", settings.SETTINGS_SOURCE)
+
+
+def test_saving_a_live_field_says_next_dictation(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
+        snapshot["batch_above_sec"][0], 4,
+    )
+    assert "applies to the next dictation" in hint
+    assert "restart" not in hint
+    assert settings.effective_batch_size() == (4, settings.SETTINGS_SOURCE)
+
+
+def test_saving_batch_mode_says_next_dictation(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        snapshot["compute_type"][0], snapshot["model_dir"][0], "sequential",
+        snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+    )
+    assert "applies to the next dictation" in hint
+    assert "restart" not in hint
+    assert settings.effective_batch_mode() == ("sequential", settings.SETTINGS_SOURCE)
+
+
+def test_saving_a_mix_mentions_both(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
+        snapshot["batch_above_sec"][0], 4,
+    )
+    assert "restart PushToTalk to apply" in hint
+    assert "applies to the next dictation" in hint
+
+
+def test_saving_updates_the_snapshot_so_a_second_save_is_a_no_op(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    chooser._apply_asr_values("int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
+                              snapshot["batch_above_sec"][0], snapshot["batch_size"][0])
+    hint = chooser._apply_asr_values("int8", snapshot["model_dir"][0],
+                                     snapshot["batch_mode"][0],
+                                     snapshot["batch_above_sec"][0],
+                                     snapshot["batch_size"][0])
+    assert hint == "Nothing changed."
+
+
+# ------------------------------------------------------------------ batch_mode combo
+class _FakeDpg:
+    """Just enough of the dearpygui surface for `_footer` / the ASR save button / the
+    batch_mode callback to work, so callbacks can be exercised without a real Dear PyGui
+    context."""
+
+    def __init__(self, values: dict[str, str] | None = None) -> None:
+        self.values: dict[str, str] = dict(values or {})
+        self.configured: dict[str, dict] = {}
+
+    def set_value(self, tag: str, value: str) -> None:
+        self.values[tag] = value
+
+    def get_value(self, tag: str) -> str:
+        return self.values[tag]
+
+    def configure_item(self, tag: str, **kwargs) -> None:
+        self.configured.setdefault(tag, {}).update(kwargs)
+
+
+@pytest.mark.parametrize("mode,visible", [
+    ("adaptive", True), ("sequential", False), ("batched", True),
+])
+def test_batch_above_visible_hides_only_for_sequential(mode, visible) -> None:
+    assert micui._batch_above_visible(mode) is visible
+
+
+def test_on_batch_mode_changed_hides_and_shows_the_batch_above_row(chooser) -> None:
+    chooser._dpg = _FakeDpg()
+    chooser._on_batch_mode_changed(app_data="sequential")
+    assert chooser._dpg.configured[micui._ASR_BATCH_ABOVE_ROW] == {"show": False}
+    chooser._on_batch_mode_changed(app_data="adaptive")
+    assert chooser._dpg.configured[micui._ASR_BATCH_ABOVE_ROW] == {"show": True}
+
+
+def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    chooser._dpg = _FakeDpg({
+        micui._ASR_COMPUTE: "int8",
+        micui._ASR_MODEL_DIR: snapshot["model_dir"][0],
+        micui._ASR_BATCH_MODE: snapshot["batch_mode"][0],
+        micui._ASR_BATCH_ABOVE: snapshot["batch_above_sec"][0],
+        micui._ASR_BATCH_SIZE: snapshot["batch_size"][0],
+    })
+    chooser._on_asr_save_clicked()
+    assert "restart PushToTalk to apply" in chooser._dpg.values[micui._ASR_HINT]
+    assert settings.effective_compute_type() == ("int8", settings.SETTINGS_SOURCE)
+
+
+# ------------------------------------------------------------------ mic reset
+def test_reset_clicked_goes_back_to_config_and_updates_the_footer(
+    chooser, settings_file, with_config_mic,
+) -> None:
+    settings.set_mic("Some Other Microphone")
+    chooser._dpg = _FakeDpg()
+    chooser._on_reset_clicked()
+    assert chooser._configured == with_config_mic
+    assert chooser._configured_source == settings.CONFIG_SOURCE
+    assert with_config_mic in chooser._dpg.values[micui._FOOTER]
+    assert settings.CONFIG_SOURCE in chooser._dpg.values[micui._FOOTER]
+
+
+def test_reset_clicked_with_no_config_default_is_unconfigured(
+    chooser, settings_file,
+) -> None:
+    settings.set_mic("Some Other Microphone")
+    chooser._dpg = _FakeDpg()
+    chooser._on_reset_clicked()
+    assert chooser._configured is None
+    assert chooser._configured_source == settings.UNCONFIGURED_SOURCE
+    assert "no microphone chosen yet" in chooser._dpg.values[micui._FOOTER]
+
+
+@pytest.fixture
+def with_config_mic(monkeypatch):
+    monkeypatch.setattr(cfg, "MIC", "Configured Default Microphone", raising=False)
+    return cfg.MIC
+
+
+# ------------------------------------------------------------------ tab structure
+class _RecordingDpg:
+    """Just enough of the dearpygui surface to run the real `_Chooser._build()` end to
+    end, so the tab refactor is checked by running the actual layout code rather than by
+    re-reading it. This never calls a real `dpg.create_context()`, so it does not run
+    into the "one context per process" limit the rest of this file avoids -- `_build()`
+    only ever touches `self._dpg`, which `run()` would normally have pointed at the real
+    module, and here points at this fake instead.
+
+    Records which `dpg.tab(label=...)` a tagged widget was created under, so the test
+    can assert that (say) the device table stayed under "Microphone" and the ASR combos
+    moved to "Model" without needing to open a window and look.
+    """
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> bool:
+            return False
+
+    def __init__(self) -> None:
+        self.tabs: list[str] = []
+        self.tag_tab: dict[str, str] = {}
+        self.values: dict[str, object] = {}
+        self.item_config: dict[str, dict] = {}
+        self.viewport_title: str | None = None
+        self._tab_stack: list[str] = []
+        self._uid = 0
+
+    def _record(self, tag) -> None:
+        if tag is not None and self._tab_stack:
+            self.tag_tab[tag] = self._tab_stack[-1]
+
+    # -- one-shot calls the real _build()/_load_font()/_make_themes() make -----------
+    def create_viewport(self, *, title=None, **kw) -> None:
+        self.viewport_title = title
+
+    def setup_dearpygui(self) -> None:
+        pass
+
+    def show_viewport(self) -> None:
+        pass
+
+    def set_primary_window(self, *a, **kw) -> None:
+        pass
+
+    def set_global_font_scale(self, *a, **kw) -> None:
+        pass
+
+    def add_font(self, *a, **kw):
+        return "font"
+
+    def bind_font(self, *a, **kw) -> None:
+        pass
+
+    def add_theme_color(self, *a, **kw) -> None:
+        pass
+
+    def bind_item_theme(self, *a, **kw) -> None:
+        pass
+
+    def delete_item(self, *a, **kw) -> None:
+        pass
+
+    def does_item_exist(self, tag) -> bool:
+        return tag in self.values
+
+    def get_value(self, tag):
+        return self.values.get(tag)
+
+    def set_value(self, tag, value) -> None:
+        self.values[tag] = value
+
+    def configure_item(self, tag, **kw) -> None:
+        self.item_config.setdefault(tag, {}).update(kw)
+
+    # -- context managers ---------------------------------------------------------
+    def font_registry(self):
+        return self._Ctx()
+
+    def theme(self):
+        return self._Ctx()
+
+    def theme_component(self, *a, **kw):
+        return self._Ctx()
+
+    def window(self, *a, **kw):
+        return self._Ctx()
+
+    def handler_registry(self):
+        return self._Ctx()
+
+    def tab_bar(self, *a, **kw):
+        return self._Ctx()
+
+    def child_window(self, *a, tag=None, **kw):
+        self._record(tag)
+        return self._Ctx()
+
+    def group(self, *a, tag=None, **kw):
+        self._record(tag)
+        return self._Ctx()
+
+    def table(self, *a, tag=None, **kw):
+        self._record(tag)
+        return self._Ctx()
+
+    def table_row(self, *a, **kw):
+        return self._Ctx()
+
+    def tab(self, *, label, **kw):
+        outer = self
+
+        class _TabCtx:
+            def __enter__(self_inner):
+                outer._tab_stack.append(label)
+                outer.tabs.append(label)
+                return self_inner
+
+            def __exit__(self_inner, *exc) -> bool:
+                outer._tab_stack.pop()
+                return False
+
+        return _TabCtx()
+
+    # -- everything else: add_text, add_combo, add_input_int, mvKey_Escape, ... -------
+    def __getattr__(self, name: str):
+        if name.startswith("mv"):
+            return name
+
+        def generic(*args, tag=None, default_value=None, **kwargs):
+            self._record(tag)
+            if tag is not None:
+                self.values.setdefault(tag, default_value)
+            self._uid += 1
+            return f"item_{self._uid}"
+
+        return generic
+
+
+def _run_build(chooser, monkeypatch) -> _RecordingDpg:
+    """Run `_build()` for real, through the fake above, without touching any real audio
+    device: an empty device list takes `_populate()`'s "no input devices at all" branch,
+    which returns before `_start_monitor()`/`LevelMonitor` are ever reached."""
+    monkeypatch.setattr(recorder, "physical_devices", lambda order: [])
+    fake = _RecordingDpg()
+    chooser._dpg = fake
+    chooser._build()
+    return fake
+
+
+def test_build_sets_the_settings_viewport_title(chooser, monkeypatch) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.viewport_title == "PushToTalk - settings"
+
+
+def test_microphone_widgets_live_under_the_microphone_tab(chooser, monkeypatch) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    for tag in (micui._TABLE_HOST, micui._DEVICE_LINE, micui._BAR, micui._READOUT,
+               micui._HINT, micui._FOOTER):
+        assert dpg.tag_tab[tag] == "Microphone"
+
+
+def test_model_widgets_live_under_the_model_tab(chooser, monkeypatch) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    for tag in (micui._ASR_COMPUTE, micui._ASR_MODEL_DIR, micui._ASR_BATCH_MODE,
+               micui._ASR_BATCH_ABOVE_ROW, micui._ASR_BATCH_ABOVE, micui._ASR_BATCH_SIZE,
+               micui._ASR_SOURCES, micui._ASR_HINT):
+        assert dpg.tag_tab[tag] == "Model"
+
+
+def test_batch_above_row_starts_visible_for_the_default_adaptive_mode(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ASR_BATCH_ABOVE_ROW] == {"show": True}
+
+
+def test_batch_above_row_starts_hidden_when_override_is_sequential(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_asr_override(batch_mode="sequential")
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ASR_BATCH_ABOVE_ROW] == {"show": False}
+
+
+def test_build_creates_exactly_three_tabs_in_order(chooser, monkeypatch) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.tabs == ["Microphone", "Model", "Hotkeys"]
+
+
+def test_hotkey_widgets_live_under_the_hotkeys_tab(chooser, monkeypatch) -> None:
+    dpg = _run_build(chooser, monkeypatch)
+    for tag in (micui._HK_REC, micui._HK_MIC, micui._HK_QUIT, micui._HK_REVIEW,
+               micui._HK_SOURCES, micui._HK_HINT):
+        assert dpg.tag_tab[tag] == "Hotkeys"
+
+
+# ------------------------------------------------------------------ hotkeys section
+def test_hotkey_snapshot_reflects_the_effective_settings(chooser, settings_file) -> None:
+    chooser._refresh_hotkey_snapshot()
+    assert chooser._hotkey_snapshot["hotkey_rec"] == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
+    assert chooser._hotkey_snapshot["hotkey_mic"] == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+    assert chooser._hotkey_snapshot["hotkey_quit"] == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+    assert chooser._hotkey_snapshot["hotkey_review"] == (cfg.HOTKEY_REVIEW,
+                                                         settings.CONFIG_SOURCE)
+
+
+def test_hotkey_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
+    settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K")
+    chooser._refresh_hotkey_snapshot()
+    assert chooser._hotkey_snapshot["hotkey_mic"] == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+
+
+def test_prefilled_hotkey_fields_come_from_the_effective_accessors(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_hotkeys(hotkey_quit="Ctrl+Alt+L")
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.values[micui._HK_REC] == cfg.HOTKEY_REC
+    assert dpg.values[micui._HK_MIC] == cfg.HOTKEY_MIC
+    assert dpg.values[micui._HK_QUIT] == "Ctrl+Alt+L"
+    assert dpg.values[micui._HK_REVIEW] == cfg.HOTKEY_REVIEW
+
+
+def test_saving_unchanged_hotkeys_reports_nothing_changed(chooser, settings_file) -> None:
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    hint = chooser._apply_hotkey_values(
+        snapshot["hotkey_rec"][0], snapshot["hotkey_mic"][0],
+        snapshot["hotkey_quit"][0], snapshot["hotkey_review"][0],
+    )
+    assert hint == "Nothing changed."
+
+
+def test_saving_a_changed_hotkey_always_says_restart(chooser, settings_file) -> None:
+    """Unlike the ASR tab, there is no live-apply case here -- every field needs a
+    restart, so the hint is unconditional."""
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    hint = chooser._apply_hotkey_values(
+        snapshot["hotkey_rec"][0], "Ctrl+Alt+K",
+        snapshot["hotkey_quit"][0], snapshot["hotkey_review"][0],
+    )
+    assert hint == "Saved -- restart PushToTalk to apply."
+    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+
+
+def test_saving_an_unparseable_hotkey_shows_the_rejection_message(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    hint = chooser._apply_hotkey_values(
+        snapshot["hotkey_rec"][0], "NotAKey",
+        snapshot["hotkey_quit"][0], snapshot["hotkey_review"][0],
+    )
+    assert hint.startswith("Could not save:")
+    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+
+
+def test_saving_a_duplicate_chord_shows_the_rejection_message(chooser, settings_file) -> None:
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    hint = chooser._apply_hotkey_values(
+        snapshot["hotkey_rec"][0], snapshot["hotkey_quit"][0],
+        snapshot["hotkey_quit"][0], snapshot["hotkey_review"][0],
+    )
+    assert hint.startswith("Could not save:")
+
+
+def test_saving_updates_the_hotkey_snapshot_so_a_second_save_is_a_no_op(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    chooser._apply_hotkey_values(snapshot["hotkey_rec"][0], "Ctrl+Alt+K",
+                                 snapshot["hotkey_quit"][0], snapshot["hotkey_review"][0])
+    hint = chooser._apply_hotkey_values(snapshot["hotkey_rec"][0], "Ctrl+Alt+K",
+                                        snapshot["hotkey_quit"][0],
+                                        snapshot["hotkey_review"][0])
+    assert hint == "Nothing changed."
+
+
+def test_on_hotkeys_save_clicked_reads_the_widgets_and_saves(chooser, settings_file) -> None:
+    chooser._refresh_hotkey_snapshot()
+    snapshot = chooser._hotkey_snapshot
+    chooser._dpg = _FakeDpg({
+        micui._HK_REC: snapshot["hotkey_rec"][0],
+        micui._HK_MIC: "Ctrl+Alt+K",
+        micui._HK_QUIT: snapshot["hotkey_quit"][0],
+        micui._HK_REVIEW: snapshot["hotkey_review"][0],
+    })
+    chooser._on_hotkeys_save_clicked()
+    assert chooser._dpg.values[micui._HK_HINT] == "Saved -- restart PushToTalk to apply."
+    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)

@@ -77,6 +77,24 @@ def test_resolve_says_what_to_do_when_nothing_matches(fake_devices) -> None:
         recorder.resolve("Blue Yeti", HOST_API_ORDER)
 
 
+def test_resolve_with_no_mic_configured_raises_a_distinct_type(fake_devices) -> None:
+    """None must never reach the substring match, where it would be indistinguishable
+    from an empty string and match every device."""
+    with pytest.raises(recorder.MicNotConfigured):
+        recorder.resolve(None, HOST_API_ORDER)
+
+
+def test_mic_not_configured_is_a_device_not_found(fake_devices) -> None:
+    """Existing `except DeviceNotFound` call sites must keep working unchanged."""
+    assert issubclass(recorder.MicNotConfigured, recorder.DeviceNotFound)
+
+
+def test_recorder_with_no_mic_configured_raises_on_resolve(fake_devices) -> None:
+    rec = recorder.Recorder(None, 16000, HOST_API_ORDER)
+    with pytest.raises(recorder.MicNotConfigured):
+        rec.resolve_device()
+
+
 # ------------------------------------------------------------------ names
 def test_display_name_folds_a_name_containing_a_line_break() -> None:
     """A real Bluetooth headset here is called ...Hands-Free%0\\r\\n;(JBL T460BT), and a

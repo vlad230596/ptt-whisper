@@ -13,15 +13,17 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 
 # ------------------------------- AUDIO INPUT --------------------------------
-# Substring of the input device name as Windows reports it. The old ffmpeg/DirectShow
-# name works verbatim here: PortAudio exposes the same string.
-# Ctrl+Alt+F8 lists every input device if this ever stops matching.
+# There is deliberately no MIC default here any more. A device name baked into this
+# file belongs to whichever machine wrote it -- exactly the friction settings.json (via
+# the chooser, Ctrl+Alt+M / `ptt mic`) exists to remove, and a fresh clone with no
+# choice made yet should wait for one instead of silently recording from a device that
+# happens to share a name with the previous machine's. `settings.effective_mic()`
+# returns None for "not configured", which every caller has to handle; `ptt doctor` and
+# `ptt setup` report that as a warning, not a failure. `ptt devices` lists every input
+# device.
 #
-# This is the *default*. Picking a microphone in the chooser (Ctrl+Alt+M, `ptt mic`)
-# writes SETTINGS_FILE, and that wins over this value -- see settings.py for why the
-# "everything is in config.py" rule has exactly this one exception. Which of the two is
-# in force is logged at startup and printed by `ptt devices`.
-MIC = "Microphone (High Definition Audio Device)"
+# To pin a default from config.py anyway (e.g. a headless machine with no chooser),
+# add `MIC = "..."` back here -- settings.json still wins over it, same as before.
 
 # Preferred host API, tried in order. WASAPI is the lowest-latency path to a shared-mode
 # capture device; DirectSound and MME are kept as fallbacks for odd drivers.
@@ -43,12 +45,20 @@ MIC_WINDOW_SIZE = (860, 640)  # px at 96 dpi, scaled up on a high-dpi display
 # Point MODEL_DIR somewhere else to try another model (large-v2, distil-large-v3);
 # it is passed straight to WhisperModel, so a bare name like "large-v3" also works and
 # downloads into the Hugging Face cache instead.
+#
+# Overridable per machine, like MIC used to be documented here: `model_dir` in
+# settings.json (chooser -> "ASR (this machine)") wins over this default. Unlike the
+# microphone, this needs a restart to take effect -- the model is constructed once at
+# startup and there is no reload path, so the running process keeps whatever it loaded.
+# `ptt setup` only ever fetches the model into *this* default location; an override
+# pointing somewhere else is a "you put it there" escape hatch, not something setup
+# manages.
 MODEL_DIR = str(_ROOT / "models" / "faster-whisper-large-v3")
 LOG_DIR = str(_ROOT / "logs")
 
 # The only file the app writes settings *to*. Everything in it overrides the matching
-# name here; it exists so that choosing a microphone from a list does not mean editing
-# Python. Delete it and the defaults in this file are back.
+# name here; it exists so that choosing a microphone (or the ASR settings below) from a
+# list does not mean editing Python. Delete it and the defaults in this file are back.
 SETTINGS_FILE = str(_ROOT / "settings.json")
 
 # Every successful utterance is archived as an <stamp>.mp3 + <stamp>.txt pair, so the
@@ -59,7 +69,15 @@ KEEP_AUDIO = True
 DATA_DIR = str(_ROOT / "dataset")
 
 # ------------------------------- RECOGNITION --------------------------------
-COMPUTE_TYPE = "float16"  # MUST stay float16 on RTX 50xx (int8 -> CUBLAS_STATUS_NOT_SUPPORTED)
+# This machine's default: RTX 5080 (Blackwell, sm_120) has no int8 IMMA kernels, so
+# int8 fails with CUBLAS_STATUS_NOT_SUPPORTED and float16 is the only option that works.
+# That is still a hardware fact on *this* GPU, not a preference -- but it is not
+# necessarily true of a second machine's GPU (e.g. an RTX 4060 Ti, which does have int8
+# kernels), so `compute_type` in settings.json (chooser -> "ASR (this machine)")
+# overrides this per machine. Changing it needs a restart: the model is built once at
+# startup and there is no reload path, so batch_above_sec/batch_size below are the only
+# two of these four that apply live.
+COMPUTE_TYPE = "float16"
 LANGUAGE = "ru"
 DEVICE = "cuda"  # explicit, so a CPU fallback fails loudly instead of silently
 
@@ -83,6 +101,15 @@ HOTWORDS = (
 # utterance: exact-case hits went 7/8 -> 8/8 ("RemoteTracking" was being lowercased by
 # hotwords alone), sentence punctuation is restored, and the trailing-silence
 # hallucination below stopped occurring entirely.
+#
+# This is only the default: a settings.json `hotwords` override (the review window,
+# `ptt review`) needs the *prompt* recomputed from the overriding hotwords too, or the
+# override would change what is spelled out to the model without changing how it is
+# taught to spell it -- asr.py reads settings.effective_hotwords() and calls
+# settings.initial_prompt_for() on it, fresh, every transcription. The formula below is
+# the same one-line expression as settings.initial_prompt_for(); it is duplicated rather
+# than imported from settings.py because settings.py already imports config.py, and the
+# reverse would be a circular import.
 INITIAL_PROMPT = "Термины проекта: " + ", ".join(HOTWORDS.split()) + "."
 
 # large-v3 emits "subtitle credit" phrases over trailing near-silence -- an artefact of
@@ -108,10 +135,28 @@ HALLUCINATIONS = (
     r"Amara\.org",
 )
 
+# Which strategy transcribe() uses, chosen explicitly rather than only inferred from
+# BATCH_ABOVE_SEC -- a huge threshold to force "no batching" is a magic-number hack, not
+# a real setting, which is exactly what the owner ran into reproducing a second machine's
+# forced-sequential mode here. Three values: "adaptive" is the per-machine default and
+# today's behaviour (batched above BATCH_ABOVE_SEC seconds, sequential below);
+# "sequential" always uses the plain model (batch_above_sec/batch_size irrelevant);
+# "batched" always uses the batched pipeline (batch_above_sec irrelevant, batch_size
+# still applies). Overridable per machine via settings.json (chooser -> "Model" tab),
+# read fresh on every transcription like the pair below -- see
+# settings.effective_batch_mode().
+BATCH_MODE = "adaptive"
+
 # Batched inference splits the audio across VAD chunks and decodes them in parallel.
 # Re-measured in-process on a 35.4 s utterance: 2.06 s sequential -> 1.54 s batched,
 # with slightly better sentence punctuation. On short clips there is only one VAD chunk
-# and nothing to parallelise, hence the length threshold.
+# and nothing to parallelise, hence the length threshold -- only consulted when
+# BATCH_MODE is "adaptive" (see above).
+#
+# Overridable per machine via settings.json (chooser -> "Model" tab), and unlike
+# COMPUTE_TYPE/MODEL_DIR above, this pair is read fresh on every transcription --
+# asr.py calls settings.effective_batch_above_sec()/effective_batch_size() per call, so
+# a change here applies to the very next dictation, no restart.
 BATCH_ABOVE_SEC = 15
 BATCH_SIZE = 8
 
@@ -121,10 +166,9 @@ HOTKEY_REC = "F8"
 
 # Command hotkeys. A chord is "Ctrl+Alt+X"; modifiers are Ctrl, Alt, Shift, Win.
 # A chord on the same key as HOTKEY_REC wins over dictation when its modifiers are held.
-HOTKEY_LIST_DEVICES = "Ctrl+Alt+F8"
-HOTKEY_TEST_MODE = "Ctrl+Alt+T"
-HOTKEY_MIC = "Ctrl+Alt+M"  # the microphone chooser, with a live level meter
+HOTKEY_MIC = "Ctrl+Alt+M"  # the settings window, with a live level meter
 HOTKEY_QUIT = "Ctrl+Alt+Q"
+HOTKEY_REVIEW = "Ctrl+Alt+R"  # opens `ptt review` as its own process -- see app.py
 
 MIN_REC_MS = 350  # ignore accidental taps shorter than this
 
@@ -167,7 +211,7 @@ PAUSE_MEDIA = True
 # Which players to touch, matched as case-insensitive substrings of the session's
 # AppUserModelId. Empty tuple = every session that is currently playing.
 # Known ids on this machine: "ru.yandex.desktop.music" (Яндекс.Музыка).
-# Ctrl+Alt+F8 also prints the live session list.
+# `ptt devices` also prints the live session list.
 PAUSE_MEDIA_APPS: tuple[str, ...] = ()
 
 # ------------------------------- APPEARANCE ---------------------------------

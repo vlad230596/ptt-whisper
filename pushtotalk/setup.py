@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 
 from . import config as cfg
-from . import doctor, model, service
+from . import doctor, model, service, settings
 
 
 def _title(text: str) -> None:
@@ -97,13 +97,24 @@ def _step_machine(root: Path) -> doctor.Report:
 
 def _step_model(repo: str, skip: bool) -> bool:
     _title("2. Model")
-    directory = Path(cfg.MODEL_DIR)
     if skip:
         _info("skipped (--skip-model)")
         return True
+    # Check presence against the *effective* model_dir -- a machine already pointed at
+    # an override should not be told its (unrelated) default location is missing. But
+    # fetching only ever targets the config.py default: an override is a "you put it
+    # there" escape hatch, not something setup manages (see MODEL_DIR's comment).
+    effective_dir, source = settings.effective_model_dir()
+    directory = Path(effective_dir)
     gaps = model.missing(directory)
     if not gaps:
-        _good(f"already present: {directory} ({model.size_gb(directory):.2f} GB)")
+        _good(f"already present: {directory} (from {source}) "
+              f"({model.size_gb(directory):.2f} GB)")
+        return True
+    if source == settings.SETTINGS_SOURCE:
+        _note(f"model_dir override ({directory}) is missing: {', '.join(gaps)} -- setup "
+              f"only fetches into the default location, {cfg.MODEL_DIR}; put a complete "
+              f"model at the override or clear it in the chooser's ASR section")
         return True
     _info(f"missing: {', '.join(gaps)}")
     _info(f"downloading {repo} -> {directory} (about 2.9 GB, this takes a while)")
@@ -222,9 +233,12 @@ def main(
     # either, so the fallback has to be spelled `.\ptt`.
     prefix = ".\\" if needs_prefix else ""
     hints = []
-    if any(problem.lower().startswith("microphone") for problem in report.failures):
-        hints.append((f"{prefix}ptt mic",
-                      "choose a microphone -- the default is the developer's device"))
+    # Scans warnings as well as failures: an unconfigured microphone is a warning (a
+    # legitimate first-run state, now that there is no config.py default to fall back
+    # to), while a real mismatch is still a failure -- either way the hint is the same.
+    if any(problem.lower().startswith("microphone")
+           for problem in report.failures + report.warnings):
+        hints.append((f"{prefix}ptt mic", "choose a microphone"))
     else:
         hints.append((f"{prefix}ptt devices", "list microphones and resolve the chosen one"))
     hints += [

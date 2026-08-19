@@ -32,6 +32,13 @@ class DeviceNotFound(RuntimeError):
     pass
 
 
+class MicNotConfigured(DeviceNotFound):
+    """No microphone has ever been chosen -- distinct from DeviceNotFound so a caller
+    that wants to tell "nothing configured yet" (a fresh machine, informational) apart
+    from "configured, but that device is gone" (a real mismatch, an error) can catch this
+    first. Existing `except DeviceNotFound` call sites keep working unchanged."""
+
+
 def input_devices() -> list[dict]:
     """Every input device, annotated with its host API name."""
     out = []
@@ -90,17 +97,26 @@ def _rank(api: str, host_api_order: tuple[str, ...]) -> int:
         return len(host_api_order)
 
 
-def resolve(mic: str, host_api_order: tuple[str, ...]) -> dict:
+def resolve(mic: str | None, host_api_order: tuple[str, ...]) -> dict:
     """The device this program will actually open for `mic`.
 
     Several entries can match one name -- the same microphone is exposed once per host
     API -- so the winner is the one highest in `host_api_order`.
+
+    `mic=None` raises `MicNotConfigured` before any substring matching runs. This is not
+    just a friendlier message: an empty or missing name must never be allowed to reach
+    `_matches`, where it would match *every* device rather than none.
     """
+    if mic is None:
+        raise MicNotConfigured(
+            "no microphone is configured yet "
+            "(Ctrl+Alt+M or `ptt mic` chooses one, `ptt devices` lists what is available)"
+        )
     candidates = [d for d in input_devices() if _matches(d["name"], mic)]
     if not candidates:
         raise DeviceNotFound(
             f"no input device matches {mic!r} "
-            f"(Ctrl+Alt+M chooses one, Ctrl+Alt+F8 lists what is available)"
+            f"(Ctrl+Alt+M chooses one, `ptt devices` lists what is available)"
         )
     return min(candidates, key=lambda device: _rank(device["api"], host_api_order))
 
@@ -170,7 +186,8 @@ def negotiate(device: dict, target_rate: int) -> tuple[int, int]:
 class Recorder:
     """One microphone, opened on demand. Not reentrant: one recording at a time."""
 
-    def __init__(self, mic: str, sample_rate: int, host_api_order: tuple[str, ...]) -> None:
+    def __init__(self, mic: str | None, sample_rate: int,
+                host_api_order: tuple[str, ...]) -> None:
         self._mic = mic
         self._target_rate = sample_rate
         self._host_api_order = host_api_order
@@ -183,10 +200,10 @@ class Recorder:
 
     # ------------------------------------------------------------------ device
     @property
-    def mic(self) -> str:
+    def mic(self) -> str | None:
         return self._mic
 
-    def set_mic(self, mic: str) -> None:
+    def set_mic(self, mic: str | None) -> None:
         """Point at another microphone from the next capture on.
 
         Deliberately safe to call at any time: the device is resolved inside `start()`,

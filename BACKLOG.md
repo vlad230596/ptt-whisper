@@ -165,14 +165,21 @@ both the status display and the control surface:
 
 - **Settings, changed live:** pin the recognition language instead of relying on
   `multilingual`; pick which hotword list is active, per project, rather than maintaining
-  the one global `HOTWORDS` string; toggle media pausing, adaptive spacing, test mode.
-- **Key bindings, rebound without editing Python.** `HOTKEY_REC = "F8"` is a bad default
-  that only survives because it was convenient on the machine this was written on: F8 is
-  swallowed globally, so debugger step-over and VS Code's "Go to Next Problem" die while
-  the app runs. Rebinding it should be a click, and the panel should say when the chosen
-  chord is already claimed by something else. `hotkeys.py` already parses chords from
-  strings, so the parsing side is done — what is missing is somewhere to put the answer
-  and a way to re-register the hook without a restart.
+  the one global `HOTWORDS` string; toggle media pausing, adaptive spacing.
+- **Key bindings, rebound without editing Python — partly done.** `HOTKEY_REC = "F8"` is a
+  bad default that only survives because it was convenient on the machine this was written
+  on: F8 is swallowed globally, so debugger step-over and VS Code's "Go to Next Problem"
+  die while the app runs. As of the "Hotkeys" tab in the settings window, all four
+  bindings (`hotkey_rec`/`hotkey_mic`/`hotkey_quit`/`hotkey_review`) are viewable, editable
+  and validated (`settings.set_hotkeys`, via `hotkeys.parse_chord`, with a check that no
+  two of the four resulting chords collide) — but it is view-and-restart only: saving
+  writes `settings.json` and the window says so, but the running hook does not pick it up
+  until PushToTalk restarts. What is still missing, and still open: **re-registering the
+  hook live**, and telling the owner when a chosen chord is already claimed by something
+  else *outside* this app (a global hotkey some other program owns). `hotkeys.py` already
+  parses chords from strings and now also rejects intra-app collisions, so the parsing and
+  same-app-conflict sides are done; live teardown/reinstall of `WH_KEYBOARD_LL` and
+  cross-application conflict detection are the remaining work.
 - **Performance metrics:** per-utterance record/inference times, sequential vs batched,
   where the time actually goes. All of it is already logged — this is a view over it.
 - **History:** the last dictations with their audio, replayable. Which turns the
@@ -201,6 +208,17 @@ both the status display and the control surface:
 ---
 
 ## 6. Corrections in the archive, and regression tests built on them
+
+**Update — the interactive half is done.** `ptt review` (a standalone window,
+`pushtotalk/review.py`) and `ptt fix` (`pushtotalk/cli.py`) both exist now: browsing,
+searching, replaying, correcting/confirming a verdict, editing `HOTWORDS` and
+re-transcribing a recording immediately to compare against the archived text, all
+through the `.fixed.txt` scheme described below (`archive.list_entries`/`archive.verdict`
+classify, `archive.confirm_correct`/`archive.write_correction` write). **What is still
+open is the automated regression run** described under "The regression run" further
+down: a CER sweep across every `.fixed.txt` pair, run as a deliberate check before and
+after a change to `HOTWORDS`, the prompt, VAD or the model, rather than something clicked
+through by hand one recording at a time. That part has not been built.
 
 **What:** every utterance is already kept as `dataset\ptt_<stamp>.mp3` + `.txt` (plus
 `.raw.txt` when the hallucination filter changed something). What is missing is a
@@ -317,3 +335,70 @@ targets exactly one GPU generation at a time.
 **So the sequencing is:** keep the source zip as the supported path; do the bundle only if
 someone other than the owner actually needs it, and start by measuring a pruned `cudnn`,
 because if that does not get comfortably under the cap the rest is wasted effort.
+
+---
+
+## 8. The start of the phrase gets cut off — the recording window needs a lead-in, per machine
+
+**Reported 2026-08-13**, from ordinary use on a second machine (RTX 4060 Ti, a different
+microphone): the first word, or the first part of it, is regularly missing from the
+transcription. Not seen on the machine this was developed on, which is the whole point —
+whatever the number turns out to be, it is not going to be the same number everywhere, and
+the owner's request is exactly that: **a recording-window policy that is per machine, not a
+constant compiled into `config.py`.**
+
+**The mechanism is not a mystery, and it is on the front edge.** There is `TAIL_MS` for
+speech that trails the key release and nothing at all for speech that precedes the first
+captured sample — because until now there was assumed to be none.
+[`Recorder.start()`](pushtotalk/recorder.py) resolves the device, negotiates the rate,
+*constructs* `sd.InputStream` and only then calls `.start()`, all of it after the key went
+down. Everything before the first callback is silence that was never recorded: device open,
+format negotiation, the WASAPI period, and on a device that needs resampling, more. A person
+who starts speaking as they press — which is the natural way to use push-to-talk — loses
+exactly that much.
+
+**Measure before choosing a fix.** The cost is invisible today because nothing times it:
+
+- Timestamp the key-down in `app.py` and the first block in `Recorder._callback`, and log
+  the delta. That single number, per machine and per device, is the whole problem statement,
+  and it belongs in the log next to the existing `recording on [n] ...` line.
+- Split it: time `sd.InputStream(...)` construction separately from `.start()` separately
+  from the first callback. They have different fixes, and only one of them is avoidable
+  without keeping the device open.
+- Do it on both machines. If the fast one measures 30 ms and the slow one 400 ms, that
+  settles both the mechanism and the per-machine argument.
+
+**Options, in increasing order of what they cost you:**
+
+1. **Pre-arm the stream.** Build the `InputStream` once — after the microphone is chosen or
+   at startup — and only `start()`/`stop()` it per utterance. Removes device open and format
+   negotiation from the critical path; does not remove the first-period latency. The device
+   is then held open by this process for its whole life, which shows in Windows' microphone
+   indicator and can block another application that wants it exclusively. Also breaks the
+   current "the microphone is re-resolved every dictation" behaviour that makes `ptt mic`
+   take effect without a restart — that has to keep working.
+2. **A ring buffer of the last N ms, always running.** The real fix: keep capturing
+   continuously into a circular buffer (say 500 ms, ~32 KB at 16 kHz float32) and, on
+   key-down, prepend its contents to the utterance. Recovers audio from *before* the key,
+   which is the only thing that helps someone who speaks slightly early. Costs a permanently
+   open microphone and a permanently running callback, and it means audio the user never
+   asked to record exists in memory — never written to disk unless a dictation starts, and
+   that constraint has to be explicit in the code and in the README, or it is a surprise in
+   a tool whose whole selling point is that nothing leaves the machine.
+3. **`latency="low"` on the stream.** One argument, worth including in the measurement
+   because it is free to try, but it changes the period size rather than the open cost —
+   expect it to help least.
+
+**Design notes:**
+
+- Whatever lands, the setting is `LEAD_MS` next to `TAIL_MS`, with the same style of comment:
+  the measurement that produced the value, on which machine. Its natural home is the
+  per-machine settings file from item 5, not `config.py` — this is the second setting after
+  the microphone that is provably machine-specific, which strengthens that item considerably.
+- Do not "fix" this by inflating `MIN_REC_MS` or `TAIL_MS`. They are the other end of the
+  utterance and touching them changes nothing at the front.
+- The regression corpus in item 6 would show this directly: a truncated first word is a
+  recognition error with a known cause, and re-decoding an affected `.mp3` proves whether the
+  audio was lost at capture (the recording itself starts mid-word — nothing downstream can
+  recover it) or merely mis-decoded. **Check that first on the reported cases**: it is one
+  listen, and it separates this item from item 3's punctuation bug conclusively.
