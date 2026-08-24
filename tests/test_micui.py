@@ -114,6 +114,8 @@ def test_asr_snapshot_reflects_the_effective_settings(chooser, settings_file) ->
     assert chooser._asr_snapshot["batch_above_sec"] == (cfg.BATCH_ABOVE_SEC,
                                                         settings.CONFIG_SOURCE)
     assert chooser._asr_snapshot["batch_size"] == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["speech_pad_ms"] == (cfg.SPEECH_PAD_MS,
+                                                       settings.CONFIG_SOURCE)
 
 
 def test_asr_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
@@ -134,6 +136,7 @@ def test_saving_unchanged_asr_values_reports_nothing_changed(chooser, settings_f
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+        snapshot["speech_pad_ms"][0],
     )
     assert hint == "Nothing changed."
 
@@ -144,6 +147,7 @@ def test_saving_a_restart_field_says_restart(chooser, settings_file) -> None:
     hint = chooser._apply_asr_values(
         "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+        snapshot["speech_pad_ms"][0],
     )
     assert "restart PushToTalk to apply" in hint
     assert "next dictation" not in hint
@@ -155,7 +159,7 @@ def test_saving_a_live_field_says_next_dictation(chooser, settings_file) -> None
     snapshot = chooser._asr_snapshot
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
-        snapshot["batch_above_sec"][0], 4,
+        snapshot["batch_above_sec"][0], 4, snapshot["speech_pad_ms"][0],
     )
     assert "applies to the next dictation" in hint
     assert "restart" not in hint
@@ -171,6 +175,7 @@ def test_saving_batch_mode_says_next_dictation(chooser, settings_file) -> None:
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], "batched",
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+        snapshot["speech_pad_ms"][0],
     )
     assert "applies to the next dictation" in hint
     assert "restart" not in hint
@@ -182,7 +187,7 @@ def test_saving_a_mix_mentions_both(chooser, settings_file) -> None:
     snapshot = chooser._asr_snapshot
     hint = chooser._apply_asr_values(
         "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
-        snapshot["batch_above_sec"][0], 4,
+        snapshot["batch_above_sec"][0], 4, snapshot["speech_pad_ms"][0],
     )
     assert "restart PushToTalk to apply" in hint
     assert "applies to the next dictation" in hint
@@ -194,11 +199,13 @@ def test_saving_updates_the_snapshot_so_a_second_save_is_a_no_op(
     chooser._refresh_asr_snapshot()
     snapshot = chooser._asr_snapshot
     chooser._apply_asr_values("int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
-                              snapshot["batch_above_sec"][0], snapshot["batch_size"][0])
+                              snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+                              snapshot["speech_pad_ms"][0])
     hint = chooser._apply_asr_values("int8", snapshot["model_dir"][0],
                                      snapshot["batch_mode"][0],
                                      snapshot["batch_above_sec"][0],
-                                     snapshot["batch_size"][0])
+                                     snapshot["batch_size"][0],
+                                     snapshot["speech_pad_ms"][0])
     assert hint == "Nothing changed."
 
 
@@ -246,6 +253,7 @@ def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file)
         micui._ASR_BATCH_MODE: snapshot["batch_mode"][0],
         micui._ASR_BATCH_ABOVE: snapshot["batch_above_sec"][0],
         micui._ASR_BATCH_SIZE: snapshot["batch_size"][0],
+        micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
     })
     chooser._on_asr_save_clicked()
     assert "restart PushToTalk to apply" in chooser._dpg.values[micui._ASR_HINT]

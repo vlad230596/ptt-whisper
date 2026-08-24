@@ -218,6 +218,12 @@ class Engine:
         # word list *and* the prompt that teaches casing, or the override would be half
         # applied. cfg.HOTWORDS/cfg.INITIAL_PROMPT are only the defaults now.
         hotwords, _ = settings.effective_hotwords()
+        # Read fresh on every call, same as hotwords above: a settings.json
+        # `speech_pad_ms` override (chooser -> "Model" tab) is a per-machine, opt-in
+        # attempt at the run-on/unpunctuated decoding bug in CLAUDE.md's "Known
+        # limitations" (see config.py's SPEECH_PAD_MS and BACKLOG item 16) and has to
+        # reach the very next dictation, not just the next restart.
+        speech_pad_ms, _ = settings.effective_speech_pad_ms()
         options = dict(
             language=cfg.LANGUAGE,
             multilingual=True,
@@ -232,6 +238,10 @@ class Engine:
             # empty. On real speech it changes nothing: the same 35 s utterance
             # decoded to a byte-identical 526 characters either way.
             vad_filter=vad,
+            # Only speech_pad_ms is overridden here; faster-whisper's own VadOptions
+            # defaults (threshold, min_silence_duration_ms, etc.) apply to everything
+            # else -- there is no other vad_parameters use in this project to preserve.
+            vad_parameters={"speech_pad_ms": speech_pad_ms},
         )
         # Read fresh on every call (unlike load() above) -- this is the entire mechanism
         # that makes a settings.json change apply to the very next dictation instead of

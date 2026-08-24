@@ -1132,3 +1132,321 @@ dictation, same as before — the "no bar with no data yet" behaviour is unchang
 `tests/test_app.py`'s "OSD RTF calibration" section for the regression tests, including a
 small baked-in fixture shaped like the real outlier that asserts the new logic recovers
 where a naive EWA would still be visibly off.
+
+---
+
+## 16. A third run-on-lowercase instance, on the sequential path this time — `speech_pad_ms` is a promising, unconfirmed lever
+
+**Why this is here:** `dataset/ptt_20260824_120803_6.mp3` (589.0 s, RTX 5080, `float16`,
+sequential path — `batch_mode` resolving to something other than `"batched"`/
+`"adaptive"`-over-threshold on this machine) produced a transcript with a run-on,
+unpunctuated, all-lower-case stretch covering roughly the opening third to half of the
+text, plus a separate 13x-repeated-word glitch ("Подчинение" x13) elsewhere in the same
+decode. This is neither of the two shapes already in CLAUDE.md's "Known limitations": not
+the batched-VAD-single-chunk bug (this file went through the sequential path), and a
+different shape from item 14's ALL-CAPS sequential-path bug (lower-case here, not upper,
+and the repeated-word glitch has no counterpart in item 14's writeup). A sequential re-decode
+with the same production options (VAD on, default `vad_parameters`) came back clean of the
+13x-repeat glitch and was saved as `dataset/ptt_20260824_120803_6.fixed.txt` via
+`archive.write_correction()` — but that correction *itself* still had the unpunctuated-
+opening problem, just with a different extent.
+
+**The same non-reproduction pattern item 14 already established, a third time.** Two
+decodes of the identical archived `.mp3`, same session, same production options, gave
+different boundaries for how much of the opening stayed unpunctuated — 20%, 30%, and 48%
+of the transcript were each observed at different points depending on exact decode
+parameters, not a single reproducible cutoff. Item 14 found the same thing on a different
+machine, for a different (ALL-CAPS) failure shape, and attributed it there to the
+mp3 round-trip (`float32 → int16 → libmp3lame → float32`) being lossy enough to move a
+knife-edge decode onto the other side of whatever threshold triggers the degeneration. That
+explanation is consistent with what was seen here too — nothing here contradicts it — but
+it was not independently re-derived this session; this item is additional evidence for the
+same open problem, not a re-proof of the mechanism.
+
+**What was measured:** a 285 s slice (the recording's opening, trimmed to the region where
+the degeneration was worst) was re-decoded 7 ways through the real
+`pushtotalk.asr.Engine`/`WhisperModel`, production `hotwords`/`initial_prompt` from
+`settings.effective_hotwords()`/`initial_prompt_for()`, `vad_filter=True`:
+
+| variant | punct / 100 chars | temperature fallbacks |
+| --- | ---: | ---: |
+| baseline (production defaults) | 0.46 | 7 |
+| peak-normalized audio | 0.33 | 6 |
+| +300 ms padding at the start of the clip | 0.25 | 7 |
+| -150 ms trimmed from the start of the clip | 0.30 | 3 |
+| `vad_parameters={"min_silence_duration_ms": 500}` | 2.53 | 5 |
+| `vad_parameters={"speech_pad_ms": 600}` (default 400) | **6.70** | **0** |
+| `condition_on_previous_text=False` | 1.53 | 0 |
+
+**Reading it:** loudness normalization and start-of-clip time-shifting (padding or
+trimming a few hundred ms) made essentially no difference — all four of those rows sit in
+the same broken 0.25–0.46 punct-density range the baseline does, which rules out "quiet
+audio" and "frame/VAD misalignment at the very start of the clip" as the cause.
+`min_silence_duration_ms=500` (the lever item 10's batching-bug entry already tried and
+called fragile there) moved the needle some (2.53) but nowhere near a fully punctuated
+transcript. `condition_on_previous_text=False` zeroed the temperature fallbacks and roughly
+tripled punct density over baseline (1.53) — a real improvement, but far short of clean,
+so conditioning-collapse alone does not explain the whole effect either, consistent with
+item 14's finding that turning conditioning off is not a safe general fix (it traded one
+failure for a different one there). **`speech_pad_ms=600` was the only variant that came
+back fully punctuated and correctly cased with zero temperature fallbacks** (6.70 punct/100,
+against baseline's 0.46) — a lever not tried by either of the two existing "Known
+limitations" entries, and one that had not occurred to either investigation before now.
+That it worked while `min_silence_duration_ms` (a different VAD parameter) only partially
+worked points at VAD chunk *boundaries* specifically — how much audio padding is kept
+around a detected speech region — rather than at silence duration thresholds or at
+context-conditioning collapse on their own.
+
+**Explicitly not yet confirmed, and not ready for a `config.py`/`settings.json` change:**
+
+- Each of the 7 variants above was run **once**. There is no repeat-decode check for
+  determinism the way item 14's investigation ran 6 repeats before drawing any conclusion —
+  and this item's own opening paragraph shows the underlying bug's boundary is *not* stable
+  between decodes of the same archived audio, which is exactly the situation where a
+  single favorable run is the weakest kind of evidence.
+- The 285 s slice is not the full 589 s recording, so "fixed the opening" was checked
+  directly but "stays clean for the rest of a long recording" was not checked by this
+  measurement (see the next paragraph for where that check actually happened).
+- Proper validation, before `speech_pad_ms` is considered for anything beyond a one-off
+  `.fixed.txt` correction, needs the same rigor item 14 used: 5-6 repeat decodes each of
+  baseline and `speech_pad_ms=600` on this same clip, checking whether either one is
+  byte-identical across its own repeats and whether `speech_pad_ms=600` reliably beats
+  baseline every time or only found a lucky decode once.
+
+**Applied narrowly, not generally:** the full 589 s file was re-decoded once with
+`vad_parameters={"speech_pad_ms": 600}` (VAD otherwise at its defaults) through the same
+`Engine`/`WhisperModel` path, and it came back fully punctuated and correctly cased for the
+whole recording, zero temperature fallbacks, no repetition glitch (max consecutive
+repeated-word run of 2, an ordinary emphatic repeat — "рос, рос, рос" — not the earlier
+13x glitch). That transcript replaced the previous `dataset/ptt_20260824_120803_6.fixed.txt`
+via `archive.write_correction()` — the same function `ptt review`/`ptt fix` use — as the
+best-available correction for *this one recording*. That is item 6's per-recording
+`.fixed.txt` mechanism doing exactly what it is for; it is **not** a `settings.json` or
+`config.py` change, and should not be read as one. Given the single-run caveat above, even
+this one file's clean result should be read as "the best take obtained so far," not as
+proof the setting would hold up on a repeat decode of the same audio.
+
+**Update, same day — `speech_pad_ms=600` overcorrects; `500` is the better candidate.**
+`600` fixed the opening/repetition bug on the full 589 s file, but a closer read of that
+same decode found a second cost that had not been checked for when `600` was first tried:
+it also drove the ellipsis count from baseline's roughly-natural rate up to something that
+reads like an artifact, not speech. A third full-file decode at `speech_pad_ms=500` was run
+to see whether a smaller nudge could get the same fix without that cost:
+
+| variant | punct / 100 chars | "..." count (full file) | temp. fallbacks | opening/repetition bug |
+| --- | ---: | ---: | ---: | --- |
+| 400 (default, archived baseline) | 2.73 | 9 | — | present |
+| 500 | 4.44 | 11 | 0 | absent |
+| 600 | 8.99 | **104** | 0 | absent |
+
+`600`'s 104 ellipses against baseline's 9 is an order of magnitude more sentence breaks of
+that specific shape than the speaker's actual speech pattern produces — read in context,
+these land on the speaker's brief natural pauses, which `speech_pad_ms=600`'s wider VAD
+padding is evidently turning into spurious trailing-off markers rather than genuine
+self-corrections. This is a real cost that the original single-run "came back fully
+punctuated and correctly cased" framing above did not surface, because full punctuation
+density was the only thing checked at the time. `500` fixes the same underlying bug — same
+qualitative checks as before: no run-on unpunctuated stretch, no 13x repetition glitch, 0
+temperature fallbacks — while landing at 11 ellipses, close to baseline's 9, and a read of
+those 11 in context finds them consistent with genuine trailing-off/self-correction, not
+artifacts of the padding.
+
+This does not clear the "explicitly not yet confirmed" list above — it is now **two**
+independent single-run measurements (`600` and `500`) that each fix the bug on this
+recording rather than one, which is more evidence than before but still not item-14's
+5-6-repeat determinism check, and the boundary-instability problem this item opened with
+(the same archived audio decoding to different unpunctuated-fraction results depending on
+exact parameters) has not been re-examined for either `500` or `600` specifically. What
+this update changes is the ranking between the two candidates: if/when that repeat-decode
+validation happens, `500` is the one worth validating first, not `600` — it reaches the
+same fix at a much smaller, more baseline-like side effect.
+
+`dataset/ptt_20260824_120803_6.fixed.txt` was updated again, from the `600` decode to this
+`500` decode, via the same `archive.write_correction()` call as before. It remains item 6's
+per-recording workaround mechanism, not a `settings.json`/`config.py` change — that
+distinction from the paragraph above still holds, only the specific correction text
+changed.
+
+**Update, 2026-08-24 — the plumbing to try this per machine now exists, the fix itself is
+still not confirmed.** `speech_pad_ms` was added as an eighth `settings.json` ASR override
+key (`config.py`'s `SPEECH_PAD_MS = 400`, `settings.effective_speech_pad_ms()`/
+`settings.set_asr_override(speech_pad_ms=...)`, `asr.py` reading it fresh per call via
+`vad_parameters={"speech_pad_ms": ...}`, a numeric field on the chooser's "Model" tab),
+exactly the same shape `batch_mode`/`compute_type` already use — see `CLAUDE.md`'s
+`settings.json` section for the mechanism itself. The project-wide default in `config.py`
+is unchanged at `400` (faster-whisper's own default). This owner can now set `500` from
+the Settings window's Model tab without a `config.py` edit or a restart (it is read fresh
+per transcription, no different from `batch_mode`), to keep using the better-supported
+candidate above on live dictation while the underlying question — whether `500` actually
+holds up under the repeat-decode determinism check this item's "explicitly not yet
+confirmed" list still calls for — remains open. Adding the setting is not a verdict on the
+fix; nothing above about single-run evidence or boundary instability has been re-examined.
+
+---
+
+## 17. `multilingual=True` lets temperature-fallback degeneration leak into foreign scripts — `speech_pad_ms=500` suppressed it on one case, but is not a reliable fix on repeat decode
+
+**Why this is here:** `dataset/ptt_20260824_152550_2.mp3` (288.4 s) archived with a garbled
+clause around 117–150 s — the same temperature-fallback degeneration shape as item 14/16
+(`temperature=1.0`, `avg_logprob=-3.227` there vs. `-0.09..-0.23` elsewhere,
+`temperature_fallbacks=7`) — but with a symptom neither of those items reported: the
+degenerate stretch leaked **foreign scripts** into an otherwise all-Russian transcript —
+German "ß", Spanish "niño", Korean Hangul, and a full hallucinated English sentence about
+an "official application".
+
+**Isolated to `multilingual=True` specifically, not just "a bad decode."** `asr.py` passes
+both `language=cfg.LANGUAGE` ("ru", hard-pinned) and `multilingual=True` to
+`WhisperModel.transcribe()`. `multilingual=True` makes faster-whisper re-run language
+detection periodically rather than trusting the pin for the whole recording, and that
+re-detection is exactly what can fire during a low-confidence/temperature-fallback window.
+A/B, same exact-bytes `logs/last_captureBug.wav` (the rolling lossless debug capture, not
+the archived lossy mp3 — see below), same pinned `language="ru"`, only `multilingual`
+changed:
+
+| `multilingual` | 117–150 s region | foreign script |
+| --- | --- | --- |
+| `True` (production) | degenerate (temperature fallback) | **present** (German/Spanish/Korean + an English hallucinated sentence) |
+| `False` | still degenerate (temperature fallback did not go away) | **absent** — stayed 100% Cyrillic nonsense |
+
+So `multilingual=True` is not the cause of the underlying temperature-fallback collapse —
+that happened either way — but it is what lets the collapse manifest as script-leakage
+instead of staying Russian-only garbage.
+
+**`speech_pad_ms=500` (item 16's unconfirmed candidate) suppressed both symptoms together
+on one decode of this clip** (temperature 0.0/0.6 instead of 1.0 in the 117–150 s window,
+`avg_logprob` recovered to -0.25/-0.33, coherent content — "на C Sharp" instead of
+nonsense) — `multilingual` was left at `True` for that run. That is a single decode, and it
+does not separate "fixes the trigger" from "fixes the symptom": since the leakage only
+happens *during* a fallback, removing the fallback removes the opportunity for it to leak,
+without saying anything about whether `multilingual=True` itself is the right setting.
+
+**Repeat-decode check, done for this item specifically (item 16 flagged this as missing
+for its own `speech_pad_ms` candidate — this is that check, on this stamp):** the exact
+`logs/last_captureBug.wav` bytes, same production `Engine`/`WhisperModel.transcribe()`
+options, `multilingual=True` unchanged, `vad_parameters={"speech_pad_ms": 500}`, decoded
+**8 times** in one process (model loaded once):
+
+| clean (no foreign script, no temp ≥1.0 in 105–155 s) | count |
+| --- | ---: |
+| yes | 4 / 8 |
+| no, degenerate but no foreign leak | 2 / 8 |
+| no, degenerate **with** foreign leak | 2 / 8 |
+
+**Not a reliable fix — roughly a coin flip on this clip**, not the single clean run this
+item's evidence section above (and the session that produced it) might read as. This is
+consistent with faster-whisper's temperature-fallback schedule using real sampling once
+`temperature > 0` (no seed is exposed through `WhisperModel.transcribe()`'s API), so a
+decode that falls back at all is expected to vary run to run — `speech_pad_ms=500` shifts
+the odds of *needing* the fallback in the first place, it does not make the outcome
+deterministic once one is triggered. `dataset/ptt_20260824_152550_2.fixed.txt` was saved
+from one of the confirmed-clean repeats (via `archive.write_correction()`, same mechanism
+as items 6/14/16) as the best-available correction for this one recording — not as
+evidence that `speech_pad_ms=500` is safe to rely on.
+
+**A third data point for the mp3-round-trip pattern (items 14/16) — now known to run
+*either* direction.** The archived `dataset/ptt_20260824_152550_2.mp3` decodes **clean**,
+no degeneration at all — the opposite of what the exact-bytes `logs/last_captureBug.wav`
+showed for the same recording. Items 14 and 16 both found the lossy mp3 round-trip
+(`float32 → int16 → libmp3lame → float32`) moving a knife-edge decode from *bad* (live) to
+*not reproducible* (archived mp3), i.e. the mp3 hid a bug. Here it is the reverse: the mp3
+hid a bug that *is* present in the exact live audio. Combined with items 14/16, the pattern
+is now: the round-trip changes the outcome unpredictably in either direction, not "usually
+erases the bug" — which makes the archived `.mp3` alone an unreliable way to judge whether
+a fix actually worked, and is part of why this item's repeat-decode check above was run
+against `logs/last_captureBug.wav`, not the archived `.mp3`.
+
+**Recommendation — NOT YET ACTED ON, NOT YET VALIDATED AT SCALE.** This project only ever
+wants Russian output, with inline English technical terms as an expected same-language
+code-switch (exactly what `HOTWORDS`/`initial_prompt` already teach, not something
+`multilingual` mode is needed for). There is no evident reason this app wants
+faster-whisper re-detecting language mid-recording at all, so `multilingual=False` (with
+`language` still pinned) is worth testing as a project-wide default. But this is a
+single-stamp finding, and changing `config.py`'s default needs the same corpus-wide
+rigor items 10/14 already used before trusting it — decode a real batch of
+`dataset/*.mp3` files both ways and check for regressions, not just confirm this one case
+stays fixed. **Do not make this change yet.** The owner's plan is a broader overnight
+validation sweep across the dataset (repeat-decode determinism checks, `speech_pad_ms`
+variations, and this `multilingual` question together) — that sweep is the right place
+for this to be decided, not a one-off fix.
+
+---
+
+## 18. Two more repeat-tested `speech_pad_ms` data points, a live `settings.json` value that doesn't hold up, and two follow-on ideas
+
+**Two more files, repeat-tested, both on the unpunctuated-run shape (not the
+temperature-fallback/language-leak shape items 14/16/17 cover).** `speech_pad_ms=400`
+(the true default) vs `500` (currently live in `settings.json` on this machine, see
+below) vs `600`, 5 repeats each where run:
+
+- `dataset/ptt_20260824_152550_2.mp3`'s opening region (0–150 s, the same file item 17
+  covers for its *mid-utterance* region — this is a separate part of the same recording):
+  `400` reproduced the bug **0/5 clean**; `500` also **0/5 clean**, and one of the five
+  repeats additionally introduced fresh foreign-script leakage, the item-17 symptom, in a
+  region item 17 did not itself flag; `600` was **5/5 clean**, byte-identical across all
+  five, zero temperature fallbacks, correct punctuation and casing from the start. Minor,
+  unrelated transcription-quality nits at `600` (dropped "АЦП", "10-пиновый" rendered as
+  "десятипеновый") are not a punctuation/casing problem and not counted against it. One
+  further single-run (not repeat-tested) decode of the same `600` setting against the
+  archived, lossy `.mp3` (rather than the lossless `logs/last_captureBug.wav` used for the
+  5 repeats) also came back clean and in agreement — one data point, not a repeat check.
+- `dataset/ptt_20260824_163612_7.mp3` (41.0 s, otherwise a confident decode —
+  `temperature_fallbacks=0`, `no_speech_prob=0.000`, `min_avg_logprob=-0.427`, no
+  repetition or foreign-script garbage — so this is the unpunctuated-run bug in isolation,
+  on a short clip, not entangled with item 14/16/17's degeneration): `400` reproduced the
+  bug **5/5**, byte-identical to the archived transcript and to each other; `600` was
+  **5/5 clean**.
+
+Running tally across every file this session actually repeat-tested for `speech_pad_ms`
+(item 16's own file is not re-listed here, see that item for its numbers):
+
+| file | duration | bug shape | 400 clean-fraction | 500 clean-fraction | 600 clean-fraction |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `ptt_20260824_152550_2` (mid-utterance region, item 17) | 288 s | temp.-fallback + language leakage | not repeat-tested | 4/8 | not repeat-tested |
+| `ptt_20260824_152550_2` (opening region, this item) | 288 s | unpunctuated run | 0/5 | 0/5 (+1 fresh leak) | 5/5 |
+| `ptt_20260824_163612_7` (this item) | 41 s | unpunctuated run | 0/5 | not tested | 5/5 |
+
+**Reading it, with the same caution items 14/16/17 already insisted on:** `500` — the
+value item 16 called "the better candidate" and that is currently live in
+`settings.json` on this machine — has now failed repeat-testing on every case it has been
+tried against (4/8 on item 17's file, 0/5 here, once with a fresh foreign-script leak of
+its own). `600` — the value item 16 walked back for over-producing ellipses on one
+full-file, single-run decode — is 5/5 on both cases repeat-tested in this item, and that
+single-run ellipsis concern has itself never been repeat-tested, so it is not directly
+comparable in rigor to these 5/5 results. Net: `600` is currently the more consistent
+candidate of the two across everything repeat-tested so far (2 of 2 unpunctuated-opening
+cases fixed 5/5; the one degeneration-region case, item 17's, has not been repeat-tested
+at `600` at all). This is still only 2–3 files total, still nowhere near the full-corpus
+validation items 10 and 14 used before either of *them* changed a project default — a
+stronger signal than item 16/17 had alone, not a settled conclusion, and not something
+this entry is recommending be acted on.
+
+**`settings.json` currently holds `"speech_pad_ms": 500`, left over from mid-session
+experimentation — confirmed by reading the file's actual content.** Per the finding
+above, `500` has not survived repeat-testing on either file it has been tried against
+since, and once introduced foreign-script leakage that wasn't there at baseline. The
+owner was told this directly and chose, explicitly, not to change it right now, pending
+their own planned overnight validation sweep (the one item 17 already describes at its
+end). This paragraph is a note for whoever next looks at this machine's live settings —
+"the current override is not the best-supported value by this session's own later
+evidence" — not an action taken here: **`settings.json` was not touched by this entry.**
+
+**Two follow-on ideas, floated but not built:**
+
+- `archive.store()` writes only `duration_s`/`asr_ms` to `<stem>.meta.json` (confirmed by
+  reading the function) — nothing about which ASR settings (`compute_type`,
+  `speech_pad_ms`, `multilingual`, `hotwords` value, `batch_mode`, `model_dir`) were
+  actually in effect for that specific decode. This session had to repeatedly reconstruct
+  "what was probably in effect" after the fact from `settings.json`'s current state and
+  log timestamps — the `speech_pad_ms=500` leftover above is exactly the kind of thing
+  that briefly looks like "the default" until someone checks. Idea: snapshot the
+  effective ASR settings into the meta sidecar at decode time, so a future investigation
+  doesn't need to infer this. Not built.
+- Extend `ptt review` (`pushtotalk/review.py`) rather than building a separate window.
+  The owner floated a UI for trying different decode parameters against an archived
+  recording and diff-viewing the result, ideally running several presets at once.
+  `ptt review` already has the core mechanism this needs (see `CLAUDE.md`'s "review
+  window" decision: edit `HOTWORDS`, re-transcribe the same recording, compare against
+  the archived text) — the natural extension is (a) exposing more knobs than just
+  `hotwords`, starting with `speech_pad_ms` given this session's findings, and (b) a
+  batch mode that runs a fixed list of presets against one recording and shows a
+  diff-style comparison instead of one re-transcribe at a time. Not built.

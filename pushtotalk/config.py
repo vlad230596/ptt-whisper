@@ -68,6 +68,18 @@ SETTINGS_FILE = str(_ROOT / "settings.json")
 KEEP_AUDIO = True
 DATA_DIR = str(_ROOT / "dataset")
 
+# A single, always-overwritten copy of the exact float32 samples handed to the model for
+# the *most recent* dictation only -- a debug aid, not a dataset entry, so it lives under
+# logs/, not dataset/: archive.list_entries()/`ptt review` glob DATA_DIR for `ptt_*`
+# stems, and a stray non-dictation file there would need filtering or could confuse that
+# tooling. Exists to tell apart two competing hypotheses behind decode bugs that would not
+# reproduce from the archived .mp3 (see CLAUDE.md's "Archiving" section): the mp3 is lossy
+# (float32 -> int16 -> libmp3lame -> float32), or the GPU decode itself is nondeterministic
+# near a knife-edge. This file is the bit-identical counterpart to compare against the
+# lossy .mp3 for the same recording -- but only until the *next* dictation overwrites it,
+# so it must be copied elsewhere first if it is ever needed for more than a quick check.
+LAST_CAPTURE_PATH = str(Path(LOG_DIR) / "last_capture.wav")
+
 # ------------------------------- RECOGNITION --------------------------------
 # Default for this machine's config -- but "float16 always" is a fact about the
 # reference GPU (RTX 5080, Blackwell/sm_120), not about every GPU: cuBLAS 12.x has no
@@ -192,6 +204,18 @@ BATCH_MODE = "sequential"
 # a change here applies to the very next dictation, no restart.
 BATCH_ABOVE_SEC = 15
 BATCH_SIZE = 8
+
+# How much silence either side of a VAD-detected speech chunk is kept, in milliseconds --
+# faster-whisper's own Python API default, unchanged here. This session's investigation
+# (BACKLOG item 16) found `speech_pad_ms=500` fixed a run-on/unpunctuated-lowercase
+# decoding bug on one of this owner's long recordings, with `600` overcorrecting (many
+# spurious "..." from over-splitting on brief pauses) -- but that is a single-run result,
+# not yet checked for repeat-decode determinism the way the other "Known limitations"
+# entries in CLAUDE.md were, so the project default stays at faster-whisper's own 400
+# until that validation happens. Overridable per machine via settings.json (chooser ->
+# "Model" tab) in the meantime, same shape and same live-reread-per-call behaviour as
+# BATCH_ABOVE_SEC/BATCH_SIZE above -- see settings.effective_speech_pad_ms().
+SPEECH_PAD_MS = 400
 
 # ------------------------------- HOTKEYS ------------------------------------
 # Held to dictate. Suppressed while the app runs, so it never reaches the focused app.

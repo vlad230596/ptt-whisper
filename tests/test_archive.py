@@ -53,6 +53,41 @@ def test_decode_mp3_preserves_signal_energy(tmp_path) -> None:
     assert rms > 0.2
 
 
+# ------------------------------------------------------------------ write_last_capture / read_last_capture
+def test_write_last_capture_round_trips_bit_identical(tmp_path) -> None:
+    samples = _tone(1.0)
+    path = tmp_path / "last_capture.wav"
+    archive.write_last_capture(path, samples, SAMPLE_RATE)
+    decoded = archive.read_last_capture(path)
+    # This is the whole point of the feature: unlike the lossy mp3 round trip above,
+    # this must be exact, not approximate.
+    assert decoded.dtype == np.float32
+    assert decoded.shape == samples.shape
+    assert np.array_equal(decoded, samples)
+
+
+def test_write_last_capture_overwrites_the_previous_file(tmp_path) -> None:
+    path = tmp_path / "last_capture.wav"
+    archive.write_last_capture(path, _tone(1.0, freq=440.0), SAMPLE_RATE)
+    second = _tone(0.5, freq=880.0)
+    archive.write_last_capture(path, second, SAMPLE_RATE)
+    decoded = archive.read_last_capture(path)
+    assert np.array_equal(decoded, second)
+
+
+def test_write_last_capture_never_raises_on_a_write_failure(tmp_path, monkeypatch, caplog) -> None:
+    path = tmp_path / "last_capture.wav"
+
+    def _boom(*args, **kwargs):
+        raise OSError("disk is full")
+
+    monkeypatch.setattr(archive.av, "open", _boom)
+    with caplog.at_level("ERROR"):
+        archive.write_last_capture(path, _tone(0.2), SAMPLE_RATE)  # must not raise
+    assert "last-capture debug file" in caplog.text
+    assert not path.exists()
+
+
 # ------------------------------------------------------------------ list_entries / verdict
 def _make_pair(data_dir, stem: str, text: str = "hello world",
               raw: str | None = None, fixed: str | None = None) -> None:

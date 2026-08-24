@@ -643,6 +643,33 @@ mp3 is encoded in-process by PyAV, ~3.2 KB per second of audio. A `.raw.txt` app
 for refining the blocklist. Archiving never raises: a failed archive must not lose the
 paste.
 
+### A rolling, lossless, single-file capture of the most recent recording only
+This session's decode-bug investigations (BACKLOG item 16, "Known limitations" above) kept
+running into archived `.mp3` files that would not reproduce a bug seen live, or that
+decoded differently across repeats of the identical file. Two hypotheses are live and
+currently indistinguishable: the archived mp3 is lossy (`float32 -> int16 -> libmp3lame ->
+float32`, the same round-trip already blamed for moving borderline decodes in the
+lower-case/ALL-CAPS bugs above), or the GPU decode itself is nondeterministic near a
+knife-edge. Telling them apart needs the *exact* bytes the model actually saw, which the
+archived mp3 by construction is not.
+
+`archive.write_last_capture()` writes those exact float32 samples, unconditionally, right
+before every call to `Engine.transcribe()` — to `LOG_DIR`, not `DATA_DIR`: it is a debug
+aid, not a dataset entry, and `list_entries()`/`ptt review` glob `DATA_DIR` for `ptt_*`
+stems, so a stray file there would need filtering. There is exactly one file
+(`LAST_CAPTURE_PATH`, `logs/last_capture.wav`), overwritten every dictation, never
+accumulated — the owner's own framing, to keep this from becoming a second unbounded
+archive. Format is WAV with a `pcm_f32le` stream, not `encode_mp3`'s int16-then-mp3 path
+(that would reintroduce the exact lossy step this exists to avoid); PyAV supports it
+directly, verified with a round-trip of random float32 samples decoding back
+bit-identical, and a WAV is directly listenable/inspectable, unlike a bare `.npy`. Never
+raises (same reasoning as `store()`), and logs one line with the path on success so its
+existence is discoverable without reading source.
+
+**Deliberate limitation: only the most recent recording.** The next dictation overwrites
+it, so it must be copied elsewhere before then if the owner wants to keep it for a real
+comparison against that recording's `.mp3`.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the

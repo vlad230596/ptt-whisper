@@ -87,6 +87,61 @@ def decode_mp3(path: Path, target_rate: int) -> np.ndarray:
     return np.concatenate(chunks).astype(np.float32, copy=False)
 
 
+def write_last_capture(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    """Overwrite the single rolling debug capture at `path` with the *exact* float32
+    samples that were just handed to `Engine.transcribe()` -- see config.py's
+    `LAST_CAPTURE_PATH` for why this exists and why there is only ever one file.
+
+    WAV with a `pcm_f32le` stream, not `encode_mp3`'s int16-then-mp3 path: the entire
+    point is a lossless counterpart to the archived (lossy) mp3, so quantising it the
+    same way would defeat the purpose. PyAV supports `pcm_f32le` in a WAV container
+    directly (checked on this machine's PyAV before writing this), which also makes the
+    result directly listenable/inspectable, unlike a bare `.npy` dump. Verified
+    bit-identical round-trip: writing random float32 samples and decoding them back
+    (no resampler needed -- same rate in, same rate out) returns the exact same array.
+
+    Never raises, same reasoning as `store()` below: a debug convenience must not be able
+    to break a live dictation.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with av.open(str(path), mode="w", format="wav") as container:
+            stream = container.add_stream("pcm_f32le", rate=sample_rate)
+            stream.layout = "mono"
+            frame = av.AudioFrame.from_ndarray(
+                np.ascontiguousarray(samples, dtype=np.float32).reshape(1, -1),
+                format="flt", layout="mono",
+            )
+            frame.sample_rate = sample_rate
+            frame.pts = 0
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+        log.info("last-capture debug file refreshed: %s", path)
+    except Exception:
+        log.exception("writing last-capture debug file %s failed", path)
+
+
+def read_last_capture(path: Path) -> np.ndarray:
+    """The inverse of `write_last_capture`: `path` decoded back to float32 mono, with no
+    resampling (the file is always written at the rate it is later read at, so there is
+    nothing for a resampler to do -- and skipping it is what keeps the round-trip exact).
+    Used by tests and by manual comparison against the archived `.mp3` for the same
+    recording; raises like any ordinary file read, unlike the tolerant `read_*` helpers
+    below, because this is a deliberate debug lookup, not a sidecar that may legitimately
+    not exist yet.
+    """
+    chunks: list[np.ndarray] = []
+    with av.open(str(path)) as container:
+        stream = container.streams.audio[0]
+        for frame in container.decode(stream):
+            chunks.append(frame.to_ndarray().reshape(-1))
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32, copy=False)
+
+
 def store(
     data_dir: Path,
     stem: str,

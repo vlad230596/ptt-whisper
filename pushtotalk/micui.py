@@ -66,6 +66,7 @@ _ASR_BATCH_MODE = "asr_batch_mode"
 _ASR_BATCH_ABOVE_ROW = "asr_batch_above_row"
 _ASR_BATCH_ABOVE = "asr_batch_above_sec"
 _ASR_BATCH_SIZE = "asr_batch_size"
+_ASR_SPEECH_PAD = "asr_speech_pad_ms"
 _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
 
@@ -83,12 +84,15 @@ _HOTKEY_FIELDS = (
     ("hotkey_mark", "Rate last dictation"),
 )
 
-# Which of the five ASR settings need a restart to take effect (the resident model is
+# Which of the six ASR settings need a restart to take effect (the resident model is
 # built once at startup, and there is no reload path) versus which are read fresh on
 # every transcription -- see asr.py and the comments on these names in config.py.
+# speech_pad_ms joined the live-apply set on 2026-08-24, same as batch_mode and its
+# siblings: asr.py reads it fresh via settings.effective_speech_pad_ms() on every call.
 _ASR_RESTART_FIELDS = frozenset({"compute_type", "model_dir"})
-_ASR_LIVE_FIELDS = frozenset({"batch_mode", "batch_above_sec", "batch_size"})
-_ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size")
+_ASR_LIVE_FIELDS = frozenset({"batch_mode", "batch_above_sec", "batch_size", "speech_pad_ms"})
+_ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
+              "speech_pad_ms")
 
 
 def is_open() -> bool:
@@ -492,7 +496,7 @@ class _Chooser:
 
     # ------------------------------------------------------------------ ASR settings
     def _refresh_asr_snapshot(self) -> None:
-        """(value, source) for each of the five ASR settings, right now. No dpg calls,
+        """(value, source) for each of the six ASR settings, right now. No dpg calls,
         so it is what a test exercises directly rather than going through the widgets."""
         self._asr_snapshot = {
             "compute_type": settings.effective_compute_type(),
@@ -500,6 +504,7 @@ class _Chooser:
             "batch_mode": settings.effective_batch_mode(),
             "batch_above_sec": settings.effective_batch_above_sec(),
             "batch_size": settings.effective_batch_size(),
+            "speech_pad_ms": settings.effective_speech_pad_ms(),
         }
 
     def _build_asr_section(self) -> None:
@@ -510,8 +515,8 @@ class _Chooser:
         dpg.add_text("ASR (this machine)")
         dpg.add_text(
             "Overrides config.py the same way the microphone does. compute_type and "
-            "model_dir need a restart of PushToTalk; batch_mode and the batching pair "
-            "apply to the next dictation.",
+            "model_dir need a restart of PushToTalk; batch_mode, the batching pair and "
+            "speech_pad_ms apply to the next dictation.",
             color=(150, 150, 150), wrap=int(780 * self._scale),
         )
         with dpg.group(horizontal=True):
@@ -545,6 +550,11 @@ class _Chooser:
             dpg.add_input_int(tag=_ASR_BATCH_SIZE,
                               default_value=int(self._asr_snapshot["batch_size"][0]),
                               width=int(100 * self._scale), min_value=1, min_clamped=True)
+        with dpg.group(horizontal=True):
+            dpg.add_text("speech_pad_ms", indent=int(4 * self._scale))
+            dpg.add_input_int(tag=_ASR_SPEECH_PAD,
+                              default_value=int(self._asr_snapshot["speech_pad_ms"][0]),
+                              width=int(100 * self._scale), min_value=0, min_clamped=True)
         dpg.configure_item(
             _ASR_BATCH_ABOVE_ROW,
             show=_batch_above_visible(self._asr_snapshot["batch_mode"][0]),
@@ -565,9 +575,9 @@ class _Chooser:
 
     def _apply_asr_values(
         self, compute_type: str, model_dir: str, batch_mode: str,
-        batch_above_sec: int, batch_size: int,
+        batch_above_sec: int, batch_size: int, speech_pad_ms: int,
     ) -> str:
-        """Diff the five fields against the last-known snapshot, save only what
+        """Diff the six fields against the last-known snapshot, save only what
         changed, and return the hint text to show. Deliberately takes plain values
         rather than reading dpg itself, so it is testable without a context."""
         current = {
@@ -576,6 +586,7 @@ class _Chooser:
             "batch_mode": batch_mode,
             "batch_above_sec": batch_above_sec,
             "batch_size": batch_size,
+            "speech_pad_ms": speech_pad_ms,
         }
         changed = {key for key in _ASR_FIELDS if current[key] != self._asr_snapshot[key][0]}
         if changed:
@@ -594,6 +605,7 @@ class _Chooser:
             dpg.get_value(_ASR_BATCH_MODE),
             dpg.get_value(_ASR_BATCH_ABOVE),
             dpg.get_value(_ASR_BATCH_SIZE),
+            dpg.get_value(_ASR_SPEECH_PAD),
         )
         dpg.set_value(_ASR_HINT, hint)
         self._show_asr_sources()

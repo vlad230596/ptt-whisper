@@ -8,11 +8,12 @@ setting flow, and a program that rewrites its own source is worse than a program
 two settings files. So `settings.json` holds the handful of values the app changes about
 itself, and overrides the matching name in config.py.
 
-Nine keys live here now, not one: `mic`, six ASR settings that are genuinely
+Ten keys live here now, not one: `mic`, seven ASR settings that are genuinely
 per-machine because they depend on the GPU installed, or are worth trying out live
 before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
-`batch_above_sec`, `batch_size`, `hotwords` -- and two hotkey overrides, `hotkey_rec`,
-`hotkey_mark`. `float16` is mandatory on this machine's RTX 5080 (sm_120 has no int8
+`batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms` -- and two hotkey
+overrides, `hotkey_rec`, `hotkey_mark`. `float16` is mandatory on this machine's RTX
+5080 (sm_120 has no int8
 kernels -- see config.py), but a different GPU may support int8 just fine, and
 hand-editing Python to change it on a second machine is exactly the friction this file
 already removes for the microphone. `batch_mode` exists because a huge `batch_above_sec`
@@ -22,11 +23,16 @@ outright. `hotwords` exists so the review window (`ptt review`) can change the p
 vocabulary and re-transcribe a recording immediately, to see whether a tweak actually
 helps, without restarting the whole app -- see `initial_prompt_for()` below for the other
 half of that: the prompt has to be recomputed from whichever hotwords are in effect, not
-read from a module-level constant computed once at import. Restart semantics differ by
-key, because the resident model is built once at startup and there is no reload path:
-changing `compute_type` or `model_dir` needs a restart to take effect, same as editing
-config.py directly would; `batch_mode`, `batch_above_sec`, `batch_size` and `hotwords`
-are read fresh on every transcription, so they apply to the very next dictation. The two
+read from a module-level constant computed once at import. `speech_pad_ms` exists for the
+same "try it live before committing" reason as `hotwords`, added 2026-08-24 after a
+session found `speech_pad_ms=500` (faster-whisper's own default is 400) fixed a run-on/
+unpunctuated decoding bug on one long recording -- see config.py's own comment and
+BACKLOG item 16 for why that fix stays opt-in rather than the new project default.
+Restart semantics differ by key, because the resident model is built once at startup and
+there is no reload path: changing `compute_type` or `model_dir` needs a restart to take
+effect, same as editing config.py directly would; `batch_mode`, `batch_above_sec`,
+`batch_size`, `hotwords` and `speech_pad_ms` are read fresh on every transcription, so
+they apply to the very next dictation. The two
 `hotkey_*` keys are a third restart tier of their own: `app.py` reads them once at
 startup to build the keyboard hook, so a change here needs a restart same as
 `compute_type`/`model_dir` do, but for a different reason -- there is no live
@@ -83,7 +89,7 @@ VALID_COMPUTE_TYPES = ("float16", "float32", "int8", "int8_float16", "int8_float
 VALID_BATCH_MODES = ("adaptive", "sequential", "batched")
 
 _ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
-            "hotwords")
+            "hotwords", "speech_pad_ms")
 
 # Parallel to _ASR_KEYS but kept separate on purpose: hotkeys are not an ASR setting,
 # they are read once at startup rather than fresh per transcription, and their
@@ -240,6 +246,21 @@ def _effective_positive_number(
     return getattr(cfg, cfg_name), CONFIG_SOURCE
 
 
+def _effective_nonnegative_int(
+    key: str, cfg_name: str, *, override: str | Path | None = None,
+) -> tuple[int, str]:
+    """Same shape as `_effective_positive_number`, but for a setting where 0 is a
+    legitimate value -- `speech_pad_ms=0` means "no padding at all", not "unset", unlike
+    `batch_above_sec`/`batch_size` where 0 has no sensible meaning and is rejected."""
+    value = load(override).get(key)
+    if not isinstance(value, bool) and isinstance(value, int) and value >= 0:
+        return value, SETTINGS_SOURCE
+    if value is not None:
+        log.warning("ignoring %s=%r in %s: not a non-negative integer",
+                    key, value, path(override))
+    return getattr(cfg, cfg_name), CONFIG_SOURCE
+
+
 def effective_compute_type(override: str | Path | None = None) -> tuple[str, str]:
     return _effective_str("compute_type", "COMPUTE_TYPE",
                           valid=VALID_COMPUTE_TYPES, override=override)
@@ -266,6 +287,10 @@ def effective_batch_size(override: str | Path | None = None) -> tuple[int, str]:
 
 def effective_hotwords(override: str | Path | None = None) -> tuple[str, str]:
     return _effective_str("hotwords", "HOTWORDS", override=override)
+
+
+def effective_speech_pad_ms(override: str | Path | None = None) -> tuple[int, str]:
+    return _effective_nonnegative_int("speech_pad_ms", "SPEECH_PAD_MS", override=override)
 
 
 def initial_prompt_for(hotwords: str) -> str:
@@ -296,7 +321,7 @@ def initial_prompt_for(hotwords: str) -> str:
 
 def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
     """Validate and save whichever of compute_type/model_dir/batch_mode/batch_above_sec/
-    batch_size/hotwords are passed, in one write.
+    batch_size/hotwords/speech_pad_ms are passed, in one write.
 
     Unknown keys are a programming error, not a user one, so they raise rather than
     being silently dropped like an invalid *value* is elsewhere in this module.
@@ -342,13 +367,20 @@ def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
         if not hotwords:
             raise ValueError("hotwords must not be empty")
         values["hotwords"] = hotwords
+    if "speech_pad_ms" in kwargs:
+        speech_pad_ms = kwargs["speech_pad_ms"]
+        if isinstance(speech_pad_ms, bool) or not isinstance(speech_pad_ms, int) \
+                or speech_pad_ms < 0:
+            raise ValueError("speech_pad_ms must be a non-negative integer")
+        values["speech_pad_ms"] = speech_pad_ms
     if not values:
         return True
     return save(values, override)
 
 
 def clear_asr_override(*keys: str, override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says for the given ASR keys (all six if none given)."""
+    """Go back to whatever config.py says for the given ASR keys (all seven if none
+    given)."""
     unknown = set(keys) - set(_ASR_KEYS)
     if unknown:
         raise ValueError(f"not a settings.json ASR key: {', '.join(sorted(unknown))}")

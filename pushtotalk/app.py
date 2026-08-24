@@ -385,6 +385,10 @@ class App:
         self._status("Transcribing ...", 0)
         self._tray_state("transcribing")
         duration = len(audio) / cfg.SAMPLE_RATE
+        # Unconditional, unlike archive.store() below: a rolling, always-overwritten,
+        # bit-identical copy of exactly what is about to be fed to the model -- see
+        # config.py's LAST_CAPTURE_PATH. Never raises (wrapped inside the function).
+        archive.write_last_capture(Path(cfg.LAST_CAPTURE_PATH), audio, cfg.SAMPLE_RATE)
         started = time.monotonic()
         ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
         try:

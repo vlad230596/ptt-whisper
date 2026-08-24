@@ -269,9 +269,10 @@ def test_clear_asr_override_goes_back_to_config(settings_file) -> None:
     assert settings.effective_batch_size() == (4, settings.SETTINGS_SOURCE)
 
 
-def test_clear_asr_override_with_no_keys_clears_all_five(settings_file) -> None:
+def test_clear_asr_override_with_no_keys_clears_all_six(settings_file) -> None:
     settings.set_asr_override(compute_type="int8", batch_size=4, batch_above_sec=20,
-                              batch_mode="sequential", model_dir=str(settings_file.parent))
+                              batch_mode="sequential", model_dir=str(settings_file.parent),
+                              speech_pad_ms=500)
     assert settings.clear_asr_override()
     assert settings.effective_compute_type() == (cfg.COMPUTE_TYPE, settings.CONFIG_SOURCE)
     assert settings.effective_batch_size() == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
@@ -279,6 +280,7 @@ def test_clear_asr_override_with_no_keys_clears_all_five(settings_file) -> None:
                                                      settings.CONFIG_SOURCE)
     assert settings.effective_batch_mode() == (cfg.BATCH_MODE, settings.CONFIG_SOURCE)
     assert settings.effective_model_dir() == (cfg.MODEL_DIR, settings.CONFIG_SOURCE)
+    assert settings.effective_speech_pad_ms() == (cfg.SPEECH_PAD_MS, settings.CONFIG_SOURCE)
 
 
 def test_clear_asr_override_rejects_an_unknown_key(settings_file) -> None:
@@ -329,6 +331,45 @@ def test_initial_prompt_for_is_pure_and_ignores_settings_json(settings_file) -> 
     effective_hotwords() already resolved, so this cannot go stale independently."""
     settings.set_asr_override(hotwords="Ignored")
     assert settings.initial_prompt_for("Explicit") == "Термины проекта: Explicit."
+
+
+# ------------------------------------------------------------------ speech_pad_ms
+def test_speech_pad_ms_defaults_to_config(settings_file) -> None:
+    assert settings.effective_speech_pad_ms() == (cfg.SPEECH_PAD_MS, settings.CONFIG_SOURCE)
+
+
+def test_speech_pad_ms_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(speech_pad_ms=500)
+    assert settings.effective_speech_pad_ms() == (500, settings.SETTINGS_SOURCE)
+
+
+def test_speech_pad_ms_zero_is_a_legitimate_value(settings_file) -> None:
+    """Unlike batch_above_sec/batch_size, 0 is meaningful here ("no padding"), not
+    "unset" -- so it must not be rejected the way a non-positive batch_above_sec is."""
+    assert settings.set_asr_override(speech_pad_ms=0)
+    assert settings.effective_speech_pad_ms() == (0, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", [-5, 1.5, "500", None, True])
+def test_a_bad_speech_pad_ms_in_the_file_is_ignored(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"speech_pad_ms": value}), encoding="utf-8")
+    assert settings.effective_speech_pad_ms() == (cfg.SPEECH_PAD_MS, settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_a_negative_speech_pad_ms(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(speech_pad_ms=-1)
+
+
+def test_set_asr_override_rejects_a_non_integer_speech_pad_ms(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(speech_pad_ms=400.5)
+
+
+def test_clear_asr_override_with_no_keys_clears_speech_pad_ms_too(settings_file) -> None:
+    settings.set_asr_override(speech_pad_ms=500)
+    assert settings.clear_asr_override()
+    assert settings.effective_speech_pad_ms() == (cfg.SPEECH_PAD_MS, settings.CONFIG_SOURCE)
 
 
 # ------------------------------------------------------------------ hotkeys

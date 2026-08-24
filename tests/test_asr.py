@@ -197,6 +197,35 @@ def test_batch_mode_adaptive_keeps_the_threshold_behavior(
     assert len(engine._batched.calls) == 1
 
 
+# ------------------------------------------------------------------ speech_pad_ms
+def test_speech_pad_ms_default_is_passed_through_via_vad_parameters(
+    engine: asr.Engine, settings_file,
+) -> None:
+    engine.transcribe(_audio(1.0))
+    assert engine._model.calls[-1]["vad_parameters"] == {"speech_pad_ms": cfg.SPEECH_PAD_MS}
+
+
+def test_speech_pad_ms_override_is_passed_through_per_call(
+    engine: asr.Engine, settings_file,
+) -> None:
+    """The whole point of reading it fresh per call: no restart, only settings.json."""
+    assert settings.set_asr_override(speech_pad_ms=500)
+    engine.transcribe(_audio(1.0))
+    assert engine._model.calls[-1]["vad_parameters"] == {"speech_pad_ms": 500}
+
+    assert settings.set_asr_override(speech_pad_ms=600)
+    engine.transcribe(_audio(1.0))
+    assert engine._model.calls[-1]["vad_parameters"] == {"speech_pad_ms": 600}
+
+
+def test_speech_pad_ms_override_reaches_the_batched_pipeline_too(
+    engine: asr.Engine, settings_file,
+) -> None:
+    assert settings.set_asr_override(speech_pad_ms=500, batch_mode="batched")
+    engine.transcribe(_audio(1.0))
+    assert engine._batched.calls[-1]["vad_parameters"] == {"speech_pad_ms": 500}
+
+
 def test_transcribe_drains_the_generator_and_returns_segment_texts(
     engine: asr.Engine,
 ) -> None:
