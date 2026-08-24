@@ -228,7 +228,7 @@ def _fix(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pushtotalk",
-        description="Push-to-talk dictation. Hold F8, speak, release.",
+        description="Push-to-talk dictation. Hold F1, speak, release.",
         epilog="With no command, `run` is assumed.",
     )
     parser.add_argument("--version", action="version", version=__version__)

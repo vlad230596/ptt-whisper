@@ -88,16 +88,55 @@ def filter_rows(
     return [(entry, text) for entry, text in rows if _matches_query(text, query)]
 
 
-def row_label(entry: archive.Entry, text: str, verdict: archive.Verdict) -> str:
-    """One line for the table: timestamp, verdict, a marker when the hallucination
-    filter dropped something for this entry, and a text preview. A pure function so the
-    row layout is testable without a context."""
-    stamp = entry.timestamp.strftime("%Y-%m-%d %H:%M:%S") if entry.timestamp else entry.stem
-    flag = " [raw]" if entry.raw_txt is not None else ""
+def stamp_text(entry: archive.Entry) -> str:
+    """The Date column: a formatted timestamp, or the raw stem when it does not parse
+    (see archive._parse_timestamp) -- a pure function so the table layout is testable
+    without a context."""
+    return entry.timestamp.strftime("%Y-%m-%d %H:%M:%S") if entry.timestamp else entry.stem
+
+
+def preview_text(text: str, limit: int = 90) -> str:
+    """The Preview column: whitespace-collapsed, truncated with an ellipsis past
+    `limit` characters."""
     preview = " ".join(text.split())
-    if len(preview) > 90:
-        preview = preview[:87] + "..."
-    return f"{stamp}  [{verdict}]{flag}  {preview}"
+    if len(preview) > limit:
+        preview = preview[: limit - 3] + "..."
+    return preview
+
+
+def flag_text(entry: archive.Entry, text: str) -> str:
+    """The Flag column: "!" when `text` has the exact unpunctuated/all-lower-case shape
+    CLAUDE.md's "Known limitations" describes (`archive.looks_unpunctuated`), "[raw]"
+    when the hallucination filter actually dropped something for this entry -- both, one,
+    or neither, so a suspect entry stands out while scrolling instead of only being
+    visible after opening it."""
+    parts = []
+    if archive.looks_unpunctuated(text):
+        parts.append("!")
+    if entry.raw_txt is not None:
+        parts.append("[raw]")
+    return " ".join(parts)
+
+
+def duration_text(entry: archive.Entry) -> str:
+    """The Duration column: recording length from `<stem>.meta.json`, or an em dash for
+    an entry archived before `store()` grew that sidecar."""
+    meta = archive.read_meta(entry)
+    duration = meta.get("duration_s") if meta else None
+    return f"{duration:.1f}s" if duration is not None else "—"
+
+
+def asr_text(entry: archive.Entry) -> str:
+    """The ASR column: real decode time from `<stem>.meta.json`, or an em dash when
+    there is none recorded."""
+    meta = archive.read_meta(entry)
+    asr_ms = meta.get("asr_ms") if meta else None
+    return f"{asr_ms / 1000:.2f}s" if asr_ms is not None else "—"
+
+
+def rating_text(entry: archive.Entry) -> str:
+    """The Rating column: whatever F2 (`rating.py`/`app.py`) recorded, or an em dash."""
+    return archive.read_rating(entry) or "—"
 
 
 def _load_rows(data_dir: Path) -> list[tuple[archive.Entry, str]]:
@@ -163,8 +202,11 @@ class _Review:
         icon = cfg.ICON_IDLE if Path(cfg.ICON_IDLE).is_file() else ""
         dpg.create_viewport(
             title="PushToTalk - review",
-            width=int(1000 * self._scale), height=int(760 * self._scale),
-            min_width=760, min_height=520, small_icon=icon, large_icon=icon,
+            # Widened from 1000 when the table grew from one label per row to eight
+            # columns (Date/Preview/Verdict/Rating/Chars/Duration/ASR/Flag) -- at 1000 the
+            # new columns ran past the right edge of the window on first open.
+            width=int(1280 * self._scale), height=int(760 * self._scale),
+            min_width=900, min_height=520, small_icon=icon, large_icon=icon,
         )
         dpg.setup_dearpygui()
         self._load_font()
@@ -247,6 +289,11 @@ class _Review:
 
     # ------------------------------------------------------------------ table
     def _populate_table(self) -> None:
+        """A real `dpg.table` (same shape as `micui.py`'s device table), not one
+        `add_selectable` per row -- Date/Preview/Verdict/Rating/Chars/Duration/ASR/Flag
+        is more than fits in one hand-formatted label string. The first column's
+        selectable spans the whole row (`span_columns=True`, same as the device table),
+        so clicking anywhere in a row still selects it."""
         dpg = self._dpg
         dpg.delete_item(_TABLE_HOST, children_only=True)
         if not self._visible:
@@ -254,11 +301,37 @@ class _Review:
                       else f"No recordings in {self._data_dir}.")
             dpg.add_text(message, parent=_TABLE_HOST, color=(150, 150, 150))
             return
-        for index, (entry, text) in enumerate(self._visible):
-            label = row_label(entry, text, archive.verdict(entry))
-            dpg.add_selectable(label=label, tag=self._row_tag(index),
-                               callback=self._on_row_clicked, user_data=index,
-                               parent=_TABLE_HOST)
+        with dpg.table(parent=_TABLE_HOST, header_row=True, row_background=True,
+                       policy=dpg.mvTable_SizingStretchProp, resizable=True):
+            dpg.add_table_column(label="Date", width_fixed=True,
+                                 init_width_or_weight=int(150 * self._scale))
+            dpg.add_table_column(label="Preview")
+            dpg.add_table_column(label="Verdict", width_fixed=True,
+                                 init_width_or_weight=int(90 * self._scale))
+            dpg.add_table_column(label="Rating", width_fixed=True,
+                                 init_width_or_weight=int(70 * self._scale))
+            dpg.add_table_column(label="Chars", width_fixed=True,
+                                 init_width_or_weight=int(60 * self._scale))
+            dpg.add_table_column(label="Duration", width_fixed=True,
+                                 init_width_or_weight=int(75 * self._scale))
+            dpg.add_table_column(label="ASR", width_fixed=True,
+                                 init_width_or_weight=int(65 * self._scale))
+            dpg.add_table_column(label="Flag", width_fixed=True,
+                                 init_width_or_weight=int(55 * self._scale))
+            for index, (entry, text) in enumerate(self._visible):
+                with dpg.table_row():
+                    dpg.add_selectable(
+                        label=stamp_text(entry), tag=self._row_tag(index),
+                        span_columns=True, callback=self._on_row_clicked,
+                        user_data=index,
+                    )
+                    dpg.add_text(preview_text(text))
+                    dpg.add_text(archive.verdict(entry))
+                    dpg.add_text(rating_text(entry))
+                    dpg.add_text(str(len(text)))
+                    dpg.add_text(duration_text(entry))
+                    dpg.add_text(asr_text(entry))
+                    dpg.add_text(flag_text(entry, text))
 
     @staticmethod
     def _row_tag(index: int) -> str:

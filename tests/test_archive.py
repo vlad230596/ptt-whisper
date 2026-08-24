@@ -172,3 +172,106 @@ def test_write_correction_does_not_double_the_trailing_newline(tmp_path) -> None
     entry = archive.list_entries(tmp_path)[0]
     fixed = archive.write_correction(entry, "already has one\n")
     assert fixed.read_text(encoding="utf-8") == "already has one\n"
+
+
+# ------------------------------------------------------------------ store() metadata
+def test_store_with_no_timing_writes_no_meta_json(tmp_path) -> None:
+    archive.store(tmp_path, "ptt_20260819_120000_1", _tone(0.2), SAMPLE_RATE, "x", "x")
+    assert not (tmp_path / "ptt_20260819_120000_1.meta.json").exists()
+
+
+def test_store_with_timing_writes_meta_json(tmp_path) -> None:
+    archive.store(tmp_path, "ptt_20260819_120000_1", _tone(0.2), SAMPLE_RATE, "x", "x",
+                 duration_s=1.5, asr_ms=250.0)
+    entry = archive.list_entries(tmp_path)[0]
+    assert entry.meta is not None
+    meta = archive.read_meta(entry)
+    assert meta == {"duration_s": 1.5, "asr_ms": 250.0}
+
+
+def test_read_meta_is_none_with_no_sidecar(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    entry = archive.list_entries(tmp_path)[0]
+    assert entry.meta is None
+    assert archive.read_meta(entry) is None
+
+
+def test_read_meta_is_none_on_corrupt_json(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    (tmp_path / "ptt_20260819_120000_1.meta.json").write_text("not json", encoding="utf-8")
+    entry = archive.list_entries(tmp_path)[0]
+    assert archive.read_meta(entry) is None
+
+
+# ------------------------------------------------------------------ rating
+def test_write_rating_and_read_rating_round_trip(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    entry = archive.list_entries(tmp_path)[0]
+    archive.write_rating(entry, "ideal")
+    entry2 = archive.list_entries(tmp_path)[0]
+    assert entry2.rating is not None
+    assert archive.read_rating(entry2) == "ideal"
+
+
+def test_write_rating_rejects_an_unknown_token(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    entry = archive.list_entries(tmp_path)[0]
+    with pytest.raises(ValueError):
+        archive.write_rating(entry, "excellent")
+
+
+def test_write_rating_overwrites_an_existing_rating(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    entry = archive.list_entries(tmp_path)[0]
+    archive.write_rating(entry, "bad")
+    archive.write_rating(entry, "ideal")
+    entry2 = archive.list_entries(tmp_path)[0]
+    assert archive.read_rating(entry2) == "ideal"
+
+
+def test_read_rating_is_none_with_no_sidecar(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    entry = archive.list_entries(tmp_path)[0]
+    assert entry.rating is None
+    assert archive.read_rating(entry) is None
+
+
+def test_read_rating_is_none_for_an_unknown_token(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    (tmp_path / "ptt_20260819_120000_1.rating.txt").write_text("meh", encoding="utf-8")
+    entry = archive.list_entries(tmp_path)[0]
+    assert archive.read_rating(entry) is None
+
+
+# ------------------------------------------------------------------ entry_for
+def test_entry_for_matches_list_entries(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1", text="hi", raw="subtitles by amara")
+    listed = archive.list_entries(tmp_path)[0]
+    direct = archive.entry_for(tmp_path, "ptt_20260819_120000_1")
+    assert direct == listed
+
+
+def test_entry_for_is_none_with_no_txt(tmp_path) -> None:
+    (tmp_path / "ptt_20260819_120000_1.mp3").write_bytes(b"x")
+    assert archive.entry_for(tmp_path, "ptt_20260819_120000_1") is None
+
+
+def test_entry_for_is_none_for_a_stem_that_does_not_exist(tmp_path) -> None:
+    assert archive.entry_for(tmp_path, "ptt_20260819_120000_1") is None
+
+
+# ------------------------------------------------------------------ looks_unpunctuated
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Привет, как дела? Всё хорошо.", False),
+        ("Hello, this is a normal sentence.", False),
+        ("привет как дела все хорошо приходи завтра", True),
+        ("", False),
+        ("   ", False),
+        ("123 456", False),  # no letters to judge case from
+        ("Однословный", False),  # no punctuation, but starts upper-case
+    ],
+)
+def test_looks_unpunctuated(text, expected) -> None:
+    assert archive.looks_unpunctuated(text) is expected

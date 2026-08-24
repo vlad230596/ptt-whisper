@@ -101,15 +101,19 @@ WARMUP = True
 # pick them up; this is the only list to maintain.
 # Case matters: the initial prompt teaches the model how to spell these, so write each
 # term exactly as you want it inserted (e.g. "CPU" instead of "cpu" if preferred).
-HOTWORDS = (
-    "numpy pandas React git commit StandaloneTrackingSocket "
-    "RemoteTracking ImGui nRF52840 cpu"
-)
+#
+# EMPTIED 2026-08-20 for a full-dataset before/after regression run (see BACKLOG item 6:
+# the CER-sweep tool that would normally do this is not built yet, so this was done as a
+# one-off decode of every archived dataset/*.mp3 with no hotwords/prompt at all, compared
+# against the archived .txt). Restore the previous list here if the comparison does not
+# justify going without it: "numpy pandas React git commit StandaloneTrackingSocket
+# RemoteTracking ImGui nRF52840 cpu".
+HOTWORDS = ""
 
 # The same terms, comma-separated, fed as initial_prompt. Measured effect on the test
-# utterance: exact-case hits went 7/8 -> 8/8 ("RemoteTracking" was being lowercased by
-# hotwords alone), sentence punctuation is restored, and the trailing-silence
-# hallucination below stopped occurring entirely.
+# utterance (with the list above non-empty): exact-case hits went 7/8 -> 8/8
+# ("RemoteTracking" was being lowercased by hotwords alone), sentence punctuation is
+# restored, and the trailing-silence hallucination below stopped occurring entirely.
 #
 # This is only the default: a settings.json `hotwords` override (the review window,
 # `ptt review`) needs the *prompt* recomputed from the overriding hotwords too, or the
@@ -118,8 +122,14 @@ HOTWORDS = (
 # settings.initial_prompt_for() on it, fresh, every transcription. The formula below is
 # the same one-line expression as settings.initial_prompt_for(); it is duplicated rather
 # than imported from settings.py because settings.py already imports config.py, and the
-# reverse would be a circular import.
-INITIAL_PROMPT = "Термины проекта: " + ", ".join(HOTWORDS.split()) + "."
+# reverse would be a circular import. Guarded for no terms at all: with an empty
+# HOTWORDS, `", ".join(HOTWORDS.split())` is "", and the un-guarded formula used to still
+# hand the model "Термины проекта: ." -- a real prompt with no actual content, not the
+# same as no prompt at all -- which would have made this "empty dictionary" test not
+# actually a no-prompt test.
+INITIAL_PROMPT = (
+    "Термины проекта: " + ", ".join(HOTWORDS.split()) + "." if HOTWORDS.split() else ""
+)
 
 # large-v3 emits "subtitle credit" phrases over trailing near-silence -- an artefact of
 # its subtitle training data. The initial prompt above suppressed it in every repeat
@@ -185,13 +195,30 @@ BATCH_SIZE = 8
 
 # ------------------------------- HOTKEYS ------------------------------------
 # Held to dictate. Suppressed while the app runs, so it never reaches the focused app.
-HOTKEY_REC = "F8"
+# CHANGED from "F8": the owner moved Settings/Review/Quit off global chords entirely (tray
+# click only, see below), which freed F2 for HOTKEY_MARK and made room to reconsider F8
+# too. F1 has exactly the same shape of caveat F8 had -- it is "Help" in a lot of software,
+# and is swallowed globally while this runs -- a tradeoff made deliberately, not an
+# oversight. Change it in this file or in the chooser's "Hotkeys" tab if it collides with
+# something you use.
+HOTKEY_REC = "F1"
 
-# Command hotkeys. A chord is "Ctrl+Alt+X"; modifiers are Ctrl, Alt, Shift, Win.
-# A chord on the same key as HOTKEY_REC wins over dictation when its modifiers are held.
-HOTKEY_MIC = "Ctrl+Alt+M"  # the settings window, with a live level meter
-HOTKEY_QUIT = "Ctrl+Alt+Q"
-HOTKEY_REVIEW = "Ctrl+Alt+R"  # opens `ptt review` as its own process -- see app.py
+# Held, released, whatever was selected in the foreground app at that moment is captured
+# (synthetic Ctrl+C, detected via the clipboard sequence number, then the clipboard is put
+# back exactly as it was -- this is a peek, not a paste) and offered against the *last*
+# dictation this process made: a three-button popup (Idealno/Normalno/Ploho) records a
+# rating, and a captured selection that differs from the archived transcript is saved as
+# the correction, through the exact same write path `ptt review`/`ptt fix` already use for
+# `.fixed.txt`. See rating.py. Not a chord: a bare key, same as HOTKEY_REC, because it is
+# meant to be reachable with the other hand still on the mouse mid-correction.
+HOTKEY_MARK = "F2"
+
+# There is deliberately no chord for Settings, Review or Quit any more. All three are still
+# one click away in the tray menu -- that never depended on a hotkey -- but the owner found
+# three more global chords for occasional actions not worth the risk of colliding with
+# something else on the machine, on top of HOTKEY_REC/HOTKEY_MARK. If a chord for one of
+# them is wanted back, add it the same way HOTKEY_MARK is declared here and wire it into
+# app.py's `commands` dict -- nothing in hotkeys.py assumes there are exactly two.
 
 MIN_REC_MS = 350  # ignore accidental taps shorter than this
 
@@ -224,6 +251,18 @@ PASTE_DELAY = 120  # ms to let the target window consume Ctrl+V
 # on a timer raced with the target's own clipboard read and, under load, pasted the
 # previous contents instead of the dictation -- reproduced at a 900 ms stall and fixed by
 # not restoring at all. The dictation keeps the clipboard; see pushtotalk/paste.py.
+
+# ------------------------------- RATING (F2) ---------------------------------
+# HOTKEY_MARK's flow: a synthetic Ctrl+C, a wait for a normal app to actually respond to
+# it, then a read of whatever landed on the clipboard (or nothing, if the sequence number
+# never moved -- see paste.send_ctrl_c/read_clipboard_text and rating.py). Same
+# justification shape as PASTE_DELAY: long enough for a normal app's own Ctrl+C handler to
+# run before the clipboard is inspected, short enough that F2 still feels instant.
+MARK_COPY_DELAY_MS = 120
+
+# The rating popup (rating.py) hides itself if nothing is clicked -- a rating nobody acts
+# on must not linger on screen forever, the same reasoning as the OSD's own timeouts.
+MARK_POPUP_TIMEOUT_MS = 4000
 
 # ------------------------------- MEDIA ------------------------------------
 # Pause whatever is playing while you dictate, then resume it. Uses the Windows media
@@ -262,3 +301,18 @@ OSD_PROGRESS_FG = (0x4F, 0xC3, 0xF7)  # the filled portion
 # just fast enough that the line is visibly still alive on a GPU slow enough for decoding
 # to take seconds, so a long dictation does not look indistinguishable from a hang.
 TRANSCRIBE_TICK_MS = 300
+
+# How many of this session's most recent per-utterance realtime factors
+# (asr_ms/1000 / duration_after_vad) the OSD progress bar's self-calibration keeps, taking
+# their *median* as the estimate -- see CLAUDE.md's "self-calibrating RTF estimate" entry.
+# Backtested against all 386 dataset/*.mp3 files replayed in chronological order (BACKLOG
+# item 15): the previous single-scalar EMA (alpha 0.5) was 53% mean absolute error with a
+# systematic +31% bias, driven by a handful of files whose sequential decode ran several
+# times slower than their length predicted (a temperature-fallback-shaped slowdown) -- an
+# EMA never forgets an outlier, it only fades it by half each subsequent file. A median of
+# the last N samples shrugs off a single wild sample as long as it stays a minority of the
+# window: 27.9% MAE, +1.7% bias at N=10, essentially flat across N=8..20, so 10 was picked
+# for being round rather than for being the peak of a shallow optimum. Below 8 the window
+# is small enough that one outlier is a larger fraction of it and the median degrades
+# smoothly back toward single-sample noise; that trade was measured, not guarded against.
+RTF_HISTORY_LEN = 10

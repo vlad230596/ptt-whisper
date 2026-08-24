@@ -40,6 +40,7 @@ from .hotkeys import INJECT_SIGNATURE
 log = logging.getLogger(__name__)
 
 VK_V = 0x56
+VK_C = 0x43
 
 # Clipboard formats that are not HGLOBAL blocks and cannot be copied as bytes.
 _NON_HGLOBAL = frozenset({
@@ -150,6 +151,33 @@ def set_text(text: str) -> None:
         _put(W.CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
 
 
+def read_clipboard_text() -> str | None:
+    """Whatever CF_UNICODETEXT currently holds, or None if there is none.
+
+    Narrower than `snapshot()` on purpose: that one is byte-format-agnostic because it
+    exists to save-and-restore everything for the tests, not to read one specific format
+    back as a string. This is the read half of rating.py's F2 selection capture, and text
+    is the only format that flow cares about.
+    """
+    with _clipboard():
+        handle = W.GetClipboardData(W.CF_UNICODETEXT)
+        if not handle:
+            return None
+        size = W.GlobalSize(handle)
+        if not size:
+            return None
+        pointer = W.GlobalLock(handle)
+        if not pointer:
+            return None
+        try:
+            raw = ctypes.string_at(pointer, size)
+        finally:
+            W.GlobalUnlock(handle)
+    # A trailing "\0\0" (the UTF-16 NUL terminator) is part of what CF_UNICODETEXT stores,
+    # not part of the text -- decode and strip it the same way `set_text` writes it.
+    return raw.decode("utf-16-le", errors="replace").rstrip("\0")
+
+
 # ------------------------------------------------------------------ focus
 def foreground_window() -> int:
     return W.GetForegroundWindow()
@@ -218,6 +246,34 @@ def send_ctrl_v() -> None:
         _key(W.VK_CONTROL),
         _key(VK_V),
         _key(VK_V, up=True),
+        _key(W.VK_CONTROL, up=True),
+    ]
+    array = (W.INPUT * len(events))(*events)
+    sent = W.SendInput(len(events), array, ctypes.sizeof(W.INPUT))
+    if sent != len(events):
+        raise OSError(f"SendInput sent {sent} of {len(events)} events")
+
+
+def send_ctrl_c() -> None:
+    """Ctrl+C, addressed by virtual-key code -- the read half of the F2 rating flow in
+    rating.py/app.py. Same shape as send_ctrl_v: VK_C rather than the character 'c' so it
+    does not depend on the active keyboard layout, any stray modifier already held is
+    released first so this cannot turn into Ctrl+Shift+C, and the events carry
+    INJECT_SIGNATURE so this program's own hook ignores them.
+
+    This is a *read*: the caller is expected to have snapshotted the clipboard first
+    (`snapshot()`) and to restore it (`restore()`) once the copy has been observed, since
+    unlike the dictation path this must not leave a side effect on the clipboard.
+    """
+    events: list[W.INPUT] = []
+    for stray in (W.VK_SHIFT, W.VK_MENU, W.VK_LWIN, W.VK_RWIN):
+        if _held(stray):
+            log.debug("releasing stray modifier 0x%02X before copying", stray)
+            events.append(_key(stray, up=True))
+    events += [
+        _key(W.VK_CONTROL),
+        _key(VK_C),
+        _key(VK_C, up=True),
         _key(W.VK_CONTROL, up=True),
     ]
     array = (W.INPUT * len(events))(*events)

@@ -19,15 +19,17 @@ import logging
 import logging.handlers
 import os
 import queue
+import statistics
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import archive, asr, config as cfg, media, micui, paste, recorder, service, settings, text
+from . import archive, asr, config as cfg, media, micui, paste, rating, recorder, service, settings, text
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
 from .osd import StatusWindow
@@ -39,6 +41,8 @@ _MUTEX_NAME = "Local\\PushToTalk.SingleInstance"
 _ACTION_MIC_UI = "mic_ui"
 _ACTION_QUIT = "quit"
 _ACTION_REVIEW = "review"
+_ACTION_MARK = "mark"
+_ACTION_RATING_RESULT = "rating_result"
 
 
 class _ProgressTicker:
@@ -48,7 +52,13 @@ class _ProgressTicker:
     per second of *speech*) to turn "N seconds elapsed" into "N% of this dictation" --
     faster-whisper does not know in advance how long a decode will take, so `rtf` is
     supplied by the caller, self-calibrated from this machine's own previous
-    dictations this session (see `App._asr_rtf`). It is deliberately calibrated
+    dictations this session (see `App._asr_rtf_history`/`App._current_asr_rtf`) -- the
+    *median* of the last `cfg.RTF_HISTORY_LEN` per-utterance samples, not a running
+    average: backtested against real decode times (CLAUDE.md, BACKLOG item 15), a plain
+    exponential average was dragged far off by the occasional utterance whose sequential
+    decode ran several times slower than its length predicted, and never fully recovered
+    from one within the session. A median shrugs those off as long as they stay a
+    minority of the window. It is deliberately calibrated
     against speech seconds, not raw recording length: decode cost tracks how much was
     actually said, not how long the key was held, so a pause-heavy recording and a
     solid block of speech of the same wall-clock length cost very different amounts of
@@ -149,19 +159,29 @@ class App:
         # settings.json wins over config.py; keeping the source around means the log and
         # the device report can say which file the current microphone came from.
         self._mic, self._mic_source = settings.effective_mic()
-        # The four hotkeys: read once here, at startup, same restart-only semantics as
+        # The two hotkeys: read once here, at startup, same restart-only semantics as
         # compute_type/model_dir -- there is no live teardown/reinstall of the keyboard
-        # hook, so a settings.json change only takes effect on the next restart.
+        # hook, so a settings.json change only takes effect on the next restart. Settings/
+        # Review/Quit have no chord at all any more -- tray-click only, see run().
         self._hotkey_rec, _ = settings.effective_hotkey_rec()
-        self._hotkey_mic, _ = settings.effective_hotkey_mic()
-        self._hotkey_quit, _ = settings.effective_hotkey_quit()
-        self._hotkey_review, _ = settings.effective_hotkey_review()
+        self._hotkey_mark, _ = settings.effective_hotkey_mark()
         self._recorder = recorder.Recorder(self._mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER)
         self._media = media.MediaController(cfg.PAUSE_MEDIA_APPS)
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
         self._main_thread_id = 0
         self._osd: StatusWindow | None = None
         self._tray: Tray | None = None
+        self._rating: rating.RatingPopup | None = None
+        # The last utterance this process archived -- what F2 rates/corrects. Set at the
+        # end of _transcribe() right after archive.store() succeeds: cheaper and more
+        # reliable than re-globbing dataset/ for the newest file, and correct even if
+        # `ptt review` has been used in between. None until the first dictation this run.
+        self._last_entry: archive.Entry | None = None
+        # Handed from the rating popup's click callback (which runs on the same thread as
+        # the keyboard hook, see rating.py) to the worker via _ACTION_RATING_RESULT --
+        # writing the rating/correction is real file I/O, and this file's own rule is that
+        # slow work stays off the hook's thread, so the click handler only ever queues it.
+        self._pending_rating: tuple[archive.Entry, str | None, str] | None = None
 
         self._recording = False
         # Set while an utterance is being finished off, so a key press that lands in
@@ -171,12 +191,16 @@ class App:
         self._target_hwnd = 0
         self._rec_seq = 0
         # Wall-clock seconds of decode per second of *speech* (post-VAD, not raw
-        # recording length -- a pause costs nothing to decode), updated after each
-        # dictation this session -- what lets the OSD show a real progress bar instead
-        # of a bare clock. Not persisted: it is a property of this run (thermal state,
-        # what else is on the GPU right now), not a setting, and it re-calibrates
-        # within the first couple of dictations of the next run anyway.
-        self._asr_rtf: float | None = None
+        # recording length -- a pause costs nothing to decode), one sample appended
+        # after each dictation this session -- what lets the OSD show a real progress
+        # bar instead of a bare clock. `_current_asr_rtf()` takes the *median* of the
+        # last cfg.RTF_HISTORY_LEN samples rather than an exponential average of all of
+        # them -- see config.py's comment on RTF_HISTORY_LEN and CLAUDE.md/BACKLOG item
+        # 15 for the backtest that replaced the average with this. Not persisted: it is
+        # a property of this run (thermal state, what else is on the GPU right now),
+        # not a setting, and it re-calibrates within the first couple of dictations of
+        # the next run anyway.
+        self._asr_rtf_history: deque[float] = deque(maxlen=cfg.RTF_HISTORY_LEN)
 
     # ------------------------------------------------------------------ status
     def _status(self, message: str, timeout_ms: int = 1500, *, error: bool = False) -> None:
@@ -193,16 +217,16 @@ class App:
         W.set_dpi_aware()
         self._main_thread_id = W.GetCurrentThreadId()
         self._osd = StatusWindow()
+        self._rating = rating.RatingPopup()
         self._tray = Tray(
             "PushToTalk — starting",
             [
-                MenuItem(f"Settings ({self._hotkey_mic})",
-                         lambda: self._actions.put(_ACTION_MIC_UI)),
-                MenuItem(f"Review dataset ({self._hotkey_review})",
-                         lambda: self._actions.put(_ACTION_REVIEW)),
+                # No hotkey suffix any more: Settings/Review/Quit have no chord, tray
+                # click is the only way to reach them -- see config.py's HOTKEYS section.
+                MenuItem("Settings", lambda: self._actions.put(_ACTION_MIC_UI)),
+                MenuItem("Review dataset", lambda: self._actions.put(_ACTION_REVIEW)),
                 MenuItem("-", lambda: None),
-                MenuItem(f"Quit ({self._hotkey_quit})",
-                         lambda: self._actions.put(_ACTION_QUIT)),
+                MenuItem("Quit", lambda: self._actions.put(_ACTION_QUIT)),
             ],
             idle_icon=cfg.ICON_IDLE,
             active_icon=cfg.ICON_RECORDING,
@@ -214,11 +238,7 @@ class App:
 
         listener = HookListener(
             ptt_key=self._hotkey_rec,
-            commands={
-                self._hotkey_mic: _ACTION_MIC_UI,
-                self._hotkey_quit: _ACTION_QUIT,
-                self._hotkey_review: _ACTION_REVIEW,
-            },
+            commands={self._hotkey_mark: _ACTION_MARK},
             sink=self._enqueue,
         )
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
@@ -241,6 +261,8 @@ class App:
             self._tray.destroy()
         if self._osd is not None:
             self._osd.destroy()
+        if self._rating is not None:
+            self._rating.destroy()
 
     def _load_model(self) -> None:
         try:
@@ -279,6 +301,8 @@ class App:
             _ACTION_MIC_UI: self._choose_microphone,
             _ACTION_QUIT: self._quit,
             _ACTION_REVIEW: self._open_review,
+            _ACTION_MARK: self._mark_last,
+            _ACTION_RATING_RESULT: self._apply_rating,
         }
         while True:
             action = self._actions.get()
@@ -343,7 +367,7 @@ class App:
         if audio.size == 0 or level < cfg.MIN_RMS:
             self._status(
                 f"No audio captured (rms {level:.5f}) from {self._mic} — "
-                f"{self._hotkey_mic} opens the microphone chooser", 5000, error=True,
+                "the tray menu's Settings opens the microphone chooser", 5000, error=True,
             )
             return
 
@@ -362,7 +386,7 @@ class App:
         self._tray_state("transcribing")
         duration = len(audio) / cfg.SAMPLE_RATE
         started = time.monotonic()
-        ticker = _ProgressTicker(self._osd, duration, self._asr_rtf)
+        ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
         try:
             segments = self._engine.transcribe(
                 audio, on_start=ticker.on_start, on_progress=ticker.on_progress
@@ -373,10 +397,7 @@ class App:
         speech_seconds = ticker.speech_seconds
         if speech_seconds > 0:
             sample_rtf = (asr_ms / 1000) / speech_seconds
-            self._asr_rtf = (
-                sample_rtf if self._asr_rtf is None
-                else 0.5 * self._asr_rtf + 0.5 * sample_rtf
-            )
+            self._asr_rtf_history.append(sample_rtf)
 
         clean = text.clean(segments)
         raw = text.join_segments(segments, drop_hallucinations=False)
@@ -386,7 +407,12 @@ class App:
 
         stem = f"ptt_{datetime.now():%Y%m%d_%H%M%S}_{self._next_seq()}"
         if cfg.KEEP_AUDIO:
-            archive.store(Path(cfg.DATA_DIR), stem, audio, cfg.SAMPLE_RATE, clean, raw)
+            data_dir = Path(cfg.DATA_DIR)
+            archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE, clean, raw,
+                          duration_s=elapsed_ms / 1000, asr_ms=asr_ms)
+            # None if store() failed partway (it never raises) -- F2 then reports
+            # "nothing to rate yet" instead of rating a file that does not exist.
+            self._last_entry = archive.entry_for(data_dir, stem)
 
         stats = (f"{len(clean)} chars | rec {elapsed_ms / 1000:.1f}s "
                  f"| asr {asr_ms / 1000:.1f}s")
@@ -404,6 +430,15 @@ class App:
         # Keeps two recordings inside the same second from sharing an archive name.
         self._rec_seq += 1
         return self._rec_seq
+
+    def _current_asr_rtf(self) -> float | None:
+        """The OSD progress bar's calibration estimate: the median of this session's
+        last `cfg.RTF_HISTORY_LEN` per-utterance realtime factors, or None before the
+        first dictation has finished -- at which point `_ProgressTicker` falls back to
+        a plain elapsed-time counter instead of showing a fabricated bar."""
+        if not self._asr_rtf_history:
+            return None
+        return statistics.median(self._asr_rtf_history)
 
     # ------------------------------------------------------------------ microphone
     def _sync_mic(self) -> None:
@@ -469,6 +504,89 @@ class App:
         except Exception as exc:
             log.exception("could not launch the review window")
             self._status(f"Could not open the review window: {exc}", 5000, error=True)
+
+    # ------------------------------------------------------------------ rating (F2)
+    def _mark_last(self) -> None:
+        """The F2 flow: capture whatever is selected in the foreground app, if anything,
+        then show the rating popup for the last dictation this process archived.
+
+        Runs on the worker thread, like every other action -- the synthetic Ctrl+C and
+        the delay that follows it are exactly the kind of thing that would blow the
+        keyboard hook's 300 ms budget if it ran on the hook callback instead.
+        """
+        if self._last_entry is None:
+            self._status("Nothing to rate yet", 1500)
+            return
+        entry = self._last_entry
+        captured = self._capture_selection()
+        if self._rating is None:
+            log.warning("F2 pressed before the rating popup was created")
+            return
+        self._rating.show(lambda token: self._on_rating_clicked(entry, captured, token))
+
+    def _capture_selection(self) -> str | None:
+        """Whatever was selected in the foreground app, or None if nothing was.
+
+        A synthetic Ctrl+C, detected through the clipboard sequence number rather than by
+        assuming the target answered it: most applications leave the clipboard completely
+        alone when Ctrl+C fires with no selection, so "the sequence number did not move"
+        is the signal that there was nothing to capture. The clipboard is restored to
+        whatever it held before, unconditionally -- this is a peek, not a paste, so
+        whatever the user actually had copied must still be there afterwards, unlike the
+        main dictation path, which deliberately never restores (see paste.py).
+        """
+        try:
+            saved = paste.snapshot()
+        except paste.ClipboardBusy:
+            log.warning("clipboard busy; cannot capture a selection for F2")
+            return None
+        before = W.GetClipboardSequenceNumber()
+        try:
+            paste.send_ctrl_c()
+        except OSError:
+            log.exception("could not send the synthetic Ctrl+C for F2")
+            paste.restore(saved)
+            return None
+        time.sleep(cfg.MARK_COPY_DELAY_MS / 1000)
+        captured = None
+        if W.GetClipboardSequenceNumber() != before:
+            captured = paste.read_clipboard_text()
+        paste.restore(saved)
+        return captured
+
+    def _on_rating_clicked(
+        self, entry: archive.Entry, captured: str | None, token: str,
+    ) -> None:
+        """The rating popup's click callback -- runs on the popup's own thread (the
+        hook's, see rating.py), so this only ever queues the write for the worker rather
+        than doing file I/O here."""
+        self._pending_rating = (entry, captured, token)
+        self._actions.put_nowait(_ACTION_RATING_RESULT)
+
+    def _apply_rating(self) -> None:
+        if self._pending_rating is None:
+            return
+        entry, captured, token = self._pending_rating
+        self._pending_rating = None
+        try:
+            archive.write_rating(entry, token)
+        except Exception as exc:
+            log.exception("writing the rating for %s failed", entry.stem)
+            self._status(f"Could not save the rating: {exc}", 4000, error=True)
+            return
+        note = f"Rating saved: {token}"
+        if captured is not None and captured.strip():
+            try:
+                original = entry.txt.read_text(encoding="utf-8").strip()
+            except OSError:
+                original = None
+            # Same stripped-whitespace comparison archive.verdict() already uses to tell
+            # "confirmed" from "corrected" -- a selection that is only whitespace-different
+            # from the archived transcript is not a correction worth recording.
+            if original is not None and captured.strip() != original:
+                archive.write_correction(entry, captured)
+                note += " + correction saved"
+        self._status(note, 2500)
 
 
 def main() -> int:

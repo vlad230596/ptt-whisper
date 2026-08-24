@@ -336,21 +336,13 @@ def test_hotkey_rec_defaults_to_config(settings_file) -> None:
     assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
 
 
-def test_hotkey_mic_defaults_to_config(settings_file) -> None:
-    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
-
-
-def test_hotkey_quit_defaults_to_config(settings_file) -> None:
-    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
-
-
-def test_hotkey_review_defaults_to_config(settings_file) -> None:
-    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
+def test_hotkey_mark_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
 
 
 def test_hotkey_override_wins(settings_file) -> None:
-    assert settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K")
-    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
+    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_an_unparseable_hotkey_in_the_file_is_ignored(settings_file) -> None:
@@ -358,15 +350,15 @@ def test_an_unparseable_hotkey_in_the_file_is_ignored(settings_file) -> None:
     not raised, since the file only ever held a preference."""
     import json
 
-    settings_file.write_text(json.dumps({"hotkey_mic": "NotAKey"}), encoding="utf-8")
-    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+    settings_file.write_text(json.dumps({"hotkey_mark": "NotAKey"}), encoding="utf-8")
+    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
 
 
 def test_a_blank_hotkey_in_the_file_is_ignored(settings_file) -> None:
     import json
 
-    settings_file.write_text(json.dumps({"hotkey_quit": "   "}), encoding="utf-8")
-    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+    settings_file.write_text(json.dumps({"hotkey_mark": "   "}), encoding="utf-8")
+    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
 
 
 def test_set_hotkeys_rejects_an_unparseable_chord(settings_file) -> None:
@@ -380,33 +372,33 @@ def test_set_hotkeys_rejects_an_unknown_key(settings_file) -> None:
 
 
 def test_set_hotkeys_saves_several_keys_in_one_write(settings_file) -> None:
-    assert settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K", hotkey_quit="Ctrl+Alt+L")
-    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
-    assert settings.effective_hotkey_quit() == ("Ctrl+Alt+L", settings.SETTINGS_SOURCE)
+    assert settings.set_hotkeys(hotkey_rec="F3", hotkey_mark="Ctrl+Alt+K")
+    assert settings.effective_hotkey_rec() == ("F3", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_same_key_different_modifiers_is_accepted(settings_file) -> None:
-    """F8 and Ctrl+Alt+F8 legitimately coexist -- a chord on the same key as HOTKEY_REC
+    """F1 and Ctrl+Alt+F1 legitimately coexist -- a chord on the same key as HOTKEY_REC
     intentionally wins over dictation when its modifiers are held (see config.py's
-    comment on HOTKEY_REC/HOTKEY_MIC)."""
-    assert settings.set_hotkeys(hotkey_rec="F8", hotkey_mic="Ctrl+Alt+F8")
-    assert settings.effective_hotkey_rec() == ("F8", settings.SETTINGS_SOURCE)
-    assert settings.effective_hotkey_mic() == ("Ctrl+Alt+F8", settings.SETTINGS_SOURCE)
+    comment on HOTKEY_REC)."""
+    assert settings.set_hotkeys(hotkey_rec="F1", hotkey_mark="Ctrl+Alt+F1")
+    assert settings.effective_hotkey_rec() == ("F1", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+F1", settings.SETTINGS_SOURCE)
 
 
 def test_a_real_duplicate_chord_across_two_keys_is_rejected(settings_file) -> None:
     """Compared as parsed Chord objects, not raw strings -- "Ctrl+Alt+M" and
     "Alt+Ctrl+M" collide even though the spec text differs."""
     with pytest.raises(ValueError):
-        settings.set_hotkeys(hotkey_mic="Ctrl+Alt+M", hotkey_quit="Alt+Ctrl+M")
+        settings.set_hotkeys(hotkey_rec="Ctrl+Alt+M", hotkey_mark="Alt+Ctrl+M")
 
 
 def test_a_duplicate_against_an_unchanged_default_is_also_rejected(settings_file) -> None:
-    """The check covers all four *resulting* effective hotkeys, not just the ones being
-    written in this call -- setting hotkey_mic to HOTKEY_QUIT's own (unchanged) default
+    """The check covers both *resulting* effective hotkeys, not just the one being
+    written in this call -- setting hotkey_mark to HOTKEY_REC's own (unchanged) default
     must be caught too."""
     with pytest.raises(ValueError):
-        settings.set_hotkeys(hotkey_mic=cfg.HOTKEY_QUIT)
+        settings.set_hotkeys(hotkey_mark=cfg.HOTKEY_REC)
 
 
 def test_set_hotkeys_with_nothing_changed_is_a_no_op(settings_file) -> None:
@@ -414,16 +406,16 @@ def test_set_hotkeys_with_nothing_changed_is_a_no_op(settings_file) -> None:
 
 
 def test_clear_hotkeys_goes_back_to_config(settings_file) -> None:
-    settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K")
-    assert settings.clear_hotkeys("hotkey_mic")
-    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
+    settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
+    assert settings.clear_hotkeys("hotkey_mark")
+    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
 
 
-def test_clear_hotkeys_with_no_keys_clears_all_four(settings_file) -> None:
-    settings.set_hotkeys(hotkey_mic="Ctrl+Alt+K", hotkey_quit="Ctrl+Alt+L")
+def test_clear_hotkeys_with_no_keys_clears_both(settings_file) -> None:
+    settings.set_hotkeys(hotkey_rec="F3", hotkey_mark="Ctrl+Alt+K")
     assert settings.clear_hotkeys()
-    assert settings.effective_hotkey_mic() == (cfg.HOTKEY_MIC, settings.CONFIG_SOURCE)
-    assert settings.effective_hotkey_quit() == (cfg.HOTKEY_QUIT, settings.CONFIG_SOURCE)
+    assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
+    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
 
 
 def test_clear_hotkeys_rejects_an_unknown_key(settings_file) -> None:

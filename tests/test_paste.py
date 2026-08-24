@@ -213,3 +213,68 @@ def test_a_dead_target_leaves_the_text_on_the_clipboard() -> None:
             assert ctypes.wstring_at(W.GlobalLock(handle)) == payload
         finally:
             W.GlobalUnlock(handle)
+
+
+# ------------------------------------------------------------------ F2's Ctrl+C / read
+EM_SETSEL = 0x00B1
+
+
+def _set_edit_text(target: Target, text: str) -> None:
+    buf = ctypes.create_unicode_buffer(text)
+    W.SendMessageW(target.edit, W.WM_SETTEXT, 0, ctypes.cast(buf, ctypes.c_void_p).value)
+
+
+def _select_all(target: Target) -> None:
+    # wParam=0, lParam=-1 selects from the start to the end of the text (EM_SETSEL).
+    W.SendMessageW(target.edit, EM_SETSEL, 0, -1)
+
+
+def _collapse_selection(target: Target) -> None:
+    W.SendMessageW(target.edit, EM_SETSEL, 0, 0)
+
+
+def test_send_ctrl_c_copies_a_real_selection(target: Target) -> None:
+    payload = "скопированный текст"
+    _set_edit_text(target, payload)
+    _select_all(target)
+    target.pump()
+
+    before = W.GetClipboardSequenceNumber()
+    run_pumping(paste.send_ctrl_c)
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and W.GetClipboardSequenceNumber() == before:
+        target.pump()
+        time.sleep(0.05)
+    assert W.GetClipboardSequenceNumber() != before
+    assert paste.read_clipboard_text() == payload
+
+
+def test_send_ctrl_c_with_nothing_selected_leaves_the_clipboard_alone(target: Target) -> None:
+    """The F2 flow (app.py's `_capture_selection`) tells "nothing was selected" apart
+    from "the copy has not landed yet" by watching this exact sequence number -- most
+    applications, this edit control included, leave the clipboard completely alone when
+    Ctrl+C fires with no selection."""
+    _set_edit_text(target, "не выделено")
+    _collapse_selection(target)
+    target.pump()
+    paste.set_text("маркер")
+    before = W.GetClipboardSequenceNumber()
+
+    run_pumping(paste.send_ctrl_c)
+    time.sleep(0.5)
+    target.pump()
+
+    assert W.GetClipboardSequenceNumber() == before
+    assert paste.read_clipboard_text() == "маркер"
+
+
+def test_read_clipboard_text_round_trips_set_text() -> None:
+    paste.set_text("текст для чтения буфера")
+    assert paste.read_clipboard_text() == "текст для чтения буфера"
+
+
+def test_read_clipboard_text_is_none_with_no_text_on_the_clipboard() -> None:
+    with paste._clipboard():
+        W.EmptyClipboard()
+    assert paste.read_clipboard_text() is None

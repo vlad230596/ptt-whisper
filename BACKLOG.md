@@ -166,25 +166,37 @@ both the status display and the control surface:
 - **Settings, changed live:** pin the recognition language instead of relying on
   `multilingual`; pick which hotword list is active, per project, rather than maintaining
   the one global `HOTWORDS` string; toggle media pausing, adaptive spacing.
-- **Key bindings, rebound without editing Python — partly done.** `HOTKEY_REC = "F8"` is a
-  bad default that only survives because it was convenient on the machine this was written
-  on: F8 is swallowed globally, so debugger step-over and VS Code's "Go to Next Problem"
-  die while the app runs. As of the "Hotkeys" tab in the settings window, all four
-  bindings (`hotkey_rec`/`hotkey_mic`/`hotkey_quit`/`hotkey_review`) are viewable, editable
-  and validated (`settings.set_hotkeys`, via `hotkeys.parse_chord`, with a check that no
-  two of the four resulting chords collide) — but it is view-and-restart only: saving
-  writes `settings.json` and the window says so, but the running hook does not pick it up
-  until PushToTalk restarts. What is still missing, and still open: **re-registering the
-  hook live**, and telling the owner when a chosen chord is already claimed by something
-  else *outside* this app (a global hotkey some other program owns). `hotkeys.py` already
-  parses chords from strings and now also rejects intra-app collisions, so the parsing and
-  same-app-conflict sides are done; live teardown/reinstall of `WH_KEYBOARD_LL` and
-  cross-application conflict detection are the remaining work.
-- **Performance metrics:** per-utterance record/inference times, sequential vs batched,
-  where the time actually goes. All of it is already logged — this is a view over it.
-- **History:** the last dictations with their audio, replayable. Which turns the
-  `dataset/` archive from a write-only pile into something you can browse, correct and
-  curate — i.e. actually build a fine-tuning dataset rather than just accumulate one.
+- **Key bindings, rebound without editing Python — partly done.** `HOTKEY_REC` used to be
+  `"F8"`, a bad default that only survived because it was convenient on the machine this
+  was written on — F8 is swallowed globally, so debugger step-over and VS Code's "Go to
+  Next Problem" die while the app runs. **2026-08-20 update:** moved to `"F1"` (same
+  tradeoff, different key), and the scope narrowed on purpose rather than growing: Settings,
+  Review dataset and Quit dropped their chords entirely (tray-click only — clicking always
+  worked regardless of a hotkey, so nothing about *reaching* them changed), leaving only
+  `hotkey_rec` and the new `hotkey_mark` (F2, see below) as global chords at all. The
+  "Hotkeys" tab shrank to match: two fields, viewable, editable and validated
+  (`settings.set_hotkeys`, via `hotkeys.parse_chord`, with a check that the two resulting
+  chords do not collide) — still view-and-restart only, saving writes `settings.json` and
+  the window says so, but the running hook does not pick it up until PushToTalk restarts.
+  What is still missing, and still open: **re-registering the hook live**, and telling the
+  owner when a chosen chord is already claimed by something else *outside* this app (a
+  global hotkey some other program owns). `hotkeys.py` already parses chords from strings
+  and rejects intra-app collisions, so the parsing and same-app-conflict sides are done;
+  live teardown/reinstall of `WH_KEYBOARD_LL` and cross-application conflict detection are
+  the remaining work.
+- **Performance metrics — partly done.** Per-utterance record/inference times were already
+  logged; as of 2026-08-20 they are also archived (`archive.store`'s `duration_s`/`asr_ms`
+  → `<stem>.meta.json`) and shown as columns in `ptt review`, alongside a rating. What
+  remains open is a *view* over the log/metrics beyond that one table — a live dashboard,
+  trends over time — not the raw numbers, which now exist on disk per utterance.
+- **History — partly done, F2 covers the fast path.** The last dictations with their audio,
+  replayable: `ptt review` already does this (browse, replay, correct/confirm). As of
+  2026-08-20, F2 (`rating.py`/`archive.write_rating`) adds instant rating and correction
+  right after a dictation, without opening `ptt review` at all — which is the part of
+  "history" that actually gets used dozens of times a day, per item 6's own argument for why
+  a correction can't wait for a later review session. Still open: an always-available pinned
+  window rather than F2's transient popup + a separate `ptt review` process, and turning the
+  archive into an actual fine-tuning dataset (item 6's regression-run half).
 
 **Notes for whoever starts this:**
 
@@ -250,9 +262,17 @@ ptt fix --ok      # mark the last one correct as it stands (copies .txt to .fixe
 ```
 
 `--ok` is the one that would be used dozens of times a day, and it is what makes the
-confirmed-correct corpus grow at all, so it should end up on a hotkey rather than in a
-console. Resist any bulk "mark everything unreviewed as correct": an unreviewed pile
-labelled correct is worse than an unlabelled one, because it looks like evidence.
+confirmed-correct corpus grow at all — **done as of 2026-08-20**, not as a hotkey on `--ok`
+itself but as the new F2 flow (`rating.py`/`archive.write_rating`/`App._mark_last`):
+press F2, click Идеально/Нормально/Плохо, and if you had selected a correction first it is
+saved too. That covers the "ten seconds after a bad paste" case this paragraph is about
+without a console at all. It is a parallel mechanism to `.fixed.txt`, not a replacement —
+F2 writes a *rating* (`<stamp>.rating.txt`, one of ideal/normal/bad) alongside a
+correction when one was captured, `ptt fix`/`ptt review` still own `.fixed.txt` itself,
+and `write_correction` is the one function both paths call so a `.fixed.txt` is never
+produced two different ways. Resist any bulk "mark everything unreviewed as correct": an
+unreviewed pile labelled correct is worse than an unlabelled one, because it looks like
+evidence.
 
 **The regression run.** For every pair that has a `.fixed.txt`, decode the `.mp3` with the
 current settings and compare against the correction:
@@ -554,12 +574,184 @@ not a quality score; the 8 rows where the batched column is under half the seque
 are the severe cases (`_191510_7`, `_214938_6`, `_215432_8`, `_220839_9`, `_230704_2`,
 `_141601_3`, `_181701_22`, `_183315_24`).
 
-**If the RTX 5080 confirms the same picture:** the simplest fix is to stop batching entirely
-(drop the `BatchedInferencePipeline` branch in `asr.py`, or set `BATCH_ABOVE_SEC` past any
-real dictation length) rather than try to tune `VadOptions.min_silence_duration_ms` inside the
-batched path — that was tried against the reference utterance and turned out fragile (the
-same threshold value produced a different, still-broken segmentation depending on how it was
-passed), so it isn't a safe dial.
+**Re-measured, 2026-08-20 (this machine: RTX 5080, `float16`) — the RTX 5080 does *not*
+confirm the same picture; the speedup is real here.** Same method, same production options
+(`hotwords`/`initial_prompt` from `settings.effective_hotwords()`, `vad_filter=True`,
+`language="ru"`), every `dataset/*.mp3` over `BATCH_ABOVE_SEC` decoded twice — once through
+`Engine._model.transcribe` (bypassing `Engine.transcribe()`'s dispatch for manual control),
+once through `Engine._batched.transcribe` (`batch_size=8`). 107 files, 3584.8 s of audio.
+
+| | Sequential | Batched |
+| --- | --- | --- |
+| Total decode time | 178.39 s | 104.16 s |
+| Realtime factor | 20.1x | 34.4x |
+| **Overall speedup** | — | **1.71x** |
+
+That total-time ratio is inflated by 4 outlier files where the sequential decode ran far
+slower than its own realtime factor would predict (`_144631_50`: 4.90 s seq for 131.3 s
+audio is normal, but `_182823_5`: **13.41 s** seq for 53.3 s audio, `_130506_55`: **12.04 s**
+for 97.6 s, `_140625_38`: **12.36 s** for 119.5 s — 3-7x slower than every neighbouring file
+of similar length, batched decoding those same three in 0.97-1.68 s). That shape — sequential
+decode taking far longer than the audio length predicts — looks like the same kind of decode
+pathology as the run-on-degeneration bug in CLAUDE.md's "Known limitations" (temperature
+fallback re-decoding a window repeatedly), just costing wall-clock time here instead of
+producing visibly bad text; it was not diagnosed further (no `_Diagnostics` instrumentation
+runs on this direct `_model.transcribe()` call, so nothing beyond the timing was captured).
+Excluding those 4: **103 files, overall speedup 1.37x** (mean per-file speedup 1.32x; the
+unfiltered mean per-file speedup, which weights every file equally regardless of length, is
+1.58x; the median per-file speedup, least affected by the outliers, is **1.18x**). Whichever
+number is used, the reference machine's original single-clip 25% win (2.06 s → 1.54 s) sits
+inside the range this corpus actually produced — unlike the GTX 1650 Ti's 6%.
+
+**Punctuation cost, same method:** **9 of 107 (8.4%)** lost more than half their punctuation
+density when batched — a lower rate than the Turing card's 18%, but not zero, and the
+mechanism (VAD folding a long pause-free utterance into one chunk with no internal
+resegmentation) is the same one documented above, so there is no reason to expect it to stay
+this low on a different corpus. Text differed between the two pipelines on **92 of 107
+(86%)** of files, similar to the Turing card's 43/44 — batching changes the output on nearly
+every long utterance, severely on a real but smaller fraction of them.
+
+**Reconciling the two machines:** the GTX 1650 Ti's finding was not an artefact of that GPU
+— the punctuation-loss mechanism is present on both, at a broadly similar rate (8-18%
+depending on machine and corpus). What *is* different is the speed side of the trade: 1.06x
+there, 1.2x-1.7x here depending on how the outliers are handled, all comfortably above "not
+worth it." So the RTX 5080 does not settle the question by confirming the Turing card's
+"6% isn't worth the risk" reading — on this machine batching buys a real, double-digit-percent
+speedup for the same order-of-magnitude chance of a long dictation losing its punctuation.
+Whether that trade is worth taking is a judgement call this item deliberately leaves to the
+owner rather than making itself (see the task framing above) — it is exactly the kind of
+per-machine preference `settings.json`'s `batch_mode` exists for, without touching the
+project-wide `sequential` default that the Turing measurement above still justifies as the
+safe out-of-the-box choice. `config.py`'s `BATCH_MODE` comment ("The RTX 5080 has not been
+re-measured this way") is now stale and should be refreshed the next time that file is
+touched for a related reason — not done here, since this pass is measurement only, no
+product code changes.
+
+**Full per-file data**, sequential vs. batched, every `dataset/*.mp3` over `BATCH_ABOVE_SEC`
+(15 s) on this machine (RTX 5080, `float16`) at the time of measurement:
+
+| file | dur (s) | seq (s) | batch (s) | speedup | seq punct % | batch punct % | text identical |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| ptt_20260729_155006_4 | 27.5 | 1.00 | 0.85 | 1.17 | 4.6 | 0.0 | ✗ |
+| ptt_20260729_155117_5 | 24.0 | 1.18 | 1.05 | 1.12 | 3.6 | 3.9 | ✗ |
+| ptt_20260729_161806_2 | 35.4 | 1.91 | 1.46 | 1.31 | 3.0 | 2.9 | ✗ |
+| ptt_20260729_174950_16 | 130.7 | 3.88 | 1.31 | 2.96 | 3.6 | 3.7 | ✗ |
+| ptt_20260729_185744_12 | 21.8 | 0.93 | 0.73 | 1.27 | 4.1 | 0.0 | ✗ |
+| ptt_20260729_185823_13 | 18.8 | 1.21 | 1.03 | 1.18 | 4.7 | 4.7 | ✗ |
+| ptt_20260729_191609_23 | 29.5 | 1.14 | 0.99 | 1.15 | 2.7 | 2.7 | ✓ |
+| ptt_20260729_191710_24 | 27.2 | 1.25 | 1.13 | 1.10 | 3.3 | 3.6 | ✗ |
+| ptt_20260729_192007_25 | 29.5 | 1.32 | 1.18 | 1.12 | 2.9 | 2.9 | ✓ |
+| ptt_20260730_130404_4 | 38.6 | 2.02 | 1.36 | 1.48 | 3.4 | 3.5 | ✗ |
+| ptt_20260730_130446_5 | 20.3 | 0.93 | 0.78 | 1.19 | 3.3 | 3.3 | ✓ |
+| ptt_20260730_130828_6 | 72.7 | 3.78 | 1.62 | 2.33 | 3.9 | 4.0 | ✗ |
+| ptt_20260730_132721_8 | 46.2 | 1.85 | 1.20 | 1.54 | 3.3 | 2.3 | ✗ |
+| ptt_20260730_141800_11 | 19.2 | 1.08 | 0.97 | 1.11 | 3.6 | 3.6 | ✓ |
+| ptt_20260730_145820_12 | 15.9 | 0.79 | 0.71 | 1.10 | 3.5 | 3.5 | ✗ |
+| ptt_20260730_152332_14 | 15.0 | 0.61 | 0.55 | 1.12 | 4.6 | 4.6 | ✓ |
+| ptt_20260730_154636_17 | 29.7 | 1.37 | 1.30 | 1.05 | 2.9 | 4.4 | ✗ |
+| ptt_20260730_160849_22 | 17.5 | 0.85 | 0.79 | 1.08 | 2.4 | 3.1 | ✗ |
+| ptt_20260730_163959_25 | 54.5 | 2.24 | 1.23 | 1.83 | 4.0 | 4.2 | ✗ |
+| ptt_20260731_121224_28 | 23.9 | 1.06 | 0.96 | 1.11 | 2.8 | 2.8 | ✗ |
+| ptt_20260731_125943_30 | 17.2 | 0.72 | 0.64 | 1.12 | 1.8 | 1.8 | ✓ |
+| ptt_20260731_130032_31 | 25.7 | 1.11 | 0.97 | 1.15 | 2.8 | 2.8 | ✗ |
+| ptt_20260731_130126_32 | 35.1 | 1.55 | 1.01 | 1.52 | 3.3 | 4.1 | ✗ |
+| ptt_20260731_132743_35 | 21.0 | 1.04 | 0.71 | 1.48 | 6.6 | 6.6 | ✗ |
+| ptt_20260731_132821_36 | 21.0 | 0.98 | 0.93 | 1.04 | 4.8 | 4.7 | ✗ |
+| ptt_20260731_133317_38 | 15.5 | 0.69 | 0.63 | 1.10 | 3.4 | 0.0 | ✗ |
+| ptt_20260731_134537_42 | 96.4 | 4.33 | 1.51 | 2.87 | 3.7 | 3.5 | ✗ |
+| ptt_20260731_142531_48 | 32.4 | 1.28 | 0.88 | 1.46 | 3.7 | 3.7 | ✗ |
+| ptt_20260731_144221_49 | 45.6 | 1.86 | 1.00 | 1.86 | 2.6 | 3.2 | ✗ |
+| ptt_20260731_144631_50 | 131.3 | 4.90 | 1.28 | 3.82 | 5.7 | 2.1 | ✗ |
+| ptt_20260731_145109_51 | 61.4 | 2.40 | 1.16 | 2.08 | 3.4 | 4.1 | ✗ |
+| ptt_20260731_145620_52 | 17.6 | 0.54 | 0.49 | 1.08 | 7.0 | 7.0 | ✓ |
+| ptt_20260731_151959_57 | 27.2 | 1.02 | 0.91 | 1.12 | 3.5 | 3.5 | ✗ |
+| ptt_20260731_153329_59 | 31.1 | 1.45 | 1.14 | 1.27 | 2.5 | 2.7 | ✗ |
+| ptt_20260731_160044_60 | 20.7 | 0.88 | 0.79 | 1.12 | 3.6 | 3.6 | ✓ |
+| ptt_20260731_162612_64 | 19.1 | 0.93 | 0.79 | 1.18 | 3.2 | 3.2 | ✓ |
+| ptt_20260803_102433_67 | 31.9 | 1.52 | 1.20 | 1.27 | 3.6 | 0.5 | ✗ |
+| ptt_20260803_102521_68 | 23.7 | 1.11 | 0.97 | 1.14 | 3.4 | 3.7 | ✗ |
+| ptt_20260803_103349_70 | 31.7 | 1.31 | 1.01 | 1.29 | 2.7 | 2.6 | ✗ |
+| ptt_20260803_104431_71 | 45.9 | 1.62 | 0.78 | 2.07 | 2.4 | 1.4 | ✗ |
+| ptt_20260803_104606_72 | 42.2 | 1.81 | 1.30 | 1.39 | 4.5 | 3.6 | ✗ |
+| ptt_20260803_104646_73 | 23.9 | 0.76 | 0.60 | 1.28 | 5.6 | 0.0 | ✗ |
+| ptt_20260803_104857_74 | 20.0 | 0.62 | 0.52 | 1.21 | 4.7 | 4.7 | ✓ |
+| ptt_20260803_105026_75 | 17.9 | 0.50 | 0.45 | 1.11 | 1.7 | 1.7 | ✓ |
+| ptt_20260803_122810_85 | 26.5 | 1.05 | 0.98 | 1.07 | 2.9 | 2.9 | ✗ |
+| ptt_20260803_164724_94 | 16.3 | 0.99 | 0.89 | 1.12 | 3.9 | 2.7 | ✗ |
+| ptt_20260803_171811_96 | 83.4 | 3.85 | 1.47 | 2.62 | 3.3 | 2.9 | ✗ |
+| ptt_20260803_182315_3 | 31.2 | 1.45 | 1.13 | 1.28 | 2.8 | 3.2 | ✗ |
+| ptt_20260803_182351_4 | 28.7 | 1.42 | 1.40 | 1.01 | 2.8 | 3.3 | ✗ |
+| ptt_20260803_182823_5 | 53.3 | 13.41 | 0.97 | 13.90 | 2.1 | 0.8 | ✗ |
+| ptt_20260803_184309_11 | 21.4 | 0.72 | 0.57 | 1.26 | 4.3 | 3.3 | ✗ |
+| ptt_20260803_184902_16 | 22.9 | 0.96 | 0.86 | 1.12 | 4.2 | 4.7 | ✗ |
+| ptt_20260803_195626_25 | 23.8 | 1.01 | 1.03 | 0.99 | 1.0 | 3.7 | ✗ |
+| ptt_20260803_202129_29 | 29.1 | 1.03 | 0.87 | 1.18 | 3.8 | 3.8 | ✗ |
+| ptt_20260803_202623_33 | 44.2 | 2.00 | 1.19 | 1.69 | 3.4 | 4.3 | ✗ |
+| ptt_20260804_154138_40 | 19.8 | 0.87 | 0.75 | 1.17 | 5.2 | 5.3 | ✗ |
+| ptt_20260805_094714_43 | 21.7 | 0.84 | 0.77 | 1.10 | 3.7 | 3.7 | ✗ |
+| ptt_20260805_094858_45 | 19.5 | 0.81 | 0.73 | 1.10 | 4.0 | 4.0 | ✗ |
+| ptt_20260805_103449_46 | 63.7 | 2.85 | 1.20 | 2.37 | 3.9 | 3.2 | ✗ |
+| ptt_20260805_130119_53 | 20.4 | 0.79 | 0.76 | 1.04 | 4.2 | 4.3 | ✗ |
+| ptt_20260805_130506_55 | 97.6 | 12.04 | 1.68 | 7.18 | 2.8 | 3.9 | ✗ |
+| ptt_20260805_131740_60 | 16.7 | 0.84 | 0.83 | 1.02 | 4.6 | 4.6 | ✗ |
+| ptt_20260805_133255_64 | 24.1 | 1.10 | 1.02 | 1.08 | 4.0 | 4.0 | ✗ |
+| ptt_20260805_145542_71 | 39.0 | 2.13 | 1.39 | 1.53 | 6.5 | 6.0 | ✗ |
+| ptt_20260805_145820_72 | 92.4 | 3.70 | 1.55 | 2.38 | 3.8 | 2.7 | ✗ |
+| ptt_20260805_145933_73 | 32.2 | 1.23 | 1.14 | 1.07 | 4.1 | 4.4 | ✗ |
+| ptt_20260805_150119_74 | 29.2 | 1.30 | 1.22 | 1.06 | 3.9 | 4.8 | ✗ |
+| ptt_20260805_155655_78 | 31.8 | 1.14 | 0.97 | 1.18 | 3.6 | 4.4 | ✗ |
+| ptt_20260805_160635_79 | 27.0 | 1.12 | 0.94 | 1.19 | 5.0 | 4.7 | ✗ |
+| ptt_20260805_165643_94 | 25.8 | 1.05 | 0.94 | 1.12 | 2.8 | 3.2 | ✗ |
+| ptt_20260805_170624_96 | 48.5 | 2.39 | 1.25 | 1.91 | 5.1 | 4.6 | ✗ |
+| ptt_20260805_175115_102 | 21.6 | 1.01 | 0.88 | 1.15 | 3.2 | 3.2 | ✓ |
+| ptt_20260805_182234_105 | 18.1 | 0.59 | 0.53 | 1.12 | 3.3 | 3.3 | ✓ |
+| ptt_20260805_182734_108 | 18.1 | 0.81 | 0.75 | 1.08 | 3.7 | 3.3 | ✗ |
+| ptt_20260805_190313_110 | 18.3 | 0.99 | 0.86 | 1.14 | 2.6 | 2.3 | ✗ |
+| ptt_20260810_132327_1 | 68.6 | 2.87 | 1.31 | 2.19 | 4.1 | 4.3 | ✗ |
+| ptt_20260810_134055_2 | 27.4 | 1.46 | 1.30 | 1.12 | 4.0 | 3.5 | ✗ |
+| ptt_20260810_182950_6 | 25.6 | 0.96 | 0.88 | 1.10 | 3.5 | 3.2 | ✗ |
+| ptt_20260810_183157_7 | 29.1 | 1.42 | 1.25 | 1.13 | 4.2 | 4.2 | ✗ |
+| ptt_20260810_183943_8 | 22.9 | 1.01 | 0.91 | 1.11 | 4.4 | 4.3 | ✗ |
+| ptt_20260810_190704_11 | 18.8 | 0.46 | 0.40 | 1.15 | 2.9 | 2.8 | ✗ |
+| ptt_20260810_191111_13 | 32.3 | 1.60 | 1.24 | 1.29 | 3.1 | 3.7 | ✗ |
+| ptt_20260810_191237_14 | 16.4 | 0.58 | 0.57 | 1.02 | 4.0 | 4.6 | ✗ |
+| ptt_20260810_191857_15 | 38.2 | 1.62 | 1.18 | 1.38 | 3.4 | 3.8 | ✗ |
+| ptt_20260810_201816_23 | 18.6 | 0.88 | 0.67 | 1.31 | 5.7 | 0.5 | ✗ |
+| ptt_20260810_202517_26 | 17.4 | 0.87 | 0.74 | 1.18 | 2.3 | 2.3 | ✗ |
+| ptt_20260810_210405_31 | 23.4 | 1.13 | 1.02 | 1.11 | 3.1 | 2.8 | ✗ |
+| ptt_20260811_140406_37 | 26.4 | 1.13 | 1.05 | 1.08 | 4.1 | 5.5 | ✗ |
+| ptt_20260811_140625_38 | 119.5 | 12.36 | 1.53 | 8.09 | 4.2 | 5.0 | ✗ |
+| ptt_20260811_140857_39 | 34.7 | 1.32 | 0.99 | 1.34 | 4.5 | 3.3 | ✗ |
+| ptt_20260811_144439_44 | 23.1 | 0.77 | 0.64 | 1.20 | 5.9 | 5.8 | ✗ |
+| ptt_20260811_150737_50 | 47.5 | 1.20 | 0.90 | 1.32 | 5.4 | 5.7 | ✗ |
+| ptt_20260811_150850_51 | 15.9 | 0.32 | 0.25 | 1.30 | 6.4 | 4.4 | ✗ |
+| ptt_20260811_152807_56 | 18.9 | 0.91 | 0.76 | 1.21 | 3.7 | 3.8 | ✗ |
+| ptt_20260811_155611_64 | 37.0 | 1.84 | 1.54 | 1.20 | 3.5 | 4.1 | ✗ |
+| ptt_20260811_165252_71 | 41.7 | 1.98 | 1.25 | 1.58 | 5.3 | 4.0 | ✗ |
+| ptt_20260812_104609_76 | 44.8 | 1.90 | 1.37 | 1.39 | 4.2 | 5.5 | ✗ |
+| ptt_20260812_105130_77 | 27.2 | 1.18 | 1.08 | 1.10 | 3.6 | 3.3 | ✗ |
+| ptt_20260812_105219_78 | 31.7 | 1.05 | 0.86 | 1.22 | 2.8 | 2.8 | ✗ |
+| ptt_20260812_113133_83 | 15.4 | 0.64 | 0.51 | 1.26 | 9.5 | 9.6 | ✗ |
+| ptt_20260812_113312_84 | 24.2 | 1.14 | 0.96 | 1.20 | 3.2 | 0.3 | ✗ |
+| ptt_20260812_120831_85 | 21.6 | 0.78 | 0.82 | 0.94 | 4.1 | 4.6 | ✗ |
+| ptt_20260812_121806_87 | 21.2 | 0.78 | 0.70 | 1.13 | 3.3 | 3.2 | ✗ |
+| ptt_20260812_124302_89 | 20.7 | 1.03 | 0.93 | 1.11 | 4.3 | 4.3 | ✗ |
+| ptt_20260812_135727_101 | 17.4 | 0.71 | 0.65 | 1.10 | 6.7 | 6.7 | ✗ |
+| ptt_20260812_143316_103 | 20.1 | 0.88 | 0.81 | 1.09 | 5.0 | 5.0 | ✓ |
+| ptt_20260812_150636_117 | 17.8 | 0.82 | 0.75 | 1.09 | 0.0 | 0.0 | ✓ |
+
+Severe punctuation loss (batched under half of sequential density): `_155006_4`,
+`_185744_12`, `_133317_38`, `_144631_50`, `_102433_67`, `_104646_73`, `_182823_5`,
+`_201816_23`, `_113312_84`.
+
+**If the RTX 5080 confirms the same picture:** it did not, per the measurement above — this
+paragraph is kept for the record of what the fallback plan would have been. If a future
+corpus *does* come back matching the Turing card (near-1x speedup), the simplest fix is
+still to stop batching entirely (drop the `BatchedInferencePipeline` branch in `asr.py`, or
+set `BATCH_ABOVE_SEC` past any real dictation length) rather than try to tune
+`VadOptions.min_silence_duration_ms` inside the batched path — that was tried against the
+reference utterance and turned out fragile (the same threshold value produced a different,
+still-broken segmentation depending on how it was passed), so it isn't a safe dial.
 
 ---
 
@@ -849,3 +1041,94 @@ that confirms the hypothesis above and the fix to look at is upstream (there is 
 supported "reset context after a bad segment" option in faster-whisper today per #1130).
 If `temperature_fallbacks` is 0 throughout, the hypothesis is wrong and this needs
 reopening from scratch with real per-segment evidence for the first time.
+
+---
+
+## 15. The OSD progress bar's self-calibrating RTF estimate is noisy, not converging to a tight number — fixed, see below
+
+**Why this is here:** `app.py`'s `_ProgressTicker` shows a live "Transcribing ... N%" bar
+before any real per-segment progress exists, using `elapsed / (speech_seconds *
+self._asr_rtf)`, where `self._asr_rtf` is a running exponential moving average
+(`sample_rtf if None else 0.5*prev + 0.5*sample`) of `(asr_ms/1000)/speech_seconds` from
+every previous dictation this session. Never measured against real decode times before.
+
+**Measured, 2026-08-20 (this machine: RTX 5080, `float16`):** every one of the 386
+`dataset/*.mp3` files, replayed in chronological order (oldest stamp first — matching
+session order), decoded sequentially with production options, simulating exactly what
+`_ProgressTicker`/`App._asr_rtf` would have done live: before each file, note the
+running `rtf`; decode it and record the real `duration_after_vad` and real decode time;
+compute what the ticker would have predicted (`duration_after_vad * rtf_before * 1000`)
+and the error against the real decode time; update `rtf` with the file's own real numbers,
+same formula as `app.py`.
+
+| | |
+| --- | --- |
+| Files with no prior `rtf` at all (bare elapsed-time text, no bar possible) | 1 of 386 — only the very first dictation of the session, as expected |
+| Mean absolute error, all 385 predicted files | **53.1%** (mean signed **+31.1%**) |
+| Mean absolute error, steady-state (excluding the first 8, n=377) | **53.4%** (mean signed **+31.1%**) |
+| Steady-state, first half vs. second half of the remaining sequence | 69.5% → 37.3% |
+
+**Reading it:** the estimate does not converge to anything tight. Excluding the first 8
+files (the usual "let the average settle" adjustment) barely moves the number at all —
+53.1% → 53.4%, i.e. *slightly worse*, not better — so "not enough history yet" is not what
+is limiting accuracy here. Splitting the steady-state remainder in half does show real
+improvement over the session (69.5% mean abs error in the first half, 37.3% in the second),
+so more history is not worthless, but even by the second half of a 386-utterance session
+the typical prediction is still off by more than a third. The likely reason: per-utterance
+realtime factor is itself noisy from file to file (a run of short utterances with little
+silence decodes at a different effective rtf than a longer one with more VAD-trimmed
+pauses), and a single EWA of one scalar can only track the *level* of that quantity, not
+its file-to-file scatter — more history narrows where the average sits, it does not shrink
+the spread around it.
+
+**Bias:** consistently positive (+31.1% signed, both overall and steady-state) — the
+estimate systematically predicts a *longer* decode than actually happens. In terms of what
+the owner sees: the bar under-reports progress for most of the decode (its implied total is
+too large) and then jumps to done sooner than the bar's own trajectory suggested, rather
+than the reverse (a bar that reads "done" and then keeps running). This is a real, mild
+UX texture worth knowing about, not a correctness bug — `_ESTIMATE_CAP` (0.99) already
+means the bar never claims 100% before the real per-segment fraction confirms it.
+
+**Data for a follow-up:** every file's `duration_after_vad`, `actual_ms`, `rtf_before`,
+`predicted_ms`, `error_pct`, `rtf_after` was saved to `rtf_benchmark.json` (in the
+scratchpad directory that produced this measurement — not committed, ask for a fresh run
+if the file is gone) so a different estimator (a windowed average instead of an EWA, a
+median instead of a mean, bucketing by utterance length) can be backtested against the same
+385 real decode times without re-running any GPU decoding.
+
+**Resolved, 2026-08-20, using exactly that saved data.** First, the bias: the same 386-file
+replay's per-file RTF (`actual_ms/1000 / duration_after_vad`) shows the outlier shape this
+item predicted — most files sit around 0.05–0.06, a handful sit at 0.10–0.26 (the three
+`_182823_5`/`_130506_55`/`_140625_38` files already named in item 10's outlier list, decode
+running several times slower than length alone predicts, same temperature-fallback shape as
+the "Known limitations" degeneration bugs), and one very short utterance
+(`ptt_20260803_122732_84`, 1.8 s of speech, 6.0 s of decode) spikes to rtf **3.36** — over
+60x the typical value. That one sample alone drags the EWA from 0.050 to **1.71** in a
+single update (`rtf_after` in the saved JSON), which the EWA then only halves away each
+subsequent file — a direct, visible mechanism for the measured +31% systematic
+over-prediction, not merely a plausible story.
+
+Backtested against the same 386-file sequence, in increasing order of complexity: a
+different EWA alpha (swept 0.2–0.9) only trades reactivity for lag and never drops mean
+absolute error below ~47%; EWA with the sample clipped to a multiple of the running
+estimate before blending (directly targeting the outlier mechanism above) does better but
+tops out around 32% MAE / +8% bias at the best multiplier tried; a trimmed mean of the last
+8–30 samples lands around 29–31% MAE with a residual +4–10% bias depending on window and
+trim. A plain **median of the last N per-file samples**, no outlier detection at all,
+beat all of them: **27.9% MAE, +1.7% bias** at N=10 (essentially flat for N=8..20, so 10 was
+picked for being round, not for sitting at a measured peak) — because an outlier that stays
+a minority of the window simply does not move a median much, by construction. Duration-
+bucketed calibration (short vs. long utterances) was not attempted: the plain median already
+closed the gap the outliers created, so the extra machinery had nothing left to justify it.
+Also notable: the median's worst single-file error across the whole replay was 159%, against
+the EWA's worst of >4000% (the file right after the 3.36-rtf spike) — the tail improved as
+much as the mean did.
+
+**What changed:** `App._asr_rtf` (a single running scalar) became `App._asr_rtf_history`, a
+`collections.deque(maxlen=cfg.RTF_HISTORY_LEN)` of per-utterance samples, and
+`App._current_asr_rtf()` returns `statistics.median()` of it (or `None` before the first
+dictation, same as before — the "no bar with no data yet" behaviour is unchanged).
+`cfg.RTF_HISTORY_LEN = 10`. See CLAUDE.md's decision entry for the final numbers and
+`tests/test_app.py`'s "OSD RTF calibration" section for the regression tests, including a
+small baked-in fixture shaped like the real outlier that asserts the new logic recovers
+where a naive EWA would still be visibly off.

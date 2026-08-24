@@ -8,31 +8,33 @@ setting flow, and a program that rewrites its own source is worse than a program
 two settings files. So `settings.json` holds the handful of values the app changes about
 itself, and overrides the matching name in config.py.
 
-Eleven keys live here now, not one: `mic`, six ASR settings that are genuinely
+Nine keys live here now, not one: `mic`, six ASR settings that are genuinely
 per-machine because they depend on the GPU installed, or are worth trying out live
 before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
-`batch_above_sec`, `batch_size`, `hotwords` -- and four hotkey overrides, `hotkey_rec`,
-`hotkey_mic`, `hotkey_quit`, `hotkey_review`. `float16` is mandatory on this machine's
-RTX 5080 (sm_120 has no int8 kernels -- see config.py), but a different GPU may support
-int8 just fine, and hand-editing Python to change it on a second machine is exactly the
-friction this file already removes for the microphone. `batch_mode` exists because a
-huge `batch_above_sec` was being used as a hack to force pure sequential decoding on a
-second machine -- a magic number is not a real setting, so `batch_mode` says
-"sequential"/"batched"/"adaptive" outright. `hotwords` exists so the review window
-(`ptt review`) can change the project vocabulary and re-transcribe a recording
-immediately, to see whether a tweak actually helps, without restarting the whole app --
-see `initial_prompt_for()` below for the other half of that: the prompt has to be
-recomputed from whichever hotwords are in effect, not read from a module-level constant
-computed once at import. Restart semantics differ by key, because the resident model is
-built once at startup and there is no reload path: changing `compute_type` or
-`model_dir` needs a restart to take effect, same as editing config.py directly would;
-`batch_mode`, `batch_above_sec`, `batch_size` and `hotwords` are read fresh on every
-transcription, so they apply to the very next dictation. The four `hotkey_*` keys are a
-third restart tier of their own: `app.py` reads them once at startup to build the
-keyboard hook and the tray menu, so a change here needs a restart same as
+`batch_above_sec`, `batch_size`, `hotwords` -- and two hotkey overrides, `hotkey_rec`,
+`hotkey_mark`. `float16` is mandatory on this machine's RTX 5080 (sm_120 has no int8
+kernels -- see config.py), but a different GPU may support int8 just fine, and
+hand-editing Python to change it on a second machine is exactly the friction this file
+already removes for the microphone. `batch_mode` exists because a huge `batch_above_sec`
+was being used as a hack to force pure sequential decoding on a second machine -- a magic
+number is not a real setting, so `batch_mode` says "sequential"/"batched"/"adaptive"
+outright. `hotwords` exists so the review window (`ptt review`) can change the project
+vocabulary and re-transcribe a recording immediately, to see whether a tweak actually
+helps, without restarting the whole app -- see `initial_prompt_for()` below for the other
+half of that: the prompt has to be recomputed from whichever hotwords are in effect, not
+read from a module-level constant computed once at import. Restart semantics differ by
+key, because the resident model is built once at startup and there is no reload path:
+changing `compute_type` or `model_dir` needs a restart to take effect, same as editing
+config.py directly would; `batch_mode`, `batch_above_sec`, `batch_size` and `hotwords`
+are read fresh on every transcription, so they apply to the very next dictation. The two
+`hotkey_*` keys are a third restart tier of their own: `app.py` reads them once at
+startup to build the keyboard hook, so a change here needs a restart same as
 `compute_type`/`model_dir` do, but for a different reason -- there is no live
 teardown/reinstall of `WH_KEYBOARD_LL` (that is real, separate work, tracked in
-BACKLOG.md), not because the model is resident.
+BACKLOG.md), not because the model is resident. Settings/Review/Quit dropped their own
+chords entirely (tray-click only, see app.py); the hotkeys tab that used to also expose
+`hotkey_mic`/`hotkey_quit`/`hotkey_review` shrank to match -- there is nothing left to
+override for actions that have no chord.
 
 Two rules make the split debuggable rather than confusing:
 
@@ -88,12 +90,10 @@ _ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batc
 # validation (parse_chord + the cross-key duplicate check) has nothing to do with the
 # ASR one. Folding them into set_asr_override would blur a distinction that matters --
 # see the module docstring.
-_HOTKEY_KEYS = ("hotkey_rec", "hotkey_mic", "hotkey_quit", "hotkey_review")
+_HOTKEY_KEYS = ("hotkey_rec", "hotkey_mark")
 _HOTKEY_CFG_NAMES = {
     "hotkey_rec": "HOTKEY_REC",
-    "hotkey_mic": "HOTKEY_MIC",
-    "hotkey_quit": "HOTKEY_QUIT",
-    "hotkey_review": "HOTKEY_REVIEW",
+    "hotkey_mark": "HOTKEY_MARK",
 }
 
 
@@ -283,8 +283,15 @@ def initial_prompt_for(hotwords: str) -> str:
     dependency on settings.py today, and this module already imports config.py, so that
     would be a circular import. config.py keeps its own copy of this one-line formula
     instead -- duplicating an expression this small costs less than the alternative.
+
+    No terms at all returns "", not "Термины проекта: ." -- the latter is a real prompt
+    with no actual content, which is not the same thing as no prompt, and would defeat
+    the point of testing with the dictionary genuinely emptied (see config.py's HOTWORDS).
     """
-    return "Термины проекта: " + ", ".join(hotwords.split()) + "."
+    words = hotwords.split()
+    if not words:
+        return ""
+    return "Термины проекта: " + ", ".join(words) + "."
 
 
 def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
@@ -373,31 +380,23 @@ def effective_hotkey_rec(override: str | Path | None = None) -> tuple[str, str]:
     return _effective_hotkey("hotkey_rec", "HOTKEY_REC", override)
 
 
-def effective_hotkey_mic(override: str | Path | None = None) -> tuple[str, str]:
-    return _effective_hotkey("hotkey_mic", "HOTKEY_MIC", override)
-
-
-def effective_hotkey_quit(override: str | Path | None = None) -> tuple[str, str]:
-    return _effective_hotkey("hotkey_quit", "HOTKEY_QUIT", override)
-
-
-def effective_hotkey_review(override: str | Path | None = None) -> tuple[str, str]:
-    return _effective_hotkey("hotkey_review", "HOTKEY_REVIEW", override)
+def effective_hotkey_mark(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_mark", "HOTKEY_MARK", override)
 
 
 def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
-    """Validate and save whichever of hotkey_rec/hotkey_mic/hotkey_quit/hotkey_review are
-    passed, in one write. View-and-restart only: nothing here touches the live keyboard
-    hook, which app.py builds once at startup from these same four `effective_hotkey_*()`
-    accessors -- see the module docstring and CLAUDE.md for why live re-registration is
-    separate, open work.
+    """Validate and save whichever of hotkey_rec/hotkey_mark are passed, in one write.
+    View-and-restart only: nothing here touches the live keyboard hook, which app.py
+    builds once at startup from these same two `effective_hotkey_*()` accessors -- see
+    the module docstring and CLAUDE.md for why live re-registration is separate, open
+    work.
 
     Each provided spec must parse via `hotkeys.parse_chord`, exactly like an invalid
-    compute_type is rejected in `set_asr_override`. On top of that, the four *resulting*
-    effective hotkeys (the ones being changed here, plus whichever of the other three are
+    compute_type is rejected in `set_asr_override`. On top of that, the two *resulting*
+    effective hotkeys (the one being changed here, plus whichever of the other one is
     not) must not collide: two chords are compared as parsed `Chord` objects, not as raw
-    strings, so "Ctrl+Alt+M" and "Alt+Ctrl+M" collide (same Chord) while "F8" and
-    "Ctrl+Alt+F8" do not (HOTKEY_REC's own documented exception -- a chord on the same key
+    strings, so "Ctrl+Alt+M" and "Alt+Ctrl+M" collide (same Chord) while "F1" and
+    "Ctrl+Alt+F1" do not (HOTKEY_REC's own documented exception -- a chord on the same key
     as HOTKEY_REC intentionally wins over dictation when its modifiers are held).
     """
     unknown = set(kwargs) - set(_HOTKEY_KEYS)
@@ -406,9 +405,7 @@ def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
 
     accessors = {
         "hotkey_rec": effective_hotkey_rec,
-        "hotkey_mic": effective_hotkey_mic,
-        "hotkey_quit": effective_hotkey_quit,
-        "hotkey_review": effective_hotkey_review,
+        "hotkey_mark": effective_hotkey_mark,
     }
 
     values: dict[str, Any] = {}
@@ -442,7 +439,7 @@ def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
 
 
 def clear_hotkeys(*keys: str, override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says for the given hotkey keys (all four if none
+    """Go back to whatever config.py says for the given hotkey keys (both if none
     given)."""
     unknown = set(keys) - set(_HOTKEY_KEYS)
     if unknown:

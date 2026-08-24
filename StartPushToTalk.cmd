@@ -1,6 +1,7 @@
 @echo off
 REM Starts push-to-talk dictation with no console window.
-REM Hold F8 to dictate. Ctrl+Alt+M chooses the microphone, Ctrl+Alt+Q quits.
+REM Hold F1 to dictate, F2 to rate/correct the last dictation. Settings/Review/Quit are
+REM tray-menu clicks only.
 REM
 REM Uses the venv's pythonw.exe directly, so startup costs nothing. After changing
 REM dependencies in pyproject.toml, run `uv sync` once.

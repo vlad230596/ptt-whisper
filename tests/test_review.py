@@ -103,35 +103,92 @@ def test_filter_rows_with_empty_query_keeps_everything() -> None:
     assert review_module.filter_rows(entries, "") == entries
 
 
-def test_row_label_includes_timestamp_verdict_and_preview(dataset_dir) -> None:
+def test_stamp_text_formats_a_parsed_timestamp(dataset_dir) -> None:
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="hello there")
     from pushtotalk import archive
 
     entry = archive.list_entries(dataset_dir)[0]
-    label = review_module.row_label(entry, "hello there", "unreviewed")
-    assert "2026-08-19 12:00:00" in label
-    assert "[unreviewed]" in label
-    assert "hello there" in label
-    assert "[raw]" not in label
+    assert review_module.stamp_text(entry) == "2026-08-19 12:00:00"
 
 
-def test_row_label_flags_a_raw_txt(dataset_dir) -> None:
+def test_stamp_text_falls_back_to_the_stem() -> None:
+    from pushtotalk import archive
+
+    entry = archive.Entry(stem="ptt_not_the_expected_shape", mp3=None, txt=None,
+                          raw_txt=None, fixed_txt=None, timestamp=None)
+    assert review_module.stamp_text(entry) == "ptt_not_the_expected_shape"
+
+
+def test_preview_text_collapses_whitespace() -> None:
+    assert review_module.preview_text("hello   \n  there") == "hello there"
+
+
+def test_preview_text_truncates_a_long_preview() -> None:
+    preview = review_module.preview_text("x" * 200)
+    assert preview.endswith("...")
+    assert len(preview) < 200
+
+
+def test_flag_text_is_empty_for_a_clean_entry() -> None:
+    from pushtotalk import archive
+
+    entry = archive.Entry(stem="s", mp3=None, txt=None, raw_txt=None,
+                          fixed_txt=None, timestamp=None)
+    assert review_module.flag_text(entry, "Привет, мир.") == ""
+
+
+def test_flag_text_marks_a_raw_txt(dataset_dir) -> None:
     _make_pair(dataset_dir, "ptt_20260819_120000_1", raw="subtitles by amara")
     from pushtotalk import archive
 
     entry = archive.list_entries(dataset_dir)[0]
-    label = review_module.row_label(entry, "hello", "unreviewed")
-    assert "[raw]" in label
+    assert "[raw]" in review_module.flag_text(entry, "hello")
 
 
-def test_row_label_truncates_a_long_preview() -> None:
+def test_flag_text_marks_the_unpunctuated_shape() -> None:
     from pushtotalk import archive
 
-    entry = archive.Entry(stem="ptt_20260819_120000_1", mp3=None, txt=None,
-                          raw_txt=None, fixed_txt=None, timestamp=None)
-    label = review_module.row_label(entry, "x" * 200, "unreviewed")
-    assert label.endswith("...")
-    assert len(label) < 200
+    entry = archive.Entry(stem="s", mp3=None, txt=None, raw_txt=None,
+                          fixed_txt=None, timestamp=None)
+    assert review_module.flag_text(entry, "привет как дела все хорошо") == "!"
+
+
+def test_duration_and_asr_text_are_an_em_dash_with_no_meta_json(dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    from pushtotalk import archive
+
+    entry = archive.list_entries(dataset_dir)[0]
+    assert review_module.duration_text(entry) == "—"
+    assert review_module.asr_text(entry) == "—"
+
+
+def test_duration_and_asr_text_read_meta_json(dataset_dir) -> None:
+    from pushtotalk import archive
+
+    archive.store(dataset_dir, "ptt_20260819_120000_2",
+                 np.zeros(1, dtype=np.float32), 16000, "x", "x",
+                 duration_s=3.25, asr_ms=450.0)
+    entry = archive.entry_for(dataset_dir, "ptt_20260819_120000_2")
+    assert review_module.duration_text(entry) == "3.2s"
+    assert review_module.asr_text(entry) == "0.45s"
+
+
+def test_rating_text_is_an_em_dash_with_no_rating(dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    from pushtotalk import archive
+
+    entry = archive.list_entries(dataset_dir)[0]
+    assert review_module.rating_text(entry) == "—"
+
+
+def test_rating_text_reads_a_saved_rating(dataset_dir) -> None:
+    from pushtotalk import archive
+
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    entry = archive.list_entries(dataset_dir)[0]
+    archive.write_rating(entry, "ideal")
+    entry2 = archive.list_entries(dataset_dir)[0]
+    assert review_module.rating_text(entry2) == "ideal"
 
 
 # ------------------------------------------------------------------ construction / selection
@@ -147,9 +204,25 @@ def test_reload_picks_up_entries_from_disk(review, dataset_dir) -> None:
     assert review._rows[0][0].stem == "ptt_20260819_120000_1"
 
 
+class _Ctx:
+    """A no-op context manager, for the `with dpg.table(...):` / `with
+    dpg.table_row():` shape `_populate_table` now uses -- same idea as
+    test_micui.py's `_RecordingDpg._Ctx`."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
 class _FakeDpg:
     """Just enough of the dearpygui surface for the review window's callbacks to run
     without a real context -- same pattern as test_micui.py's _FakeDpg."""
+
+    # Referenced as `dpg.mvTable_SizingStretchProp` by `_populate_table` -- a real
+    # dearpygui module attribute, not a tag, so it needs no `_record`/`values` bookkeeping.
+    mvTable_SizingStretchProp = "mvTable_SizingStretchProp"
 
     def __init__(self, values: dict[str, object] | None = None) -> None:
         self.values: dict[str, object] = dict(values or {})
@@ -168,6 +241,15 @@ class _FakeDpg:
                        parent=None, **kwargs):
         self.selectables.append({"tag": tag, "label": label, "user_data": user_data})
         return tag or f"sel_{len(self.selectables)}"
+
+    def table(self, *a, **kw):
+        return _Ctx()
+
+    def table_row(self, *a, **kw):
+        return _Ctx()
+
+    def add_table_column(self, *a, **kw):
+        return "col"
 
     def add_text(self, text: str = "", **kwargs):
         tag = kwargs.get("tag")
@@ -212,7 +294,10 @@ def test_on_search_changed_filters_the_table(review, dataset_dir) -> None:
     assert len(review._dpg.selectables) == 2
     review._on_search_changed(app_data="apple")
     assert len(review._dpg.selectables) == 1
-    assert "apples" in review._dpg.selectables[0]["label"]
+    # The selectable's own label is just the Date column now (stamp_text) -- the text
+    # itself is a separate add_text cell -- so what proves the filter kept the right row
+    # is which entry survived, not what the selectable is labelled.
+    assert review._visible[0][1] == "apples"
 
 
 # ------------------------------------------------------------------ save / confirm

@@ -106,7 +106,7 @@ packages listed in `pyproject.toml`), **no ffmpeg** (PyAV bundles it), **no Pyth
    support int8 can use it there instead. Unlike the microphone, `compute_type` and
    `model_dir` need `ptt restart` to take effect — the model is loaded once at startup.
 
-4. Hold **F8**, say something, release. Text appears where the caret was.
+4. Hold **F1**, say something, release. Text appears where the caret was.
 
 ## Doing it by hand
 
@@ -129,7 +129,7 @@ from the old machine, copy the parts that are actually yours:
 
 - `HOTWORDS` — the project vocabulary you have been growing from misrecognitions.
 - `HALLUCINATIONS` — any patterns you added beyond the shipped list.
-- `PAUSE_MEDIA_APPS`, hotkey bindings, OSD appearance, if you changed them.
+- `PAUSE_MEDIA_APPS`, `HOTKEY_REC`/`HOTKEY_MARK`, OSD appearance, if you changed them.
 
 `settings.json` must not be copied either: it holds the microphone (and any ASR
 overrides) chosen on the *old* machine, and would apply them on the new one — including a
@@ -155,9 +155,9 @@ it found at each step rather than a verdict. The cases it distinguishes:
 | `Library cublas64_12.dll is not found` | the pip CUDA packages did not install | `uv sync` again; see `pushtotalk\cudalibs.py` for why the DLLs are loaded by absolute path |
 | model loads, decode hangs or crashes | driver too old for the GPU | update to r570+ on Blackwell |
 | `model incomplete` | interrupted download, or an LFS pointer instead of the weights | `ptt setup` — it re-fetches only what is missing |
-| F8 does nothing, no error anywhere | Windows unhooked a slow callback (`LowLevelHooksTimeout`, 300 ms), or another app grabbed F8 first | `ptt restart`; if it recurs, change `HOTKEY_REC` |
+| F1 does nothing, no error anywhere | Windows unhooked a slow callback (`LowLevelHooksTimeout`, 300 ms), or another app grabbed F1 first | `ptt restart`; if it recurs, change `HOTKEY_REC` |
 | works everywhere but in one window | that window is elevated | `ptt autostart on --elevated` from an elevated prompt |
-| `ptt stop` cannot reach the instance | it is running elevated and you are not | use an elevated prompt, or Ctrl+Alt+Q |
+| `ptt stop` cannot reach the instance | it is running elevated and you are not | use an elevated prompt, or Quit from the tray menu |
 
 The log is `logs\pushtotalk.log` (rotating, 1 MB × 4). Every dictation records the device
 it opened, the durations and the resulting text, which is usually enough to tell a capture

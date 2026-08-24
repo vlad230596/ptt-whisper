@@ -1,7 +1,7 @@
 """Push-to-talk dictation: hold a key, speak, get the text at the caret.
 
-Hold F8 to record, release to transcribe and paste. Ctrl+Alt+M chooses the microphone,
-Ctrl+Alt+Q quits.
+Hold F1 to record, release to transcribe and paste. F2 rates the last dictation and
+optionally records a correction. Settings, Review and Quit are tray-menu clicks only.
 
 Everything tunable is in `config.py`.
 """

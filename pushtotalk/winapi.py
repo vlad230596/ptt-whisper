@@ -45,6 +45,10 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDOWN = 0x0201
+WM_MOUSEACTIVATE = 0x0021
+MA_ACTIVATE = 1
+MA_NOACTIVATE = 3
 
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
@@ -70,6 +74,9 @@ HWND_TOPMOST = -1
 LWA_ALPHA = 0x00000002
 
 DT_LEFT = 0x0000
+DT_CENTER = 0x0001
+DT_VCENTER = 0x0004
+DT_SINGLELINE = 0x0020
 DT_CALCRECT = 0x0400
 DT_WORDBREAK = 0x0010
 DT_NOPREFIX = 0x0800
@@ -103,6 +110,7 @@ TPM_RETURNCMD = 0x0100
 
 ERROR_ACCESS_DENIED = 5
 ERROR_ALREADY_EXISTS = 183
+ERROR_CLASS_ALREADY_EXISTS = 1410
 
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 
@@ -287,8 +295,10 @@ SM_CYSMICON = 50
 # ------------------------------- foreground / focus -------------------------
 GetForegroundWindow = _decl(user32, "GetForegroundWindow", w.HWND)
 SetForegroundWindow = _decl(user32, "SetForegroundWindow", w.BOOL, w.HWND)
+ClientToScreen = _decl(user32, "ClientToScreen", w.BOOL, w.HWND, POINTER(w.POINT))
 BringWindowToTop = _decl(user32, "BringWindowToTop", w.BOOL, w.HWND)
 IsWindow = _decl(user32, "IsWindow", w.BOOL, w.HWND)
+IsWindowVisible = _decl(user32, "IsWindowVisible", w.BOOL, w.HWND)
 IsIconic = _decl(user32, "IsIconic", w.BOOL, w.HWND)
 AttachThreadInput = _decl(user32, "AttachThreadInput", w.BOOL, w.DWORD, w.DWORD, w.BOOL)
 GetWindowThreadProcessId = _decl(user32, "GetWindowThreadProcessId", w.DWORD,
@@ -313,6 +323,10 @@ SetClipboardData = _decl(user32, "SetClipboardData", w.HANDLE, w.UINT, w.HANDLE)
 GetClipboardFormatNameW = _decl(user32, "GetClipboardFormatNameW", ctypes.c_int,
                                 w.UINT, w.LPWSTR, ctypes.c_int)
 RegisterClipboardFormatW = _decl(user32, "RegisterClipboardFormatW", w.UINT, w.LPCWSTR)
+# Bumped by Windows every time the clipboard's *content* changes (not on every open/close),
+# which is what lets rating.py's F2 flow tell a real Ctrl+C copy apart from "nothing was
+# selected, so Ctrl+C did nothing" -- the latter leaves this number exactly where it was.
+GetClipboardSequenceNumber = _decl(user32, "GetClipboardSequenceNumber", w.DWORD)
 GlobalAlloc = _decl(kernel32, "GlobalAlloc", w.HGLOBAL, w.UINT, ctypes.c_size_t)
 GlobalFree = _decl(kernel32, "GlobalFree", w.HGLOBAL, w.HGLOBAL)
 GlobalLock = _decl(kernel32, "GlobalLock", w.LPVOID, w.HGLOBAL)
@@ -339,6 +353,9 @@ ReleaseDC = _decl(user32, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
 GetCursorPos = _decl(user32, "GetCursorPos", w.BOOL, POINTER(w.POINT))
 MonitorFromPoint = _decl(user32, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
 GetMonitorInfoW = _decl(user32, "GetMonitorInfoW", w.BOOL, w.HANDLE, POINTER(MONITORINFO))
+# Used by rating.py's hit test -- POINT is passed by value, matching the real Win32
+# signature (BOOL PtInRect(const RECT*, POINT)).
+PtInRect = _decl(user32, "PtInRect", w.BOOL, POINTER(w.RECT), w.POINT)
 
 # ------------------------------- tray ---------------------------------------
 Shell_NotifyIconW = _decl(shell32, "Shell_NotifyIconW", w.BOOL, w.DWORD,

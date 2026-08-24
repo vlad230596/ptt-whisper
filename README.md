@@ -9,8 +9,10 @@
 > is no support, no compatibility promise and no warranty — expect to read `config.py` and
 > change things before it fits you.
 
-Hold **F8**, speak, release. The text appears at the caret in whatever window you were
-looking at when you started talking — usually about half a second after you let go.
+Hold **F1**, speak, release. The text appears at the caret in whatever window you were
+looking at when you started talking — usually about half a second after you let go. Press
+**F2** afterwards to rate that dictation, or to fix a bad paste in place, select the
+correction, and record it in one keystroke.
 
 Whisper `large-v3` via faster-whisper, resident in VRAM, running on your own GPU. Nothing
 is uploaded, nothing is logged anywhere but this folder, and the whole thing keeps working
@@ -69,7 +71,7 @@ Two things the installer cannot do for you, in the order you will hit them:
    second machine with a different GPU changes `compute_type` or the model location; see
    [Choosing the microphone](#choosing-the-microphone).
 
-Then hold **F8**, say something, release. If nothing happens, `ptt doctor` prints what it
+Then hold **F1**, say something, release. If nothing happens, `ptt doctor` prints what it
 found at every step rather than a verdict.
 
 > [!TIP]
@@ -144,23 +146,33 @@ microphone](#choosing-the-microphone).
   — nothing plays on unheard. On by default (`PAUSE_MEDIA`); `PAUSE_MEDIA_APPS` narrows it
   to chosen players, and **`ptt devices`** prints the live session list with the ids to put
   in it.
-- **A settings window** (Ctrl+Alt+M, or the tray menu's "Settings"), with a "Microphone"
-  tab — one entry per physical jack rather than one per host API, saying which devices
-  are silent, clipping, or refuse to open at all, and taking effect without a restart —
-  plus "Model" and "Hotkeys" tabs (see below).
+- **Instant feedback on the last dictation (F2).** Fix a bad paste in place, select the
+  correction, press F2: a small popup (Идеально / Нормально / Плохо) records a rating and,
+  if something was selected and it differs from what was archived, the correction too —
+  through the same mechanism `ptt review`/`ptt fix` use. Works with nothing selected too;
+  it just records the rating. See [Rating and correcting a
+  dictation](#rating-and-correcting-a-dictation).
+- **A settings window** (the tray menu's "Settings"), with a "Microphone" tab — one entry
+  per physical jack rather than one per host API, saying which devices are silent,
+  clipping, or refuse to open at all, and taking effect without a restart — plus "Model"
+  and "Hotkeys" tabs (see below).
 - **Self-installing**: `ptt setup` fetches the model, generates icons, wires up PATH and
   autostart; `ptt doctor` checks every step a fresh machine can fail.
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
   dictating into elevated windows without a UAC prompt at every login.
 - **Every utterance archived** as an `.mp3` + `.txt` pair, which is the raw material for
   extending the vocabulary from your own misses.
-- **A review window (`ptt review`, or Ctrl+Alt+R / the tray menu's "Review dataset")**
-  over that archive: search it, replay a recording, correct or confirm its transcription,
-  edit `HOTWORDS` and re-transcribe the same recording immediately to see whether the
-  change actually helped — no restart. `ptt fix` is the console equivalent for the ten
-  seconds right after a bad paste.
-- **329 tests**, including ones that build a real window and inject real keystrokes into
-  it, so focus handling and Ctrl+V are covered rather than assumed.
+- **A review window (`ptt review`, or the tray menu's "Review dataset")** over that
+  archive: search it, replay a recording, correct or confirm its transcription, edit
+  `HOTWORDS` and re-transcribe the same recording immediately to see whether the change
+  actually helped — no restart. Columns show character count, recording duration, real
+  ASR decode time, any F2 rating, and a flag for the exact unpunctuated/all-caps shape
+  this project has been chasing (see [Known limitations](#known-limitations)) — duration/
+  ASR time/rating only populate for recordings archived from now on. `ptt fix` is the
+  console equivalent for the ten seconds right after a bad paste.
+- **372 tests**, including ones that build a real window and inject real keystrokes and
+  clicks into it, so focus handling, Ctrl+V/Ctrl+C and the rating popup are covered rather
+  than assumed.
 
 ## Running it
 
@@ -217,19 +229,18 @@ weaker one.
 
 **If you run it elevated, control it from an elevated prompt.** Windows blocks window
 messages from a lower integrity level to a higher one, so `ptt stop` from an ordinary
-shell cannot reach an elevated instance. It says so rather than timing out. Ctrl+Alt+Q and
-the tray menu always work, since those come from your own input.
+shell cannot reach an elevated instance. It says so rather than timing out. The tray menu
+always works, since it comes from your own input.
 
 | Hotkey | What it does |
 | --- | --- |
-| **F8** (hold) | Record; release to transcribe and paste |
-| **Ctrl+Alt+M** | Open the settings window (microphone, model, hotkeys) |
-| **Ctrl+Alt+R** | Open the dataset review window (`ptt review`, as its own process) |
-| **Ctrl+Alt+Q** | Quit (also in the tray icon's menu) |
+| **F1** (hold) | Record; release to transcribe and paste |
+| **F2** | Rate the last dictation, and record a correction if you selected one — see [Rating and correcting a dictation](#rating-and-correcting-a-dictation) |
 
-The tray menu has grown past "choose a microphone" — it now says **Settings** for
-Ctrl+Alt+M, since that window also has "Model" and "Hotkeys" tabs, and a matching
-**Review dataset** item for Ctrl+Alt+R.
+Settings, Review dataset and Quit have no hotkey at all — they are tray-menu clicks only,
+which was always true regardless of whether a chord happened to also be bound. The tray
+menu still says **Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review
+dataset** (`ptt review`, as its own process).
 
 `ptt devices` replaces the old device-list/media-session hotkey, and there is no test
 mode any more -- both were console-era debugging aids the chooser and the `dataset/`
@@ -241,29 +252,31 @@ get paused while you dictate. The comments there record what was measured, not j
 was chosen; read them before changing a number.
 
 > [!IMPORTANT]
-> **Editing Python to change a setting is temporary, and so is `F8`.** The key bindings and
+> **Editing Python to change a setting is temporary, and so is `F1`.** The key bindings and
 > the rest belong in a settings file that can be edited without touching the source;
 > `config.py` holding them is a stage this project has not moved past yet. `settings.json`
 > already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
 > `batch_size` under the chooser's "Model" tab, `HOTWORDS` from the review window
 > (`ptt review`, see [Reviewing and correcting the
-> archive](#reviewing-and-correcting-the-archive)), and now the four hotkeys themselves
-> under the chooser's "Hotkeys" tab — eleven settings so far. That last one is
+> archive](#reviewing-and-correcting-the-archive)), and the two remaining hotkeys
+> themselves under the chooser's "Hotkeys" tab — nine settings so far (down from eleven:
+> Settings/Review/Quit no longer have a chord to override at all). That last one is
 > view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
 > because the keyboard hook is built once at startup and there is no live
 > teardown/reinstall of it yet. That live re-registration remains open work; item 5 in
 > [BACKLOG.md](BACKLOG.md) is that.
 >
-> `HOTKEY_REC = "F8"` in particular is a poor default and is only the default because it
-> was convenient here: F8 is swallowed globally, so a debugger's step-over and VS Code's
-> "Go to Next Problem" stop working while this runs. Pick a key you do not use — something
+> `HOTKEY_REC = "F1"` in particular is a poor default and is only the default because it
+> was convenient here: F1 is swallowed globally, so a debugger's step-over and VS Code's
+> "Go to Next Problem" stop working while this runs (the same tradeoff `F8` used to be).
+> Pick a key you do not use — something
 > like `Ctrl+Alt+Space`, or a side button mapped by your mouse driver — before deciding
 > whether the tool is any good. Change it either in `config.py` or in the chooser's
 > "Hotkeys" tab, then restart.
 
 ## Choosing the microphone
 
-**Ctrl+Alt+M**, the tray menu, or `ptt mic` opens a window listing every microphone with
+The tray menu's **Settings**, or `ptt mic`, opens a window listing every microphone with
 a level meter on the selected one: speak, and the bar should follow your voice. It says
 which devices are silent, which are clipping, and which refuse to open at all. "Use this
 microphone" takes effect immediately — there is nothing to restart, and a choice made
@@ -293,16 +306,34 @@ immediately, same as the microphone. The window says which applies after you sav
 Developed against an RTX 5080, where `float16` is mandatory (see [Built
 on](#built-on)) — a machine with a different GPU is exactly what this section is for.
 
-A third tab, **"Hotkeys"**, shows all four bindings — dictate, this settings window,
-quit, review dataset — pre-filled from whichever of `settings.json` or `config.py` is in
-force, editable, and validated the same way a chord typed at the keyboard would be
-(`hotkeys.parse_chord`), including a check that no two of the four end up on the same key
-*and* the same modifiers (`Ctrl+Alt+M` and `Alt+Ctrl+M` collide; `F8` and `Ctrl+Alt+F8` do
-not — the latter is the documented, intentional exception where a chord on `HOTKEY_REC`'s
-own key wins over dictation whenever its modifiers are held). Unlike the ASR fields,
+A third tab, **"Hotkeys"**, shows the two bindings that still have a chord — dictate, and
+rate the last dictation (F2, see [Rating and correcting a
+dictation](#rating-and-correcting-a-dictation)) — pre-filled from whichever of
+`settings.json` or `config.py` is in force, editable, and validated the same way a chord
+typed at the keyboard would be (`hotkeys.parse_chord`), including a check that the two
+do not end up on the same key *and* the same modifiers (`Ctrl+Alt+M` and `Alt+Ctrl+M`
+collide; `F1` and `Ctrl+Alt+F1` do not — the latter is the documented, intentional
+exception where a chord on `HOTKEY_REC`'s own key wins over dictation whenever its
+modifiers are held). Settings, Review dataset and Quit have no chord to show here any
+more — they are tray-menu clicks only. Unlike the ASR fields,
 there is no live half here: every save is restart-only, because the keyboard hook is
 built once when PushToTalk starts and there is no live teardown/reinstall of it — the
 window says so on every successful save.
+
+## Rating and correcting a dictation
+
+Press **F2** any time after a dictation to rate it: dictate, notice the paste has an
+error, fix it in place in whatever app you're in, select the corrected text, press F2. A
+small popup appears with three choices — **Идеально / Нормально / Плохо** — shown whether
+or not anything happened to be selected. If something was selected, it is captured (a
+synthetic Ctrl+C, told apart from "nothing selected" by the clipboard's own change
+counter, then the clipboard is put back exactly as it was — this is a read, not a paste,
+so whatever you actually had copied is still there afterwards) and, if it differs from
+the original transcript, saved as the correction — the same `<stamp>.fixed.txt` mechanism
+`ptt review`/`ptt fix` already write, alongside a new `<stamp>.rating.txt` for whichever
+button you clicked. If nothing was selected, the click just records the rating. F2 rates
+whichever dictation this run of PushToTalk made most recently; if you haven't dictated
+anything yet this run, it says so instead of opening the popup.
 
 ## Reviewing and correcting the archive
 
@@ -311,13 +342,17 @@ dictations by their text, select one to see the full transcript, replay its audi
 either **Save correction** (edit the text field first) or **Mark correct as-is** — both
 write a `<stamp>.fixed.txt` next to the pair, which is the verdict: absent means not
 reviewed, identical to the archived `.txt` means confirmed correct, differing means a
-recorded correction. The same window has a `HOTWORDS` field, pre-filled with whatever is
-currently in effect: edit it and click **Re-run with these hotwords** to re-transcribe
-the selected recording immediately and read the new text next to the old one — the
-change is saved to `settings.json` (the same override mechanism the "ASR (this machine)"
-section above uses) and takes effect with no restart, so trying a vocabulary tweak no
-longer means editing `config.py` and restarting the app per attempt. Re-running never
-writes `.fixed.txt` by itself; that stays an explicit, separate click.
+recorded correction. The table also shows character count, recording duration, real ASR
+decode time, any F2 rating, and a flag ("!" for the exact unpunctuated/all-caps shape
+this project has been chasing, "[raw]" when the hallucination filter dropped something) —
+duration, ASR time and rating show an em dash for recordings archived before this existed,
+since neither was stored anywhere before now. The same window has a `HOTWORDS` field,
+pre-filled with whatever is currently in effect: edit it and click **Re-run with these
+hotwords** to re-transcribe the selected recording immediately and read the new text next
+to the old one — the change is saved to `settings.json` (the same override mechanism the
+"ASR (this machine)" section above uses) and takes effect with no restart, so trying a
+vocabulary tweak no longer means editing `config.py` and restarting the app per attempt.
+Re-running never writes `.fixed.txt` by itself; that stays an explicit, separate click.
 
 **`ptt fix`** is the same verdict mechanism from the console, for the moment right after
 a paste comes out wrong — the ten seconds where a correction is actually worth making,
@@ -325,6 +360,8 @@ not a review session hours later. `ptt fix --ok` marks the most recent dictation
 as-is; `ptt fix <stamp>` targets a specific one; `ptt fix` with neither seeds a
 `.fixed.txt` from the archived `.txt` (unless one already exists, in which case it is
 left alone) and opens it in the default editor — save it there to record the correction.
+F2 above is the same idea reachable without leaving the keyboard, for right after a paste
+rather than a later session.
 
 None of this is a fine-tuning pipeline yet; it is the material one would need for one,
 and the browsing/correcting/re-running half of BACKLOG.md item 6. The other half —
@@ -333,7 +370,7 @@ run before and after a change to `HOTWORDS` or the model — is still open.
 
 ## What happens on a dictation
 
-1. The keyboard hook swallows F8 and remembers which window had focus.
+1. The keyboard hook swallows F1 and remembers which window had focus.
 2. Any playing media session is paused through SMTC (the channel the media keys use),
    and resumed when the recording stops.
 3. Audio is captured in-process, resampled to 16 kHz if the device insists on its own
@@ -344,8 +381,10 @@ run before and after a change to `HOTWORDS` or the model — is still open.
 6. The text goes on the clipboard, is pasted with Ctrl+V into the remembered window, and
    focus goes back to wherever you moved on to. **The dictation keeps the clipboard** --
    the previous contents are not put back.
-7. The utterance is archived to `dataset/` as an `.mp3` + `.txt` pair, plus a
-   `.raw.txt` when filtering actually changed something.
+7. The utterance is archived to `dataset/` as an `.mp3` + `.txt` pair, plus a `.raw.txt`
+   when filtering actually changed something and a `.meta.json` with the recording
+   duration and real ASR decode time. Pressing F2 afterwards adds a `.rating.txt` and,
+   if you selected a correction, a `.fixed.txt`.
 
 If the text cannot be delivered — the window is gone, or it refuses focus — it is left on
 the clipboard on purpose. A Ctrl+V away beats a lost dictation.
@@ -393,9 +432,15 @@ that precedes the first sample. Workaround until there is: press, take a breath,
 Item 8 in [BACKLOG.md](BACKLOG.md) has the mechanism, what to measure and the three ways
 out.
 
-**`F8` is swallowed globally.** VS Code's "Go to Next Problem" and every debugger's
-step-over stop working while this runs. Change `HOTKEY_REC`; see the note above about it
-being a poor default.
+**`F1` is swallowed globally.** VS Code's "Go to Next Problem" and every debugger's
+step-over stop working while this runs, and so does any app's own F1-as-Help. Change
+`HOTKEY_REC`; see the note above about it being a poor default (the same tradeoff `F8`
+used to be).
+
+**F2's selection capture only recognises plain text.** If the foreground app answers
+Ctrl+C with something other than plain text (an image, a rich-only format), it looks
+exactly like "nothing was selected" — the rating is still recorded, only the correction is
+skipped.
 
 **Elevated windows need the elevated autostart.** An ordinary process cannot install a
 hook that sees input destined for a higher-integrity window.
@@ -404,8 +449,9 @@ hook that sees input destined for a higher-integrity window.
 and an HD Audio input endpoint *disappears* from the list entirely when nothing is plugged
 into the jack — which presents as "matches nothing" rather than as silence. That is
 deliberately an error at the next dictation instead of a silent fallback to some other
-device. Ctrl+Alt+M is the fix. Two microphones whose names are a prefix of one another
-would fold into one entry in the chooser.
+device. The tray menu's Settings is the fix (no hotkey opens it any more). Two
+microphones whose names are a prefix of one another would fold into one entry in the
+chooser.
 
 **Not every device can be metered.** A Bluetooth headset here fails to open under WDM-KS
 with COM initialised and everything else right; the chooser says so in the window rather
@@ -417,16 +463,16 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 298 tests, ~11 s
+uv run pytest                        # 372 tests, ~12 s
 uv run pytest -m "not integration"   # skip the ones that take focus
-uv run python tools/selftest.py      # end to end: injects a real F8 into the real app
+uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
 
 The paste tests build their own window with an edit control and inject real keystrokes
-into it, so focus handling and Ctrl+V are covered rather than assumed. `selftest.py`
-starts the actual program and presses F8 for real — the hook only ignores input carrying
-its own signature in `dwExtraInfo`, which is what makes that possible. Run it in a quiet
-room and keep your hands off the keyboard.
+and clicks into it, so focus handling, Ctrl+V/Ctrl+C and the F2 rating popup are covered
+rather than assumed. `selftest.py` starts the actual program and presses F1 for real —
+the hook only ignores input carrying its own signature in `dwExtraInfo`, which is what
+makes that possible. Run it in a quiet room and keep your hands off the keyboard.
 
 The clipboard and paste tests **skip on a locked workstation**: Windows denies clipboard
 access to ordinary processes while the lock screen has the foreground. That is a real skip,
@@ -456,10 +502,11 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `micui.py` | The microphone chooser window (Dear PyGui, on its own thread) |
 | `asr.py` | The resident model |
 | `text.py` | Segment joining and the hallucination filter |
-| `paste.py` | Clipboard, focus, synthetic Ctrl+V |
+| `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C |
 | `media.py` | Pausing and resuming players over SMTC |
-| `archive.py` | mp3 + txt archiving via PyAV, and reading it back (`.fixed.txt` verdicts) |
+| `archive.py` | mp3 + txt archiving via PyAV, and reading it back (verdicts, ratings, timing) |
 | `review.py` | The dataset review window (`ptt review`): browse, replay, correct, re-run |
+| `rating.py` | The F2 popup: rate the last dictation, capture a correction |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |
 | `cudalibs.py` | Loading the pip CUDA libraries so CTranslate2 can find them |
