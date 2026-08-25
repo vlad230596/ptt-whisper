@@ -183,6 +183,58 @@ def negotiate(device: dict, target_rate: int) -> tuple[int, int]:
     )
 
 
+class _LevelAccumulator:
+    """Two numbers and a peak, summed per capture block and read back as a window.
+
+    Both meters in this module want the same thing and neither can afford the naive
+    version: re-running `rms()` over everything captured so far would walk a buffer that
+    grows to a minute of audio, once per tick. Accumulating in the callback instead makes
+    a read O(1) whatever the recording's length.
+
+    Deliberately *not* locked itself -- each owner already has a lock protecting the rest
+    of its state (`Recorder._lock` also guards `_blocks`), and a second lock around the
+    same two calls would only add a way to take them in the wrong order. Call `add()` and
+    `take()` with the owner's lock held.
+
+    The arithmetic sits inside the lock rather than in front of it, which the chooser's
+    meter used to avoid: one `np.sum` plus one `np.max` over a capture block measured
+    5.2 us at 160 samples (10 ms at 16 kHz) and 9.6 us at 4410 on this machine, so the
+    hold is far too short to matter to a reader ticking at 10 Hz, and nowhere near the
+    PortAudio callback's own budget.
+    """
+
+    __slots__ = ("_sum_squares", "_samples", "_peak")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._sum_squares = 0.0
+        self._samples = 0
+        self._peak = 0.0
+
+    def add(self, block) -> None:
+        data = np.asarray(block, dtype=np.float32)
+        self._sum_squares += float(np.sum(np.square(data, dtype=np.float64)))
+        self._samples += data.size
+        if data.size:
+            self._peak = max(self._peak, float(np.max(np.abs(data))))
+
+    def take(self) -> tuple[float, float] | None:
+        """(rms, peak) since the last take(), or None if no block arrived at all.
+
+        The None is what lets a caller tell "the stream has delivered nothing yet" from
+        "the stream delivered digital silence" -- two states a bare (0.0, 0.0) conflates.
+        Whether that distinction is worth acting on is the caller's decision:
+        `LevelMonitor.read()` flattens it, `Recorder.read_level()` passes it on.
+        """
+        total, count, peak = self._sum_squares, self._samples, self._peak
+        self.reset()
+        if count == 0:
+            return None
+        return math.sqrt(total / count), peak
+
+
 class Recorder:
     """One microphone, opened on demand. Not reentrant: one recording at a time."""
 
@@ -193,6 +245,7 @@ class Recorder:
         self._host_api_order = host_api_order
         self._lock = threading.Lock()
         self._blocks: list[np.ndarray] = []
+        self._level = _LevelAccumulator()
         self._stream: sd.InputStream | None = None
         self._overflows = 0
         self._device_rate = sample_rate
@@ -226,6 +279,28 @@ class Recorder:
             self._overflows += 1
         with self._lock:
             self._blocks.append(indata.copy())
+            self._level.add(indata)
+
+    def read_level(self) -> tuple[float, float] | None:
+        """(rms, peak) since the previous read_level(), then start a fresh window.
+
+        `None` means no block has arrived since the last call -- the stream is open but
+        has produced nothing yet (the first ~100 ms of a recording), or is producing
+        nothing at all. A block of zeros returns (0.0, 0.0), not None.
+
+        That distinction is why this is not `LevelMonitor.read()`, which returns
+        (0.0, 0.0) for both and is right to: someone watching the chooser's bar cannot
+        act on the difference between "silent" and "not started yet". Here both callers
+        can. The OSD draws no bar at all until real data exists, rather than a fake empty
+        one, and the silence warning must not count a tick that measured nothing as a
+        tick that measured silence -- an absence of measurement is not a measurement of
+        absence.
+
+        Cheap enough to call on a 100 ms timer for the whole recording: the work was done
+        one block at a time in the callback, so this is a lock, three reads and a sqrt.
+        """
+        with self._lock:
+            return self._level.take()
 
     def start(self) -> None:
         # WASAPI is COM-based and PortAudio leaves the apartment to the caller, so a
@@ -236,6 +311,7 @@ class Recorder:
         self._device_rate, self._channels = rate, channels
         self._blocks = []
         self._overflows = 0
+        self._level.reset()
         self._stream = sd.InputStream(
             device=device["index"], channels=channels, samplerate=rate,
             dtype="float32", callback=self._callback,
@@ -305,6 +381,67 @@ def dbfs(level: float, floor_db: float = -100.0) -> float:
     return max(floor_db, 20.0 * math.log10(level))
 
 
+class SilenceTracker:
+    """True once the level has stayed continuously under `threshold` for `window_ms`.
+
+    The point is to notice a dead input *while* it is being dictated into, rather than
+    after the whole utterance has been spoken and decoded -- the incident this comes from
+    was a minute of speech into a muted microphone, answered only by "no audio captured"
+    at the end.
+
+    It reports and nothing more. The `MIN_RMS` check at the end of a recording stays the
+    authoritative word on whether anything was captured, and nothing here may cancel a
+    recording: "quiet speech" and "dead mic" are only told apart at that same threshold,
+    so a false auto-cancel would lose a real dictation, which is worse than a warning
+    that turns out to be wrong.
+
+    No clock of its own -- `now` (monotonic seconds) is passed in, so the caller's own
+    tick drives it and the tests do not have to sleep through a five-second window.
+    Thresholds are arguments rather than reads of `cfg.MIN_RMS`/`cfg.SILENCE_WARNING_MS`
+    for the same reason: testable without monkeypatching config.
+    """
+
+    def __init__(self, threshold: float, window_ms: float) -> None:
+        self._threshold = threshold
+        self._window_s = window_ms / 1000.0
+        self._since: float | None = None
+
+    def update(self, level: float | None, now: float) -> bool:
+        """Feed one level sample (or `None` for "no measurement"); return the verdict.
+
+        `None` -- `Recorder.read_level()` reporting that no capture block arrived at all
+        in that window -- can *start* a run but can never *clear* one. The asymmetry is
+        the point, and it is what makes the two failures this has to tell apart both come
+        out right:
+
+        * A single missed window between real blocks is not evidence that sound came
+          back, so it must not clear a run -- and it cannot raise a warning on its own
+          either, because the very next above-threshold sample clears whatever run it
+          started. Every recording opens with one such tick (the stream really does
+          deliver nothing for its first ~40 ms, measured), and no live microphone can
+          reach the end of the window through them.
+        * A stream that opens and then delivers *nothing at all* is the most complete
+          form of "nothing is being captured" there is, and an earlier version of this
+          class -- which refused to start a run on a `None`, on the reasoning that an
+          absence of measurement is not a measurement of absence -- was silent for
+          exactly that case while warning about the milder one (a muted device, which
+          does deliver blocks, of zeros). That is the wrong way round for a warning whose
+          whole purpose is to notice a dead input early, so `None` starts a run now.
+        """
+        if level is not None and level >= self._threshold:
+            # Sound came back: the run is broken, and a warning already on screen has to
+            # clear itself rather than sit there stale after real speech resumes.
+            self._since = None
+        elif self._since is None:
+            # A silent sample, or no sample at all -- see the asymmetry above.
+            self._since = now
+        return self._since is not None and now - self._since >= self._window_s
+
+    def reset(self) -> None:
+        """Forget the current run -- the caller starts a new recording."""
+        self._since = None
+
+
 class LevelMonitor:
     """An input stream opened purely to watch the needle move.
 
@@ -322,9 +459,7 @@ class LevelMonitor:
         self._target_rate = sample_rate
         self._host_api_order = host_api_order
         self._lock = threading.Lock()
-        self._sum_squares = 0.0
-        self._samples = 0
-        self._peak = 0.0
+        self._level = _LevelAccumulator()
         self._stream: sd.InputStream | None = None
         self.device: dict | None = None
         self.error: str | None = None
@@ -357,27 +492,21 @@ class LevelMonitor:
 
     def _callback(self, indata, frames, time_info, status) -> None:
         # PortAudio's thread: accumulate two numbers and return.
-        block = np.asarray(indata, dtype=np.float32)
-        total = float(np.sum(np.square(block, dtype=np.float64)))
-        peak = float(np.max(np.abs(block))) if block.size else 0.0
         with self._lock:
-            self._sum_squares += total
-            self._samples += block.size
-            self._peak = max(self._peak, peak)
+            self._level.add(indata)
 
     def read(self) -> tuple[float, float]:
         """(rms, peak) since the previous read, then start a fresh window.
 
         Returning (0, 0) when no block has arrived yet is correct: a stream that is
         open but silent and a stream that has not delivered anything look the same to
-        someone watching a bar, and both mean "nothing is coming in".
+        someone watching a bar, and both mean "nothing is coming in". That is why the
+        shared accumulator's None is flattened here and passed on unchanged by
+        `Recorder.read_level()` -- the chooser has nothing to do with the difference.
         """
         with self._lock:
-            total, count, peak = self._sum_squares, self._samples, self._peak
-            self._sum_squares, self._samples, self._peak = 0.0, 0, 0.0
-        if count == 0:
-            return 0.0, 0.0
-        return math.sqrt(total / count), peak
+            window = self._level.take()
+        return (0.0, 0.0) if window is None else window
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None

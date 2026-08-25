@@ -187,17 +187,20 @@ def _review(_args: argparse.Namespace) -> int:
 
 def _fix(args: argparse.Namespace) -> int:
     """Record a verdict on an archived dictation -- the CLI half of BACKLOG.md item 6's
-    `.fixed.txt` scheme, meant to be used in the ten seconds after a bad (or a good)
-    paste, not in a review session later.
+    correction scheme, meant to be used in the ten seconds after a bad (or a good) paste,
+    not in a review session later. `--ok` writes the correction straight into
+    `<stamp>.json` and is done.
 
-    `os.startfile` launches the default editor and returns immediately: it cannot itself
-    turn a save into a `.fixed.txt`, so opening `<stamp>.txt` and hoping the owner
-    remembers to "Save As" `<stamp>.fixed.txt` would be optimistic. Instead, when there
-    is no `.fixed.txt` yet, one is seeded from `<stamp>.txt` (via the same
-    `archive.confirm_correct` the review window's "Mark correct as-is" button uses) and
-    *that* file is opened -- so an ordinary Ctrl+S in whatever editor comes up records
-    the correction. An existing `.fixed.txt` is opened as-is rather than reseeded, so a
-    previous correction is never clobbered by running this again.
+    The editor path is the one place in this project that still writes a `.fixed.txt`,
+    and it is deliberate. `os.startfile` launches the default editor and returns
+    immediately: it cannot itself turn a save into a record update, and handing somebody
+    a JSON file to hand-edit would be worse than the "Save As" step this seeding
+    originally replaced. So the correction is written to the record *and* mirrored to
+    `<stamp>.fixed.txt`, which is what gets opened -- the two are equal at that moment, so
+    an ordinary Ctrl+S is the only thing that can make them differ, and
+    `archive.entry_correction` then treats the newer of the two as the later intent. An
+    existing `.fixed.txt` is opened as-is rather than reseeded, so a previous correction
+    is never clobbered by running this again.
     """
     from . import archive, config as cfg
 
@@ -215,14 +218,44 @@ def _fix(args: argparse.Namespace) -> int:
         entry = entries[0]  # newest -- list_entries() is sorted newest-first
 
     if args.ok:
-        fixed = archive.confirm_correct(entry)
-        print(f"marked correct: {fixed}")
+        record = archive.confirm_correct(entry)
+        print(f"marked correct: {record}")
         return 0
 
-    fixed = entry.fixed_txt if entry.fixed_txt is not None else archive.confirm_correct(entry)
+    fixed = entry.fixed_txt
+    if fixed is None:
+        text = archive.entry_text(entry)
+        archive.write_correction(entry, text)
+        fixed = entry.mp3.parent / f"{entry.stem}.fixed.txt"
+        fixed.write_text(text + "\n", encoding="utf-8")
     os.startfile(str(fixed))  # type: ignore[attr-defined]  # Windows-only, by design
     print(f"opened {fixed} for editing -- save it to record the correction")
     return 0
+
+
+def _migrate_archive(args: argparse.Namespace) -> int:
+    """Give every legacy entry in `dataset/` the `<stem>.json` record the rest of the
+    program now reads, built from whatever sidecars it has. Idempotent, and it deletes
+    and modifies nothing -- see `archive.migrate`."""
+    from . import archive, config as cfg
+
+    data_dir = Path(args.data_dir) if args.data_dir else Path(cfg.DATA_DIR)
+    if not data_dir.is_dir():
+        print(f"no archive directory at {data_dir}")
+        return 1
+    report = archive.migrate(data_dir, dry_run=args.dry_run)
+    verb = "would create" if args.dry_run else "created"
+    print(f"{data_dir}: {report.scanned} recordings scanned, {verb} "
+          f"{report.created} records, {report.already} already had one")
+    print(f"  of those, {report.corrections} carried a correction, {report.ratings} a "
+          f"rating, {report.with_meta} timing metadata")
+    for stem in report.mp3_without_text:
+        print(f"  no transcript for {stem} -- left alone")
+    for stem in report.text_without_mp3:
+        print(f"  transcript with no .mp3: {stem} -- left alone")
+    for stem in report.failed:
+        print(f"  FAILED: {stem}")
+    return 1 if report.failed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -271,7 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     ).set_defaults(handler=_review)
 
     fix = sub.add_parser(
-        "fix", help="record a verdict on an archived dictation (.fixed.txt)"
+        "fix", help="record a verdict on an archived dictation (its correction)"
     )
     fix.add_argument("stamp", nargs="?", default=None,
                      help="which recording, e.g. ptt_20260819_120000_1 "
@@ -279,6 +312,16 @@ def build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--ok", action="store_true",
                      help="mark it correct as-is, without opening an editor")
     fix.set_defaults(handler=_fix)
+
+    migrate = sub.add_parser(
+        "migrate-archive",
+        help="give older dataset/ entries the one-JSON-per-recording record",
+    )
+    migrate.add_argument("--dry-run", action="store_true",
+                         help="report what would be written, write nothing")
+    migrate.add_argument("--data-dir", default=None,
+                         help="which archive directory (default: dataset/)")
+    migrate.set_defaults(handler=_migrate_archive)
 
     # First run on a new machine. `deploy/Setup.ps1` calls this once uv and the venv
     # exist; everything it does is re-runnable, so it is also the repair command.

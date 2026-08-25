@@ -45,7 +45,7 @@ Options, best first:
 
 ---
 
-## 2. Live elapsed-seconds counter while recording
+## 2. Live elapsed-seconds counter while recording -- done, 2026-08-24
 
 **What:** the OSD currently shows a static `REC ...` for the whole recording. Show how
 long has been spoken so far — `REC 4.2s` — updating as it goes.
@@ -82,6 +82,57 @@ owns a `SetTimer` for auto-hide.
 - While here: `MIN_REC_MS` (350 ms) silently discards taps shorter than that. A counter
   that shows `00:00.2` and then reports "Too short — cancelled" is honest, so no change
   is needed — just do not be surprised by it.
+
+**Done as specified, together with items 12 and 13 -- they are one line on screen, not
+three features.** `osd.StatusWindow.show_live(provider, *, label_template, value_template,
+interval_ms)` drives the recording line from a repeating `SetTimer` on the OSD's own
+message-pump thread, exactly as this item argued; `app.App._rec_frame` is the provider and
+`app.format_elapsed` the `MM:SS.s` formatter, truncating rather than rounding so 59.98 s
+reads `00:59.9` and never a `00:60.0` that does not exist.
+
+**Two decisions from this item survived contact; one premise did not.** The fixed slot is
+real and is what the tests actually pin: the window is measured once against the widest
+label and value it can produce, placed once, and thereafter only invalidated -- an
+integration test collects `GetWindowRect` on every pump iteration and asserts it stays a
+single value while the value's width, the label, the bar and the alert colour all change.
+The two-font split is implemented as decided (label in `OSD_FONT`, value in the new
+`OSD_FONT_MONO`), but **the premise behind it did not reproduce at this size**: measured
+here, every Segoe UI digit is 8 px at 11 pt/96 dpi, the same as Consolas, and the faces
+differ only on `.` and `:`, which are constant characters. So the monospace face is not
+what stops the digits moving at the current `OSD_FONT_PT` -- the fixed slot is. It was kept
+anyway because it is right at other sizes and DPIs and for any face with proportional
+digits, but nobody should cite it as a measured fix. A second, real cost of the split: the
+two faces have different line heights (20 px against 18 px), so `DT_VCENTER` leaves their
+baselines a pixel or two apart. Fixed for the whole run, so nothing moves, but if that ever
+looks wrong the fix is `GetTextMetrics` and explicit baseline placement, not a nudge.
+
+**The tray tooltip counter is built too -- and the first reason given for skipping it
+did not survive being measured.** It was initially left out on the grounds that a
+`Shell_NotifyIcon` call every 100 ms on the keyboard hook's thread would not fit that
+thread's 300 ms `LowLevelHooksTimeout`. Then it was actually timed: `NIM_MODIFY` is a
+**1.1 ms median, 1.3 ms p95, 1.7 ms max** over 200 calls on an idle machine here. That is
+~700x the 1.6 us frame it would have joined, which is why it does not belong on a 100 ms
+tick -- but it is 0.4% of the 300 ms budget, so "it does not fit" was simply wrong.
+
+The reason that does hold is about the tail, not the median: `Shell_NotifyIcon` is a
+synchronous IPC to explorer.exe, and nothing bounds how long it takes when explorer is
+busy, hung, or restarting. On any other thread that costs a late tooltip; on the hook's
+thread it silently unhooks the keyboard and the dictation key stops working with nothing
+in any log to say why. So the tooltip ticks at `cfg.TRAY_TICK_MS` (1000) from
+`app._TrayTicker`, a daemon thread of its own -- the same `threading.Event`-as-sleep shape
+`_ProgressTicker` already uses. `Tray.set_status` gained a lock at the same time, which is
+what makes its "safe from any thread" docstring true rather than true-so-far: two threads
+can now reach it, and one `NOTIFYICONDATAW` is filled in and handed to the shell there.
+
+It shows the same `format_elapsed` string the OSD line does, not this item's literal
+`recording 4.2s` example: two places showing one number in two formats is worse than a
+tooltip that reads `00:04.2`, and `4.2s` has no answer for a recording past a minute.
+The ticker is stopped and **joined** in `_finish_recording` before the idle tooltip is
+written -- signalling alone would let a tick in flight land afterwards and freeze a
+finished recording's time on screen.
+
+`MIN_REC_MS` behaves exactly as predicted above: the counter shows `00:00.2` and then
+"Too short -- cancelled". Left alone, as this item asked.
 
 ---
 
@@ -814,7 +865,7 @@ ever being rejected or having to wait for the first press's decode to finish. Co
 
 ---
 
-## 12. Warn early that nothing is actually being captured, instead of only after decoding
+## 12. Warn early that nothing is actually being captured, instead of only after decoding -- done, 2026-08-24
 
 **The incident this is from:** dictating for 30 s-1 min into what turned out to be a dead
 input — a mic muted or disconnected as a side effect of troubleshooting something else
@@ -871,9 +922,38 @@ outright, which is a worse failure than a spurious warning.
   constant in that file already follows) or reuses `MIN_REC_MS`/`TAIL_MS`'s neighborhood —
   it is a genuinely different knob from either, so a new one is more likely right.
 
+**Done, and the new constant is what this item guessed it would be:**
+`cfg.SILENCE_WARNING_MS = 5000`, its own knob, not a reuse of `MIN_REC_MS`/`TAIL_MS`.
+`recorder.SilenceTracker(threshold, window_ms)` is the whole mechanism -- no clock of its
+own, `now` passed in by the caller's tick, so the five-second window is walked in tests
+without sleeping through it. The level it consumes comes from `Recorder.read_level()`, the
+windowed `sum_squares`/`count`/`peak` read this item asked for, now factored into a
+`_LevelAccumulator` shared with `LevelMonitor` rather than written twice. Measured cost in
+the PortAudio callback: 5.2 us per 160-sample block (10 ms at 16 kHz), 9.6 us at 4410.
+
+Everything this item insisted on is intact: it reports and never cancels, `_finish`'s
+end-of-recording `MIN_RMS` check is untouched and still authoritative, the run clears the
+moment the level crosses back above `MIN_RMS` so the warning cannot sit there stale, and it
+is a level check rather than any attempt at speech detection.
+
+**One thing this item did not anticipate, found while wiring it up and then fixed.**
+`read_level()` distinguishes "no capture block arrived at all" (`None`) from "blocks
+arrived and were digital silence" (`(0.0, 0.0)`) -- a distinction item 13 needs, to avoid
+drawing a bar before there is anything to draw. The first version of `SilenceTracker`
+refused to let a `None` start a silence run, on the reasoning that an absence of
+measurement is not a measurement of absence. That reasoning is right for a single missed
+window and wrong for a persistent one: it left a stream that opens and then delivers
+*nothing at all* -- the most complete form of "nothing is being captured" there is -- as
+the one case that never warned, while a muted device (which does deliver blocks, of zeros)
+did. Now a `None` can *start* a run but can never *clear* one. The asymmetry is what makes
+both cases come out right: any above-threshold sample clears whatever run a `None` started,
+so the tick every recording opens with -- the stream really does deliver nothing for its
+first ~40 ms, measured on WASAPI -- can never reach the end of the window on a live
+microphone, while a stream that never delivers reaches it in five seconds.
+
 ---
 
-## 13. A live level meter in the `REC` OSD instead of the plain `REC ...` text
+## 13. A live level meter in the `REC` OSD instead of the plain `REC ...` text -- done in full, 2026-08-24 (rectangle bar, then the icon-shaped fill)
 
 **What:** while recording, show the microphone's actual level moving in real time — a
 filling bar, à la the meter Windows' own volume mixer draws, rather than a static
@@ -925,6 +1005,59 @@ moving tells you the mic is dead faster and more plainly than any words would.
   then switch to the bar once real data exists, rather than drawing a fake empty bar.
 - Keep the label minimal while the bar is up (`REC`, not a full sentence) — the whole
   point is to stop fighting the bar for space in a small tooltip window.
+
+**The rectangle-bar version is done; every prediction in this item held.** The existing
+`progress` bar did serve double duty with no new paint code, `micui`'s dB curve was copied
+rather than reinvented (`app.level_fraction` is `recorder.dbfs()` with `cfg.METER_FLOOR_DB`
+then `(db - floor) / -floor`, clamped -- the same arithmetic `micui._tick` does), and the
+`LevelMonitor`-shaped incremental read was built once and used by both this and item 12.
+Pixel-level verification rather than "no exception": sampling the OSD's own DC on a real
+144-dpi window showed the bar row uniformly background with `progress=None`, and 121 px of
+fill in a 242 px inner width at `progress=0.5`.
+
+Three details this item called out, all as it said:
+
+- No bar until a real level sample exists. That opening window is not hypothetical -- a
+  real WASAPI capture delivered nothing for its first ~40 ms.
+- The label stays `REC` while the bar is up, and grows only to `REC -- no sound` under
+  item 12's signal. That longer string is what the window is measured against, so the box
+  is a little wider than `REC` needs during normal recording -- the deliberate price of
+  never resizing mid-recording.
+- Item 12's tracker drives the alert, as predicted, though it changes the text *colour*
+  (`OSD_FG_ERROR`) and the label rather than only the bar's colour. Under alert, 561 of 714
+  text pixels measured red-dominant.
+
+**One decision this item did not foresee.** `read_level()` can return `None` mid-recording
+(a window in which no block arrived) after samples have already been seen. The bar **holds
+its last fraction** there rather than disappearing: flipping it off and back on for one
+missed window is exactly the flicker the frozen geometry exists to prevent, and "no
+measurement" honestly reads as "unchanged". Note that the *warning* deliberately does not
+follow the same rule -- see item 12's closing note on the asymmetry.
+
+**Still open: the icon-shaped fill.** This item is explicit that the
+little-microphone-glyph-filling-from-the-bottom look is a second pass, needing a bitmap
+mask or stacked shapes because GDI has no cheap vector fill-clip. Not attempted.
+
+**Built the same day, once the owner confirmed the rectangle bar felt right -- and this
+item's stated reason for deferring it turned out to be wrong.** "GDI has no cheap vector
+fill-clip primitive" is not so: regions are exactly that primitive. The glyph is four
+regions (`CreateRoundRectRgn` capsule, an elliptic ring intersected with a band for the
+bracket, two rects for stem and foot) unioned with `RGN_OR`, selected with
+`ExtSelectClipRgn(RGN_AND)` so a partial repaint stays partial, then two `FillRect`s --
+track over the whole box, fill over the bottom N%. No bitmap mask, no stacked shapes.
+
+Measured rather than asserted: the clip discards 69% of the glyph's bounding box (165 of
+240 px stay background), the fill covers rows 10-19 exactly at `progress=0.5`, and
+replacing the `ExtSelectClipRgn` call with `pass` fails four tests. Regions are cached per
+DPI like the fonts, which matters more than it sounds -- `GetGuiResources` is dead flat at
+9 GDI objects over 1000 repaints, while deleting the cache leaks exactly one handle per
+tick (9 -> 409 over 400 repaints). Cost on the hook thread: 23 us per paint against the
+rectangle's 8.3, i.e. 0.008% of the 300 ms `LowLevelHooksTimeout`.
+
+The window is 66 px tall at 96 dpi instead of 50, reserved unconditionally from the first
+tick so nothing moves when the first level sample lands. One honest gap: the glyph was
+verified on a real window only at 96 dpi, which is what this machine reports; 120/144/192
+are covered by arithmetic tests and an offscreen render, not by a physical display.
 
 ---
 
@@ -1432,15 +1565,42 @@ evidence" — not an action taken here: **`settings.json` was not touched by thi
 
 **Two follow-on ideas, floated but not built:**
 
-- `archive.store()` writes only `duration_s`/`asr_ms` to `<stem>.meta.json` (confirmed by
-  reading the function) — nothing about which ASR settings (`compute_type`,
-  `speech_pad_ms`, `multilingual`, `hotwords` value, `batch_mode`, `model_dir`) were
-  actually in effect for that specific decode. This session had to repeatedly reconstruct
-  "what was probably in effect" after the fact from `settings.json`'s current state and
-  log timestamps — the `speech_pad_ms=500` leftover above is exactly the kind of thing
-  that briefly looks like "the default" until someone checks. Idea: snapshot the
-  effective ASR settings into the meta sidecar at decode time, so a future investigation
-  doesn't need to infer this. Not built.
+- ~~`archive.store()` writes only `duration_s`/`asr_ms` to `<stem>.meta.json`~~ — **done,
+  2026-08-24, and larger than this idea asked for.** The sidecar pile
+  (`.txt`/`.raw.txt`/`.fixed.txt`/`.meta.json`/`.rating.txt`) collapsed into one
+  `dataset/<stem>.json` per utterance, holding a **list** of decodes — each with its
+  text, `raw_text`, `asr_ms` and the settings actually in effect for *that* decode — plus
+  the rating and the correction. The settings come from the new
+  `Engine.effective_options()`, which is also what `transcribe()` builds its kwargs from,
+  so reported and used cannot drift apart. All 160 existing entries were migrated by
+  `ptt migrate-archive` (idempotent, legacy files left untouched); their `settings` is
+  `null`, visibly, because it is genuinely unknown — guessing it from today's config
+  would recreate this very problem. See CLAUDE.md's "Archiving" decision.
+
+  Two things this idea did not anticipate. **Durability had to become a requirement**: an
+  overnight sweep appending for hours must never lose a completed pass, so
+  `append_decode()` fsyncs and renames per call (~24 ms) and *raises* on failure rather
+  than swallowing it the way `store()` does. And **`condition_on_previous_text` and
+  `temperature` had never been reachable at all** — `asr.py` never passed them — even
+  though items 14/16/17 all name temperature-fallback context collapse as the
+  most-implicated mechanism and `condition_on_previous_text` is the channel it propagates
+  through. Both are now overridable per call. Measured the same day on
+  `ptt_20260824_152550_2`: `condition_on_previous_text=False` changes the transcript
+  (3162 vs 3373 chars) and is 17% faster. Whether that is *better* is what the sweep
+  below is for.
+- **`tools/sweep.py` now exists and answers the "run several presets" half of the next
+  idea from the command line rather than from a window** (2026-08-24): 8 presets over the
+  whole archive, appending every result into the same records, resumable, interruptible,
+  nothing buffered. Presets change one factor at a time from a `baseline` that states
+  every knob explicitly — no arm inherits `settings.json`, precisely because this machine's
+  `speech_pad_ms: 500` leftover would otherwise have made "baseline" secretly the pad500
+  arm. `--dry-run` reports the plan: 160 recordings x 8 presets x 8 repeats = 10,240
+  decodes, 8.3-12.5 h at the rtf measured on this GPU. **Its one methodological limit is
+  the one this file already knows about**: it decodes the archived lossy `.mp3`, so arms
+  are comparable to each other but not to the archived `.txt` — demonstrated during its own
+  smoke test, where `ptt_20260819_162829_31` (archived as "Вадик, а ты на машине?") came
+  back as a subtitle hallucination in all eight arms.
+
 - Extend `ptt review` (`pushtotalk/review.py`) rather than building a separate window.
   The owner floated a UI for trying different decode parameters against an archived
   recording and diff-viewing the result, ideally running several presets at once.
@@ -1450,3 +1610,307 @@ evidence" — not an action taken here: **`settings.json` was not touched by thi
   `hotwords`, starting with `speech_pad_ms` given this session's findings, and (b) a
   batch mode that runs a fixed list of presets against one recording and shows a
   diff-style comparison instead of one re-transcribe at a time. Not built.
+
+---
+
+## 19. A second local model as a post-ASR cleanup layer (fillers, false starts, abandoned thoughts) — desk research only, nothing measured on this machine
+
+The owner asked for this after seeing it in a comparable dictation app: a small local LLM
+that takes the ASR text and removes speech disfluencies — «ну», «э-э», «как бы», repeated
+words, false starts, and self-abandoned thoughts ("сделай красным, нет, синим") — before
+the paste. Everything below is **desk research plus arithmetic**. The only numbers taken
+on this machine are `nvidia-smi`'s and the dataset length stats; **no model was
+downloaded, converted, or timed here.** Treat every latency figure as an estimate with a
+named derivation, not a measurement.
+
+### First: this machine is not the machine CLAUDE.md describes
+
+`nvidia-smi`, 2026-08-24: **NVIDIA GeForce RTX 4060 Ti, 16380 MiB, compute capability
+8.9** (Ada, sm_89) — not the RTX 5080 / sm_120 that CLAUDE.md's "Goals and hard
+constraints" and the whole float16-vs-int8 decision are written against, and not the
+GTX 1650 Ti the second-machine notes describe. This matters twice over for this item:
+
+- **The `CUBLAS_STATUS_NOT_SUPPORTED` int8 breakage does not apply here.** That is a
+  cuBLAS-on-sm_120 kernel gap (see CLAUDE.md's first decision and item 9); sm_89 has real
+  DP4A/int8 tensor-core support, the same reason `int8_float16` worked on the sm_75 card.
+  So int8 is on the table on this GPU for *both* layers.
+- **It changes the VRAM budget in the owner's favour, and is the cheapest thing to try
+  first.** CLAUDE.md's own second-machine measurement: `int8_float16` decoded the real
+  dataset clips to byte-identical transcripts, 4.2x-4.8x faster, at roughly half the VRAM
+  (3827 MiB -> 1939 MiB). If that reproduces here, one line in `settings.json`
+  (`"compute_type": "int8_float16"`) frees ~1.9 GB for the second layer *and* cuts ASR
+  time. **Worth measuring on its own, before any of the rest of this item** — it is a
+  settings change with an existing, tested override mechanism behind it, and it is useful
+  whether or not the LLM layer ever ships.
+
+### The real VRAM budget is smaller than "16 GB minus Whisper"
+
+Measured with PushToTalk **not** running, an ordinary desktop up (browsers, VS Code,
+Discord, Electron apps): **6406 MiB already in use, 9704 MiB free.** Windows desktop
+compositing and every Chromium process take their cut and it grows with the session.
+
+| | fp16 Whisper | int8_float16 Whisper |
+|---|---:|---:|
+| desktop, measured | 6.4 GB | 6.4 GB |
+| `large-v3` resident | ~3.8 GB | ~1.9 GB |
+| left for the second layer | **~5.9 GB** | **~7.8 GB** |
+
+So the honest ceiling to design against is **4-5 GB of weights**, not 12. That rules out
+the 27B/32B class outright (Qwen3.8-27B, RuadaptQwen3-32B, T-pro: 17 GB+ at Q4) and makes
+a 9B the upper bound rather than the comfortable middle.
+
+### What the utterances actually look like — the latency problem is the tail, not the median
+
+`dataset/` on this machine, 155 transcripts (excluding `.raw`/`.fixed`/`.rating`):
+
+| | words | chars |
+|---|---:|---:|
+| median | 22 | 143 |
+| mean | 46 | 292 |
+| p90 | 85 | 535 |
+| max | 811 | 5232 |
+
+A cleanup pass has to *emit* the whole utterance, so generation length is about input
+length, and decode time is bandwidth-bound. The RTX 4060 Ti 16 GB has **288 GB/s** — low
+for its VRAM size; a published llama.cpp figure for this exact card is **48 tok/s on an 8B
+Q4_K_M**, which scales to roughly **90-100 tok/s for a 4B Q4** and **~150 tok/s for a 2B
+Q4**. Russian on a stock Qwen tokenizer runs about 2.5 chars/token, so:
+
+| model | median utterance | p90 | worst archived |
+|---|---:|---:|---:|
+| 4B Q4, stock tokenizer | ~0.6 s | ~2.3 s | ~22 s |
+| 4B Q4, Russian-extended tokenizer | ~0.3 s | ~1.2 s | ~11 s |
+| 2B Q4, stock tokenizer | ~0.4 s | ~1.4 s | ~14 s |
+
+Prefill of a fixed system prompt is cheap (~1500-3000 tok/s on this card for a 4B) and is
+a constant prefix, so it is cacheable across dictations and can be treated as ~0 after the
+first call.
+
+Read against the 0.3-0.7 s of ASR the log actually shows, **the median case is
+acceptable and the tail is not**: a long dictation would more than double an already-slow
+path, and it is the *same* long, fluent, pause-free utterances that items 14/16/17/18 are
+about — the ones that already go wrong. Two consequences for any design here: the layer
+must be length-gated or segmented, and it must never be on the critical path in a way
+that can make a dictation *fail* rather than merely arrive unpolished.
+
+### Candidate models, ranked for this specific job
+
+- **`RefalMachine/RuadaptQwen3-4B-Instruct` (GGUF available) — try this first.**
+  `Qwen3-4B-Instruct-2507` with the tokenizer replaced by extended `cl100k` + 48k Russian
+  tokens, continued Russian pretraining, then LEP. The model card claims **up to 2x
+  faster Russian generation** at equal text, which is the one number that matters for a
+  layer on the paste path. Apache-2.0. Quant sizes from the GGUF repo: Q4_K_M 2.49 GB,
+  Q5_K_M 2.88 GB, Q6_K 3.3 GB, Q8_0 4.27 GB — **Q5_K_M or Q6_K fits either Whisper
+  budget above.** Recommended sampling on the card is temperature 0.0-0.3, which suits a
+  deterministic edit task. Caveat: the card publishes **no** benchmark comparison against
+  base Qwen3-4B, and LEP-adapted models can lose instruction-following polish — so the
+  base model below is the control it must be measured against, not a formality.
+- **`Qwen/Qwen3.5-4B` (non-thinking mode) — the control, and the fallback.** Released
+  Feb/Mar 2026, Apache-2.0, 201 languages incl. Russian, hybrid Gated DeltaNet + sparse
+  MoE, 256K context. Unsloth publishes llama.cpp-compatible GGUFs (~5.5 GB at 4-bit by
+  their table, which includes context overhead). Newest *small* family: Qwen3.6 (Apr
+  2026) shipped only 27B/35B-A3B, and Qwen3.8-27B (Aug 2026) is out of budget — so 3.5's
+  small series is still the current generation at this size. Two frictions: the stock
+  tokenizer doubles the Russian token count (table above), and the multimodal/hybrid
+  architecture needs a recent llama.cpp, unlike a plain dense Qwen3.
+- **`Qwen3.5-2B` / `Qwen3.5-0.8B` — only if 4B latency proves unacceptable.** See the
+  DRES numbers below before reaching for these.
+- **`Qwen3.5-9B` Q4/Q5 (~6-7 GB) — the quality ceiling that still fits**, and only with
+  Whisper on `int8_float16`. DRES has Qwen3-8B as the best open sub-10B on this exact
+  task.
+- **Not recommended: Vikhr.** Russian-specific and well-documented, but the family is
+  built on Mistral-7B / Llama-3.2 bases from 2024; RuadaptQwen3 is the same idea (vocab
+  adaptation + Russian continued pretraining) on a two-generation-newer base.
+
+### How good will it actually be? DRES says: useful, not clean
+
+`arXiv:2509.20321` (DRES) is the only controlled benchmark found for this task —
+human-annotated Switchboard, text-level, disfluency removal isolated from ASR error.
+Findings that bear directly on this item:
+
+- **Sub-10B open models land at F1 67-71** (Qwen3-8B 70.9, Llama-3B 67.5) against
+  GPT-4o-mini at 82.4. Scale barely helps in the open family: Llama-70B scored 68.9,
+  ~1 point over Llama-3B.
+- **Very small models fall off a cliff**: Qwen3-0.6B F1 52.0. This is the argument against
+  the 0.8B/2B tier being the default.
+- **Segmenting the input helps a lot** — GPT-4o went 76.1 -> 82.4 on segmented input.
+  That is free advice worth taking: split on sentence boundaries and clean each segment.
+- **Few-shot is not reliably better than zero-shot**; some families over-edit when given
+  exemplars.
+- **Reasoning-mode models systematically over-delete fluent content.** So: non-thinking
+  mode, always, for this task.
+- It is **English/Switchboard**. No Russian benchmark for disfluency removal was found.
+  Whatever the number is here has to be measured locally.
+
+Set expectations accordingly: a local 4B will reliably strip «ну»/«э-э»/repetitions and
+will *sometimes* over-delete real content. That is the whole reason the design below is
+built around making over-deletion impossible to reach the clipboard silently.
+
+### Design constraints this project's existing rules already impose
+
+- **The dictation must never be lost.** Same rule as `archive.store()` and the paste
+  target: if the cleanup fails, times out, or fails validation, paste the raw ASR text and
+  say nothing. The layer is an improvement, never a dependency.
+- **Deletion-only, verified structurally.** DRES treats this as token-level deletion, and
+  that is exploitable: after generation, check the output's words are a **subsequence** of
+  the input's words (comparing case-folded, punctuation-stripped). If they are not, reject
+  and paste raw. That makes an invented word or a paraphrase structurally unable to reach
+  the clipboard, rather than something a prompt is trusted to prevent — the same shape of
+  guarantee `looks_unpunctuated()` and the hallucination blocklist go for.
+- **Greedy / temperature 0**, so the same input gives the same output and a bad case can be
+  reproduced from the archive — the single biggest problem items 14/16/17 kept hitting.
+- **Both texts get archived.** The raw ASR text stays the `.txt`; the cleaned text needs
+  its own sidecar (the `.raw.txt`/`.fixed.txt` scheme already establishes the convention
+  and `archive.verdict()` already reads it). Without that, there is no way to evaluate the
+  layer after the fact, and the F2 rating flow is exactly the instrument for judging it.
+- **Off by default, opt-in per machine through `settings.json`** — one more key, not a
+  second override mechanism, per CLAUDE.md's rule. Sensible shape: `"llm_polish": "off" |
+  "light"`, with `"light"` meaning fillers + false starts and nothing else. There is no
+  case for a "rewrite for concision" level here; that is a different feature and a much
+  worse failure mode.
+- **In-process, no external process at run time**, per the stack rules. That rules out
+  Ollama and LM Studio as the runtime (fine as a *bench* tool for the eval below).
+
+### Runtime: two viable options, and the second one is less obvious
+
+- **`llama-cpp-python` with CUDA.** GGUF, Q4-Q6, in-process, prompt-prefix KV reuse,
+  batched decode of several segments at once (which on a bandwidth-bound card is close to
+  free and is what makes the segmentation advice above also a *speed* fix for the p90/max
+  rows). sm_89 is an ordinary build target — the Blackwell/`compute_120` wheel problems
+  that fill the issue trackers are the *other* machine's problem, not this card's. Cost:
+  a new native dependency, and its own CUDA runtime alongside the one `cudalibs.preload()`
+  already manages.
+- **CTranslate2 — already pinned at 4.8.1, and its 4.8 docs list Qwen 3 (text) and
+  Gemma 3/4 (text) among supported decoder-only models.** That would mean **no new native
+  dependency at all**: same library, same `cudalibs.preload()`, same "GPU inference,
+  in-process" story, and on sm_89 its int8 path is usable (a 4B is ~4.3 GB int8, ~8 GB
+  float16 — so int8 or nothing, on this budget). Costs: a conversion step per model, no
+  Q4/Q5-grade quantisation, no chat-template handling, and RuadaptQwen3's replaced
+  tokenizer is an unknown through the converter. Genuinely worth an hour before committing
+  to a second inference stack — the dependency discipline in this project is one of the
+  reasons it still works.
+- **Not viable:** vLLM (Windows), Ollama/LM Studio (external process).
+
+### The thing that has to be built before any of this can be judged: an eval set
+
+`dataset/` here has **155 transcripts, 4 `.fixed.txt`, 1 `.rating.txt`.** There is no
+ground truth to score against, and DRES's numbers are English. So the first real work item
+is not a model download:
+
+1. Pick ~40 archived transcripts, weighted toward the long and disfluent ones (the `Flag`
+   column in `ptt review` and `looks_unpunctuated()` already surface candidates), and
+   hand-write the intended cleaned output for each. This doubles as the regression corpus
+   item 6 asks for.
+2. Score candidates on it: deletion precision/recall against the hand-written target, plus
+   wall-clock per utterance, plus how often the subsequence check rejects the output.
+3. Only then decide between RuadaptQwen3-4B and Qwen3.5-4B, and between llama.cpp and
+   CTranslate2.
+
+### One alternative worth keeping in view
+
+Disfluency removal is natively a **token-tagging** problem, not a generation problem. A
+fine-tuned encoder (ruBERT-class, ~0.5 GB) would run in tens of milliseconds instead of
+seconds, is deletion-only *by construction* rather than by post-hoc verification, and
+would sidestep the entire tail-latency table above. It needs labelled training data — which
+is exactly what the eval set in step 1 starts to accumulate, and what `dataset/` will keep
+producing for free. Not a first step, but the right end state if the LLM layer proves
+useful and its latency proves annoying.
+
+### Sources
+
+- Qwen3.5 small series (0.8B/2B/4B/9B): <https://huggingface.co/Qwen/Qwen3.5-4B>,
+  <https://unsloth.ai/docs/models/qwen3.5>
+- RuadaptQwen3-4B-Instruct + GGUF quant sizes:
+  <https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct>,
+  <https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF>; method paper
+  <https://link.springer.com/article/10.1134/S1064562425700322>
+- DRES disfluency-removal benchmark: <https://arxiv.org/abs/2509.20321>
+- CTranslate2 4.8 supported models:
+  <https://opennmt.net/CTranslate2/guides/transformers.html>
+- RTX 4060 Ti 16 GB llama.cpp throughput: <https://www.localscore.ai/accelerator/7>
+- Vikhr family: <https://arxiv.org/abs/2405.13929>
+
+
+---
+
+## 20. The first full sweep: one repeat over 163 recordings x 8 presets, and what it did and did not settle
+
+**Run 2026-08-25, `tools/sweep.py --repeats 1`**: 1304 decodes, 0 failures, ~1.1 h wall
+clock on the reference RTX 5080 (float16). Every result is in `dataset/<stem>.json` with
+the settings that produced it, so none of the numbers below have to be trusted on
+description -- re-derive them with `tools/sweep_report.py`.
+
+Each arm differs from `baseline` in exactly one knob, and `baseline` states every knob
+explicitly rather than inheriting `settings.json` (which held `speech_pad_ms: 500`, so an
+inheriting "baseline" would silently have been the pad500 arm).
+
+| arm | =base | dPunct | lost>1/2 | flag+ | flag- | decode s |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 163/163 | — | 0 | 0 | 0 | 627 |
+| prompt | 65/163 | **+0.265** | 4 | **0** | **7** | 539 |
+| pad600 | 82/163 | -0.008 | **11** | 4 | 6 | 529 |
+| pad500 | 93/163 | -0.040 | 8 | 4 | 6 | 483 |
+| batched | 52/163 | +0.130 | **12** | 5 | 3 | **280** |
+| no_condition | 131/163 | -0.094 | 8 | 0 | 1 | 452 |
+| mono | 156/163 | -0.183 | 2 | 1 | 0 | 565 |
+| temp0 | 159/163 | -0.002 | 0 | 0 | 0 | 525 |
+
+`=base` is byte-identical transcripts; `dPunct` the mean change in sentence marks per 100
+characters; `lost>1/2` files losing more than half their punctuation density (item 10's own
+threshold, kept identical so the numbers are comparable); `flag+`/`flag-` files newly
+matching / no longer matching `archive.looks_unpunctuated`.
+
+**What this run says:**
+
+- **`pad600` does not hold up.** Item 18 called it "the more consistent candidate" on 2-3
+  files. Over 163 it fixes 6 flagged files but **breaks 4**, and loses more than half the
+  punctuation density on 11 -- second worst after batching. `pad500` is the same shape
+  (fixes 6, breaks 4, 8 files). Neither is better than `baseline`. Item 18 was explicit
+  that it was not a settled conclusion; this is what unsettling it looks like.
+- **`prompt` fixes the most and caused the single worst failure.** It is the only arm with
+  a clearly positive punctuation delta, it fixed 7 flagged files and broke none, and
+  `pad600`'s 6 fixes are a strict subset of its 7. But on `ptt_20260819_193118_51` (92 s)
+  it degenerated into an English YouTube outro ending in "Bye bye." x30 where baseline
+  ended cleanly in Russian. Both facts are one run of one arm; neither is a conclusion.
+- **`batched` reproduces item 10 closely, on a bigger sample.** 2.24x faster by total
+  decode time, and 12/163 = 7.4% of files lost more than half their punctuation against
+  that item's own 8.4%. Independent replication of the trade, not a new finding.
+- **`temp0` and `mono` are near no-ops** (159/163 and 156/163 identical). `temp0` differs
+  only where a temperature fallback actually fired, which makes those 4 files the
+  interesting ones. `mono` tripped the blocklist on 4 decodes against baseline's 1.
+- **`no_condition` is 28% faster and buys nothing on punctuation** -- 8 files lost more
+  than half, 1 flag fixed, none broken. It is a real lever (it changes 32 transcripts) but
+  not obviously a good one.
+
+**Two things this run taught about the measuring, not about the settings:**
+
+- **`archive.looks_unpunctuated` is blind to the worst failure mode here.** The `prompt`
+  degeneration is *well-punctuated* -- it is just English. Nothing that gates on that
+  heuristic will ever see this class. What caught it was a "longest run of one repeated
+  word" check, which is not in the codebase; it lives in `tools/sweep_report.py`.
+- **A "foreign script appeared" metric is misleading without baseline's own output beside
+  it.** `ptt_20260824_152718_3` (24 s) looked like pad600 introducing Japanese; baseline on
+  the same file produces French. It is a recording with no intelligible speech where every
+  arm hallucinates in a different language. `sweep_report.py` reports the delta but not
+  baseline's own foreign characters, and should.
+
+**A blocklist gap, concretely.** `Bye bye.`, `Have a great day.` and `please leave a
+comment` are not in `HALLUCINATIONS`, so that entire English tail survived filtering. The
+raw material is in the record.
+
+**What is not settled, and why the next step is repeats rather than more presets.** This is
+**one** repeat. Item 18's whole lesson -- and the reason `pad600` was a candidate at all --
+is that single runs do not survive repeat testing. Everything above has exactly the
+evidential weight of the claims that collapsed today.
+
+```
+uv run python tools/sweep.py --repeats 8     # repeat 1 is on disk; this continues at 2
+uv run python tools/sweep_report.py --repeat N
+```
+
+Worth adding before a long run, in rough order of value: a `--repeat`-aware report that
+shows an arm's *consistency* across repeats rather than one repeat's numbers; the
+repeated-word and length-growth checks promoted out of `sweep_report.py` into something
+`archive.py` exposes, since they catch a class the existing heuristic cannot; and
+combination arms (`prompt` + `no_condition` is the interesting one) once the single factors
+have been repeat-tested.

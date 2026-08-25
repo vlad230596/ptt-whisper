@@ -261,6 +261,15 @@ TAIL_MS = 200
 # the recogniser's own silence handling.
 MIN_RMS = 0.0002
 
+# How long the running level has to stay continuously under MIN_RMS *during* a recording
+# before the OSD says so. The end-of-recording MIN_RMS check in app.py's `_finish` stays
+# the authoritative one -- this only surfaces the same fact early enough to act on, and
+# never cancels a recording by itself: "quiet speech" and "dead mic" are only told apart
+# at the MIN_RMS boundary, and a false auto-cancel would lose a real dictation, which is
+# worse than a spurious warning. 5 s is the owner's own number: long enough that a breath
+# or a pause before speaking does not trip it, short enough to beat losing the utterance.
+SILENCE_WARNING_MS = 5000
+
 # ------------------------------- PASTING ------------------------------------
 # The text belongs to the window that was focused when dictation started, not to
 # whatever is focused a couple of seconds later. The target window is remembered on
@@ -320,6 +329,28 @@ OSD_FG = (0xF0, 0xF0, 0xF0)
 OSD_FG_ERROR = (0xFF, 0x8A, 0x80)
 OSD_PROGRESS_BG = (0x40, 0x40, 0x40)  # the bar's empty track
 OSD_PROGRESS_FG = (0x4F, 0xC3, 0xF7)  # the filled portion
+
+# The face for the digits of the live recording counter only. OSD_FONT (Segoe UI) is not
+# monospace and its digits are not tabular, so "1" and "4" are different widths and the
+# counter visibly shuffles sideways as it ticks even inside a fixed-width window. Consolas
+# rather than Cascadia Mono: it has shipped with Windows since Vista, Cascadia only comes
+# with Windows Terminal. A missing face falls back to GDI's default, which is ugly but not
+# a failure.
+OSD_FONT_MONO = "Consolas"
+
+# How often the OSD repaints while recording (elapsed counter + level bar). 100 ms is
+# smooth to the eye and costs one FillRect plus two DrawTextW calls per tick; the tick
+# runs on the hook's own message-pump thread, so it must stay in that neighbourhood --
+# see CLAUDE.md's "The hook callback must stay fast".
+REC_TICK_MS = 100
+
+# How often the tray tooltip re-states the elapsed recording time. A tenth of the OSD's
+# rate, and on a different thread, because the two updates cost different things: the OSD
+# tick is 1.6 us of arithmetic on the keyboard hook's own thread, while a tooltip update
+# is a synchronous IPC to explorer.exe -- 1.1 ms median, 1.7 ms max measured here on an
+# idle machine, and with no ceiling at all when explorer is busy or restarting. A tooltip
+# is read by hovering over it, so a second's granularity is all it can convey anyway.
+TRAY_TICK_MS = 1000
 
 # How often the "Transcribing ..." line refreshes while decoding runs. Not measured --
 # just fast enough that the line is visibly still alive on a GPU slow enough for decoding

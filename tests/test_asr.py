@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import json
+
 import numpy as np
 import pytest
 
@@ -235,3 +237,126 @@ def test_transcribe_drains_the_generator_and_returns_segment_texts(
 def test_transcribe_raises_before_the_model_is_loaded() -> None:
     with pytest.raises(RuntimeError):
         asr.Engine().transcribe(_audio(1.0))
+
+
+# ------------------------------------------------------- per-call option overrides
+# The kwargs faster-whisper was called with *before* `overrides` existed, taken from the
+# version in git rather than from the current source, so this cannot drift into
+# describing whatever the code happens to do now. Exactly these six keys, no others.
+_KWARGS_BEFORE_OVERRIDES = {
+    "language", "multilingual", "hotwords", "initial_prompt",
+    "vad_filter", "vad_parameters",
+}
+
+
+def test_an_un_overridden_call_sends_exactly_the_kwargs_it_always_did(
+    engine: asr.Engine,
+) -> None:
+    """The whole `overrides` mechanism must be invisible when unused: byte-identical
+    kwargs, not merely equivalent ones. In particular `condition_on_previous_text` and
+    `temperature` -- which this project has never passed -- must still not be passed, so
+    faster-whisper's own defaults keep applying exactly as before."""
+    engine.transcribe(_audio(2.0))
+    call = engine._model.calls[0]
+    assert set(call) - {"kind"} == _KWARGS_BEFORE_OVERRIDES
+    assert call["language"] == cfg.LANGUAGE
+    assert call["multilingual"] is True
+    assert call["vad_filter"] is True
+
+
+def test_overrides_reach_the_model(engine: asr.Engine) -> None:
+    engine.transcribe(_audio(2.0), overrides={
+        "condition_on_previous_text": False,
+        "temperature": [0.0],
+        "multilingual": False,
+        "speech_pad_ms": 600,
+    })
+    call = engine._model.calls[0]
+    assert call["condition_on_previous_text"] is False
+    assert call["temperature"] == [0.0]
+    assert call["multilingual"] is False
+    assert call["vad_parameters"] == {"speech_pad_ms": 600}
+
+
+def test_overriding_hotwords_also_moves_the_initial_prompt(engine: asr.Engine) -> None:
+    """Half an override would be worse than none: the prompt is what teaches casing."""
+    engine.transcribe(_audio(2.0), overrides={"hotwords": "Blackwell CTranslate2"})
+    call = engine._model.calls[0]
+    assert call["hotwords"] == "Blackwell CTranslate2"
+    assert call["initial_prompt"] == settings.initial_prompt_for("Blackwell CTranslate2")
+
+
+def test_an_explicit_initial_prompt_override_wins_over_the_derivation(
+    engine: asr.Engine,
+) -> None:
+    engine.transcribe(_audio(2.0), overrides={
+        "hotwords": "one two", "initial_prompt": "something else entirely"})
+    assert engine._model.calls[0]["initial_prompt"] == "something else entirely"
+
+
+def test_passing_the_library_default_explicitly_still_sends_nothing(
+    engine: asr.Engine,
+) -> None:
+    """Equivalent to not overriding at all -- the point is that the kwargs stay clean,
+    not that the override was refused."""
+    engine.transcribe(_audio(2.0), overrides={
+        "condition_on_previous_text": True,
+        "temperature": asr.LIBRARY_DEFAULTS["temperature"],
+    })
+    assert set(engine._model.calls[0]) - {"kind"} == _KWARGS_BEFORE_OVERRIDES
+
+
+def test_an_unknown_override_raises_rather_than_being_ignored(
+    engine: asr.Engine,
+) -> None:
+    """A sweep that believes it tested something it did not is worse than one that
+    fails loudly."""
+    with pytest.raises(ValueError, match="unknown override"):
+        engine.transcribe(_audio(2.0), overrides={"beam_size": 10})
+
+
+def test_load_time_settings_are_rejected_as_per_call_overrides(
+    engine: asr.Engine,
+) -> None:
+    """The model is built from them once and there is no reload path, so accepting one
+    would silently do nothing -- the worst possible outcome for a sweep."""
+    with pytest.raises(ValueError, match="cannot be overridden per call"):
+        engine.transcribe(_audio(2.0), overrides={"compute_type": "int8"})
+
+
+def test_overrides_do_not_leak_into_the_next_call(engine: asr.Engine) -> None:
+    """The live app shares one Engine with anything else using it; a sweep call must
+    not change the next real dictation."""
+    engine.transcribe(_audio(2.0), overrides={"multilingual": False})
+    engine.transcribe(_audio(2.0))
+    assert set(engine._model.calls[1]) - {"kind"} == _KWARGS_BEFORE_OVERRIDES
+    assert engine._model.calls[1]["multilingual"] is True
+
+
+def test_effective_options_reports_what_transcribe_actually_used(
+    engine: asr.Engine,
+) -> None:
+    """The reported values cannot drift from the used ones -- that is the entire reason
+    both come from one function (BACKLOG item 18)."""
+    overrides = {"speech_pad_ms": 600, "batch_mode": "batched", "multilingual": False}
+    effective = engine.effective_options(overrides)
+    engine.transcribe(_audio(2.0), overrides=overrides)
+    call = engine._batched.calls[0]
+    assert call["vad_parameters"]["speech_pad_ms"] == effective["speech_pad_ms"]
+    assert call["multilingual"] == effective["multilingual"]
+    assert call["batch_size"] == effective["batch_size"]
+
+
+def test_effective_options_reports_the_load_time_settings_too(
+    engine: asr.Engine,
+) -> None:
+    """A recorded result has to say which weights and precision produced it."""
+    effective = engine.effective_options()
+    assert effective["compute_type"] == engine.compute_type
+    assert effective["model_dir"] == str(engine.model_dir)
+
+
+def test_effective_options_is_json_serialisable(engine: asr.Engine) -> None:
+    """It goes straight into dataset/<stem>.json as the settings snapshot, so a value
+    json cannot encode would fail at archive time, long after the decode is paid for."""
+    json.dumps(engine.effective_options())

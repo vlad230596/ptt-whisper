@@ -61,35 +61,61 @@ def test_empty_input() -> None:
     assert text.clean(["", "   "]) == ""
 
 
+def _archived_decodes():
+    """Every decode in every archived record, as (stem, decode).
+
+    Reads the JSON rather than the old `<stem>.txt`/`<stem>.raw.txt` sidecars, which no
+    longer exist -- an archived recording is exactly two files now, the mp3 and the
+    record (see CLAUDE.md's "Archiving" decision). The value of these two tests went *up*
+    with the change rather than down: the record holds every decode ever run against a
+    recording, so a sweep of 1300 decodes is 1300 chances to catch a blocklist pattern
+    that has grown too broad, where the sidecar gave one per recording.
+    """
+    from pushtotalk import archive
+
+    for path in sorted(DATASET.glob("ptt_*.json")):
+        record = archive.read_record(DATASET, path.stem)
+        if not record:
+            continue
+        for decode in record.get("decodes", []):
+            yield path.stem, decode
+
+
 @pytest.mark.skipif(not DATASET.is_dir(), reason="no archived recordings")
 def test_archived_transcripts_are_stable() -> None:
     """Re-filtering an archived transcript must not change it.
 
-    The .txt files were written *after* filtering, so any change here means a pattern
-    became too broad and is now eating real speech.
+    Every `text` in the archive was written *after* filtering, so any change here means a
+    pattern became too broad and is now eating real speech.
     """
     checked = 0
-    for path in DATASET.glob("*.txt"):
-        if path.name.endswith(".raw.txt"):
-            continue
-        stored = path.read_text(encoding="utf-8").strip()
+    for stem, decode in _archived_decodes():
+        stored = (decode.get("text") or "").strip()
         if not stored:
             continue
-        assert text.clean([stored]) == stored, f"{path.name} would now be filtered out"
+        assert text.clean([stored]) == stored, (
+            f"{stem} [{decode.get('preset') or decode.get('source')}] "
+            f"would now be filtered out")
         checked += 1
     assert checked, "no archived transcripts found to check"
 
 
 @pytest.mark.skipif(not DATASET.is_dir(), reason="no archived recordings")
 def test_raw_archives_still_get_filtered() -> None:
-    """Where a .raw.txt exists, the filter must still remove something from it.
+    """Where a decode carries `raw_text`, the filter must still remove something from it.
 
-    That file only gets written when filtering changed the result, so it is a recorded
-    instance of the bug the patterns exist for.
+    That field is only written when filtering changed the result, so each one is a
+    recorded instance of the bug the patterns exist for. Not asserted to be non-empty
+    overall: a fresh clone has no `dataset/` at all, and a dataset where nothing ever
+    tripped the blocklist is a legitimate state rather than a broken test.
     """
-    for path in DATASET.glob("*.raw.txt"):
-        raw = path.read_text(encoding="utf-8")
+    for stem, decode in _archived_decodes():
+        raw = decode.get("raw_text")
+        if not raw:
+            continue
         segments = raw.splitlines()
         filtered = text.clean(segments)
         unfiltered = text.join_segments(segments, drop_hallucinations=False)
-        assert filtered != unfiltered, f"{path.name} is no longer being filtered"
+        assert filtered != unfiltered, (
+            f"{stem} [{decode.get('preset') or decode.get('source')}] "
+            f"is no longer being filtered")

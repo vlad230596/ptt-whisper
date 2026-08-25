@@ -1,38 +1,54 @@
-"""Archiving each utterance as an <stamp>.mp3 + <stamp>.txt pair, and reading that
-archive back for the review window (`ptt review`, `pushtotalk/review.py`).
+"""Archiving each utterance as exactly two files -- `<stamp>.mp3` and `<stamp>.json` --
+and reading that archive back for the review window (`ptt review`,
+`pushtotalk/review.py`), `ptt fix` and the F2 rating flow.
 
 mp3 is encoded in-process with PyAV, which faster-whisper already depends on and which
 bundles the FFmpeg libraries -- there is no external ffmpeg.exe in this program's path
-any more. Measured 3.2 KB per second of 16 kHz mono audio at q:a 4.
+any more. Measured 3.2 KB per second of 16 kHz mono audio at q:a 4. `decode_mp3` is its
+exact inverse, added when the review window needed to replay and re-transcribe archived
+audio.
 
-The other half of the format -- reading it back -- did not exist anywhere in the repo
-until the review window needed to replay and re-transcribe archived audio: `decode_mp3`
-is the exact inverse of `encode_mp3`, proved out in a throwaway script before being
-promoted here. `list_entries`/`verdict` are BACKLOG.md item 6's `.fixed.txt` scheme --
-absent means not reviewed, identical to `.txt` means confirmed correct, differing means
-a recorded correction -- read by both `ptt fix` (cli.py) and the review window, and
-written by `confirm_correct`/`write_correction` so the two front ends over the same file
-format do not duplicate the write path.
+**The record is the other file, and it is the whole format now** -- see the block comment
+above `SCHEMA` for its shape and `append_decode` for the contract a sweep depends on.
+Until 2026-08-24 an utterance grew up to five more files beside the mp3 (`.txt`,
+`.raw.txt`, `.meta.json`, `.fixed.txt`, `.rating.txt`), one per thing anybody wanted to
+record about it, and adding the ASR settings that produced a decode (BACKLOG item 18)
+would have made it six -- while still answering "which settings produced *this* text?"
+only for the single most recent decode. The record replaces all of them with one
+append-only list of decodes, each carrying its own `settings` snapshot.
 
-Two more optional sidecars, both added for the F2 rating flow (`app.py`/`rating.py`) and
-the richer review table it motivated: `<stem>.meta.json` (`store()`'s `duration_s`/
-`asr_ms` keyword arguments -- recording length and real decode time, neither of which was
-archived anywhere before) and `<stem>.rating.txt` (`write_rating`, one of
-`ideal`/`normal`/`bad`). Both are optional and both are read tolerantly (`read_meta`/
-`read_rating` return None rather than raising), because every entry archived before this
-was added has neither file and that is not an error -- it is "nothing recorded yet",
-exactly like an absent `.fixed.txt` means "not reviewed yet".
+**The legacy sidecars are still read, and are never written or deleted.** 160 entries
+predate the record; `legacy_record()` reconstructs one from whatever of their files are
+on disk, `migrate()` (`ptt migrate-archive`) writes those records out in bulk, and every
+write path here rebuilds a missing record the same way before touching it, so a legacy
+entry migrates itself the first time anything rates or corrects it. Reading falls back to
+the sidecars per field (`entry_text`, `entry_correction`, `read_rating`, `read_meta`), so
+an entry that has not been migrated behaves exactly like one that has.
+
+`verdict()` is still BACKLOG.md item 6's scheme, only over the record's `correction`
+field rather than a `.fixed.txt`: no correction means not reviewed, one identical to the
+transcript means confirmed correct, a differing one means a recorded correction.
+`confirm_correct`/`write_correction` remain the only two ways it is written, so `ptt fix`,
+the review window and F2 cannot drift apart. Everything tolerant here (`read_record`,
+`read_meta`, `read_rating`) returns None rather than raising on a missing or corrupt
+file: these only ever held a preference, unlike a decode result, which `append_decode`
+will raise about rather than lose.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
-from dataclasses import dataclass
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Iterator, Literal
 
 import av
 import numpy as np
@@ -142,6 +158,451 @@ def read_last_capture(path: Path) -> np.ndarray:
     return np.concatenate(chunks).astype(np.float32, copy=False)
 
 
+# ------------------------------------------------------------------ the per-utterance record
+# One JSON per recording, next to the .mp3 -- `dataset/ptt_<stamp>.json`. It replaces the
+# pile of sidecars this module used to write (`.txt`, `.raw.txt`, `.meta.json`,
+# `.fixed.txt`, `.rating.txt`): a newly archived recording is now exactly two files, the
+# audio and this. The old files are still *read* (see `legacy_record` below) because 160
+# entries were archived before this existed and none of them may be lost; nothing writes
+# them any more except `ptt fix`'s editor scratch file, which is a deliberate exception
+# documented in cli.py.
+#
+# Shape, schema 1:
+#
+#     {"schema": 1, "stem": ..., "recorded_at": ..., "duration_s": ...,
+#      "rating": null, "correction": null,
+#      "decodes": [{"at": ..., "source": "live"|"sweep"|"review", "preset": ...,
+#                   "repeat": 0, "text": ..., "raw_text": ..., "asr_ms": ...,
+#                   "settings": {...} | null}]}
+#
+# `decodes` is an append-only list, and that is the point of the whole format: a sweep
+# decodes the same recording under many settings for hours and appends every result here,
+# so a later decode never overwrites an earlier one, and `settings` records what was
+# *actually* in effect for that particular decode rather than what was requested. A null
+# `settings` means genuinely unknown -- only migrated historical entries have one, and it
+# stays visibly null rather than being back-filled from today's settings.json, which is
+# the exact guesswork BACKLOG item 18 asked to end.
+SCHEMA = 1
+
+VALID_SOURCES: tuple[str, ...] = ("live", "sweep", "review")
+
+# Descriptive, not enforced: the keys `app.py` puts in a live decode's `settings`, so a
+# sweep and any later reader agree on the spelling. A record with more keys (a future
+# option) or fewer (an older writer) is still valid -- nothing validates the contents of
+# `settings`, deliberately, or every new ASR option would need a schema bump.
+DECODE_SETTINGS_KEYS: tuple[str, ...] = (
+    "compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
+    "speech_pad_ms", "hotwords", "multilingual", "condition_on_previous_text",
+    "temperature", "language", "vad_filter",
+)
+
+# Cross-process serialisation. A sweep may run for hours in its own process while the app
+# is live and dictating, and both append to the same file, so an in-process lock is not
+# enough on its own -- but it is still needed too, because a file lock held by this
+# process does not exclude another *thread* of it.
+#
+# The file lock is an advisory `O_CREAT|O_EXCL` sentinel next to the record, polled until
+# a deadline. On timeout the write goes ahead anyway and says so in the log: the
+# alternative is discarding a decode that may represent minutes of GPU time, and the worst
+# case of going ahead is a lost *append* (last writer wins), never a corrupt or truncated
+# file -- every write is a whole-file temp + os.replace. A sentinel older than
+# `_LOCK_STALE_S` is treated as abandoned (a killed sweep) and removed.
+_LOCK_TIMEOUT_S = 10.0
+_LOCK_STALE_S = 60.0
+_LOCK_POLL_S = 0.02
+_thread_lock = threading.RLock()
+
+# os.replace onto a path another process happens to have open for reading fails on Windows
+# with PermissionError (CPython's open() does not pass FILE_SHARE_DELETE), and a reader is
+# deliberately not required to take the lock. Reads are microseconds, so a few short
+# retries close that window.
+_REPLACE_ATTEMPTS = 8
+_REPLACE_RETRY_S = 0.02
+
+
+def record_path(data_dir: Path, stem: str) -> Path:
+    return Path(data_dir) / f"{stem}.json"
+
+
+def _acquire_file_lock(lock: Path) -> bool:
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    while True:
+        try:
+            handle = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            log.warning("could not create the lock file %s (%s); writing unlocked",
+                        lock, exc)
+            return False
+        else:
+            os.close(handle)
+            return True
+        try:
+            age = time.time() - lock.stat().st_mtime
+        except OSError:
+            age = 0.0
+        if age > _LOCK_STALE_S:
+            log.warning("removing the stale lock file %s (%.0f s old)", lock, age)
+            with contextlib.suppress(OSError):
+                lock.unlink()
+            continue
+        if time.monotonic() >= deadline:
+            log.warning("timed out waiting for %s after %.0f s; writing unlocked -- a "
+                        "concurrent append may be lost", lock, _LOCK_TIMEOUT_S)
+            return False
+        time.sleep(_LOCK_POLL_S)
+
+
+@contextlib.contextmanager
+def _record_lock(path: Path) -> Iterator[None]:
+    lock = path.parent / (path.name + ".lock")
+    with _thread_lock:
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        held = _acquire_file_lock(lock)
+        try:
+            yield
+        finally:
+            if held:
+                with contextlib.suppress(OSError):
+                    lock.unlink()
+
+
+def _replace_with_retry(temp_name: str, path: Path) -> None:
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temp_name, path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_RETRY_S)
+
+
+def _write_record(path: Path, record: dict) -> None:
+    """Whole-file write through a temp file in the same directory, fsynced before the
+    rename -- settings.py's shape, for its reason and one more: an interrupted write here
+    must leave the *previous* content intact, because that content may be several
+    completed sweep passes.
+
+    What is not fsynced is the directory entry itself; Windows offers no portable way to
+    do that from Python. A power cut in the moment between the fsync and the rename can
+    therefore still lose the newest append. A killed process cannot.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".rec-",
+                                         suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(temp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            Path(temp_name).unlink()
+        raise
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    if not raw.strip():
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+def read_record(data_dir: Path, stem: str) -> dict | None:
+    """The record for `stem`, or None if there is none or it is unreadable.
+
+    Tolerant on purpose, the same house style as `read_meta`/`read_rating`: a missing
+    record is the normal state for every entry archived before this format existed, and a
+    corrupt one must degrade the review table rather than break it. The *write* path
+    treats corruption differently -- see `_quarantine_corrupt`.
+    """
+    value = _read_json(record_path(data_dir, stem))
+    return value if isinstance(value, dict) else None
+
+
+def new_record(stem: str, *, duration_s: float | None = None) -> dict:
+    """An empty record for `stem`. `recorded_at` comes from the stem itself -- that stamp
+    is what the name *is* -- so nothing has to pass it in and a migrated entry gets the
+    same value a live one would."""
+    timestamp = _parse_timestamp(stem)
+    return {
+        "schema": SCHEMA,
+        "stem": stem,
+        "recorded_at": timestamp.isoformat() if timestamp else None,
+        "duration_s": duration_s,
+        "rating": None,
+        "correction": None,
+        "decodes": [],
+    }
+
+
+def make_decode(
+    text: str,
+    *,
+    raw_text: str | None = None,
+    source: str = "live",
+    preset: str | None = None,
+    repeat: int = 0,
+    asr_ms: float | None = None,
+    settings: dict | None = None,
+    at: str | None = None,
+) -> dict:
+    """One element of `decodes`. `raw_text` only means anything when the hallucination
+    filter actually changed something, so passing the unfiltered text is fine: it is
+    stored as None when it matches `text`, the same "its presence is the signal" rule
+    `.raw.txt` had.
+
+    `settings` must be what was *in effect* for this decode, never what was requested;
+    None means genuinely unknown (a migrated historical entry).
+    """
+    if source not in VALID_SOURCES:
+        raise ValueError(
+            f"source must be one of {', '.join(VALID_SOURCES)}, not {source!r}")
+    if raw_text is not None and raw_text.strip() == text.strip():
+        raw_text = None
+    return {
+        "at": at or datetime.now().isoformat(),
+        "source": source,
+        "preset": preset,
+        "repeat": repeat,
+        "text": text,
+        "raw_text": raw_text,
+        "asr_ms": asr_ms,
+        "settings": settings,
+    }
+
+
+def _quarantine_corrupt(path: Path) -> None:
+    """Move an unreadable record aside instead of overwriting it. Whatever is in there may
+    be the only copy of hours of sweep output, and a parse error is not proof that it is
+    worthless -- it is proof a human should look at it."""
+    target = path.parent / (path.name + ".corrupt")
+    index = 1
+    while target.exists():
+        index += 1
+        target = path.parent / f"{path.name}.corrupt.{index}"
+    try:
+        os.replace(path, target)
+        log.error("%s is not a readable record; moved it to %s and started a new one",
+                  path, target)
+    except OSError as exc:
+        log.error("%s is not a readable record and could not be moved aside (%s)",
+                  path, exc)
+
+
+def _load_for_update(data_dir: Path, stem: str) -> dict:
+    """The record to modify: the one on disk, or one rebuilt from the legacy sidecars, or
+    a fresh empty one. Only ever called inside `_record_lock`, which is what makes the
+    read-modify-write atomic against anything else going through this module."""
+    path = record_path(data_dir, stem)
+    if path.exists():
+        value = _read_json(path)
+        if isinstance(value, dict):
+            decodes = value.get("decodes")
+            if not isinstance(decodes, list):
+                value["decodes"] = []
+            return value
+        _quarantine_corrupt(path)
+    legacy = legacy_record(data_dir, stem)
+    return legacy if legacy is not None else new_record(stem)
+
+
+def append_decode(
+    data_dir: Path, stem: str, decode: dict, *, duration_s: float | None = None,
+) -> None:
+    """Append one decode to `stem`'s record, creating the record if it does not exist.
+
+    Never rewrites or reorders what is already in `decodes` -- a sweep's whole contract is
+    that a pass which finished is a pass that is on disk. Durable per call: the whole
+    record is written to a temp file, fsynced and renamed into place before this returns,
+    so stopping a sweep after six passes leaves six passes in the file. Raises on a write
+    failure rather than swallowing it (unlike `store()`), because a sweep that silently
+    loses results is worse than one that stops.
+
+    `duration_s` fills the record-level field only when it is not already set: a decode
+    never changes the length of the recording it decoded.
+    """
+    path = record_path(data_dir, stem)
+    with _record_lock(path):
+        record = _load_for_update(data_dir, stem)
+        if duration_s is not None and record.get("duration_s") is None:
+            record["duration_s"] = duration_s
+        record["decodes"].append(decode)
+        _write_record(path, record)
+
+
+def _update_record(data_dir: Path, stem: str, **fields: Any) -> None:
+    path = record_path(data_dir, stem)
+    with _record_lock(path):
+        record = _load_for_update(data_dir, stem)
+        record.update(fields)
+        _write_record(path, record)
+
+
+def set_rating(data_dir: Path, stem: str, rating: str | None) -> None:
+    """Record (or clear, with None) the F2 verdict -- one of "ideal"/"normal"/"bad".
+    Overwrites: pressing F2 again after a misclick replaces the verdict, it does not
+    accumulate history."""
+    if rating is not None and rating not in VALID_RATINGS:
+        raise ValueError(
+            f"rating must be one of {', '.join(VALID_RATINGS)}, not {rating!r}")
+    _update_record(data_dir, stem, rating=rating)
+
+
+def set_correction(data_dir: Path, stem: str, text: str | None) -> None:
+    """Record the text as it should have been -- what `<stem>.fixed.txt` used to hold.
+    Stored stripped, because the old file always carried a trailing newline the archived
+    text did not, and a round trip through the review window must not turn that into a
+    "correction"."""
+    _update_record(data_dir, stem, correction=text if text is None else text.strip())
+
+
+def primary_decode(record: dict | None) -> dict | None:
+    """The decode a human means by "the transcription of this recording": the first live
+    one, or failing that the first of any kind. Sweep and review decodes are appended
+    alongside it and must never displace it in the review table."""
+    if not isinstance(record, dict):
+        return None
+    decodes = [d for d in record.get("decodes") or [] if isinstance(d, dict)]
+    if not decodes:
+        return None
+    for decode in decodes:
+        if decode.get("source") == "live":
+            return decode
+    return decodes[0]
+
+
+# ------------------------------------------------------------------ legacy sidecars, read only
+def _read_text_file(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def legacy_record(data_dir: Path, stem: str) -> dict | None:
+    """Build a record for `stem` out of whatever legacy sidecars are on disk, or None if
+    there is not even a `.txt`. This is the migration, per entry: `.txt` becomes the one
+    `decodes` element (source "live", `settings` null -- what was in effect back then is
+    genuinely unknown and must not be guessed), `.raw.txt` its `raw_text`, `.meta.json`
+    the `duration_s`/`asr_ms`, `.fixed.txt` the `correction`, `.rating.txt` the `rating`.
+
+    Reads only. The sidecars are left exactly where they are, by all of this module.
+    """
+    data_dir = Path(data_dir)
+    text = _read_text_file(data_dir / f"{stem}.txt")
+    if text is None:
+        return None
+    meta = _read_json(data_dir / f"{stem}.meta.json")
+    if not isinstance(meta, dict):
+        meta = {}
+    record = new_record(stem, duration_s=meta.get("duration_s"))
+    raw = _read_text_file(data_dir / f"{stem}.raw.txt")
+    record["decodes"].append(make_decode(
+        text.strip(),
+        raw_text=None if raw is None else raw.strip(),
+        source="live",
+        asr_ms=meta.get("asr_ms"),
+        settings=None,
+        # The recording's own stamp, not "now": that decode happened when it was
+        # archived, and dating it to the migration would be a small lie in the one field
+        # a sweep sorts its results on.
+        at=record["recorded_at"],
+    ))
+    fixed = _read_text_file(data_dir / f"{stem}.fixed.txt")
+    if fixed is not None:
+        record["correction"] = fixed.strip()
+    rating = _read_text_file(data_dir / f"{stem}.rating.txt")
+    if rating is not None and rating.strip() in VALID_RATINGS:
+        record["rating"] = rating.strip()
+    return record
+
+
+@dataclass
+class MigrationReport:
+    """What `migrate()` found and did. `mp3_without_text`/`text_without_mp3` are reported
+    rather than silently skipped -- an unpaired file in `dataset/` is either a partial
+    `store()` or something worth knowing about, never noise."""
+
+    scanned: int = 0
+    created: int = 0
+    already: int = 0
+    corrections: int = 0
+    ratings: int = 0
+    with_meta: int = 0
+    failed: list[str] = field(default_factory=list)
+    mp3_without_text: list[str] = field(default_factory=list)
+    text_without_mp3: list[str] = field(default_factory=list)
+
+
+def legacy_text_stems(data_dir: Path) -> list[str]:
+    """Every stem with a plain `<stem>.txt` -- the `.raw`/`.fixed`/`.rating` variants are
+    not transcripts and are excluded by name, the same way `list_entries` has always
+    treated them as siblings rather than as entries."""
+    return sorted({
+        p.name[: -len(".txt")] for p in Path(data_dir).glob("ptt_*.txt")
+        if not p.name.endswith((".raw.txt", ".fixed.txt", ".rating.txt"))
+    })
+
+
+def migrate(data_dir: Path, *, dry_run: bool = False) -> MigrationReport:
+    """Write one `<stem>.json` per legacy entry in `data_dir`. Idempotent: a stem that
+    already has a record is counted and left completely alone, so running this twice
+    cannot duplicate a decode. Nothing is deleted or modified -- the sidecars stay as the
+    safety net, and removing them is a separate, deliberate decision.
+    """
+    data_dir = Path(data_dir)
+    report = MigrationReport()
+    stems = sorted({p.stem for p in data_dir.glob("ptt_*.mp3")})
+    report.text_without_mp3 = [s for s in legacy_text_stems(data_dir)
+                               if s not in set(stems)]
+    for stem in stems:
+        report.scanned += 1
+        path = record_path(data_dir, stem)
+        if path.exists():
+            report.already += 1
+            continue
+        record = legacy_record(data_dir, stem)
+        if record is None:
+            report.mp3_without_text.append(stem)
+            continue
+        if record.get("correction") is not None:
+            report.corrections += 1
+        if record.get("rating") is not None:
+            report.ratings += 1
+        first = record["decodes"][0]
+        if record.get("duration_s") is not None or first.get("asr_ms") is not None:
+            report.with_meta += 1
+        if dry_run:
+            report.created += 1
+            continue
+        try:
+            with _record_lock(path):
+                if path.exists():  # written by someone else while this was scanning
+                    report.already += 1
+                    continue
+                _write_record(path, record)
+        except OSError:
+            log.exception("migrating %s failed", stem)
+            report.failed.append(stem)
+            continue
+        report.created += 1
+    return report
+
+
 def store(
     data_dir: Path,
     stem: str,
@@ -152,31 +613,30 @@ def store(
     *,
     duration_s: float | None = None,
     asr_ms: float | None = None,
+    asr_settings: dict | None = None,
 ) -> None:
-    """Persist one utterance. Never raises: a failed archive must not lose the paste.
+    """Persist one utterance as exactly two files: `<stem>.mp3` and `<stem>.json`.
 
-    `raw_text` is written to a third file only when the hallucination filter actually
-    changed the result -- that difference is the material for tuning the patterns.
+    Never raises: a failed archive must not lose the paste. (`append_decode` does raise,
+    on purpose -- see there -- which is why the call is inside the same try.)
 
-    `duration_s`/`asr_ms` are optional and, when given, go into `<stem>.meta.json` --
-    recording length and real decode time, neither of which was archived anywhere before
-    this. Optional because `app.py` is the only caller that has them; a bare `.mp3` +
-    `.txt` with no `.meta.json` is exactly as valid as before, so every entry archived
-    before this was added reads back as "no metadata" (`read_meta` returns None) rather
-    than as an error.
+    Everything that used to be a sidecar is now a field of the record: `raw_text` (only
+    kept when the hallucination filter actually changed the result -- see `make_decode`),
+    `duration_s`/`asr_ms` (what `<stem>.meta.json` held), and `asr_settings`, which is
+    new: the ASR options that were *in effect* for this decode, so a later investigation
+    does not have to reconstruct them from settings.json's current state and log
+    timestamps the way BACKLOG item 18 had to. None when the caller does not know them,
+    and it stays null rather than being guessed.
     """
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         encode_mp3(data_dir / f"{stem}.mp3", samples, sample_rate)
-        # No BOM, so the .txt files stay clean for batch processing.
-        (data_dir / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
-        if raw_text.strip() != text:
-            (data_dir / f"{stem}.raw.txt").write_text(raw_text + "\n", encoding="utf-8")
-        if duration_s is not None or asr_ms is not None:
-            meta = {"duration_s": duration_s, "asr_ms": asr_ms}
-            (data_dir / f"{stem}.meta.json").write_text(
-                json.dumps(meta, ensure_ascii=False), encoding="utf-8"
-            )
+        append_decode(
+            data_dir, stem,
+            make_decode(text, raw_text=raw_text, source="live", repeat=0,
+                        asr_ms=asr_ms, settings=asr_settings),
+            duration_s=duration_s,
+        )
     except Exception:
         log.exception("archiving %s failed", stem)
 
@@ -190,11 +650,19 @@ Verdict = Literal["unreviewed", "confirmed", "corrected"]
 
 @dataclass(frozen=True)
 class Entry:
-    """One archived utterance. `raw_txt`/`fixed_txt`/`meta`/`rating` are None when that
-    sibling file does not exist -- their presence is the whole signal (a hallucination
-    was filtered, a verdict or a rating has been recorded, timing metadata was archived),
-    so a missing file is not an error here. `meta`/`rating` are absent for every entry
-    archived before this pair of files existed -- see `store()`/`write_rating()`."""
+    """One archived utterance, and where to find every part of it.
+
+    `record` is the `<stem>.json` (see `read_record`) read once when the entry is built,
+    or None for a legacy entry that has not been migrated yet. It is the authoritative
+    source for the transcript, the rating and the correction; the sidecar paths below are
+    the fallback for entries archived before the record existed, and are still filled in
+    (when the file is there) so nothing has to guess at what a legacy entry has.
+
+    `txt`/`raw_txt`/`fixed_txt`/`meta`/`rating` are therefore all "the old file, if it is
+    still on disk" -- `txt` in particular may not exist at all for a recording archived
+    after the two-file change, which is why nothing may read it directly any more: use
+    `entry_text()`.
+    """
 
     stem: str
     mp3: Path
@@ -204,6 +672,8 @@ class Entry:
     timestamp: datetime | None  # None if the stem does not match the expected format
     meta: Path | None = None
     rating: Path | None = None
+    # compare=False keeps Entry both comparable and hashable with a dict on board.
+    record: dict | None = field(default=None, compare=False)
 
 
 def _parse_timestamp(stem: str) -> datetime | None:
@@ -218,10 +688,11 @@ def _parse_timestamp(stem: str) -> datetime | None:
 
 
 def entry_for(data_dir: Path, stem: str) -> Entry | None:
-    """Build the `Entry` for one `stem` by checking which sibling files actually exist on
-    disk, without globbing the rest of `data_dir`. None if the mandatory pair
-    (`.mp3` + `.txt`) is not both there -- `store()` never raises, so a caller that just
-    invoked it still has to allow for a partial write.
+    """Build the `Entry` for one `stem` by checking which files actually exist on disk,
+    without globbing the rest of `data_dir`. None unless there is an `.mp3` *and*
+    something holding its transcript -- the `<stem>.json` record, or a legacy
+    `<stem>.txt`. `store()` never raises, so a caller that just invoked it still has to
+    allow for a partial write.
 
     Used by `list_entries()` below for every stem it finds, and by `app.py`'s F2 flow
     right after `archive.store()` to get the same `Entry` shape for the recording that
@@ -230,7 +701,10 @@ def entry_for(data_dir: Path, stem: str) -> Entry | None:
     """
     mp3 = data_dir / f"{stem}.mp3"
     txt = data_dir / f"{stem}.txt"
-    if not (mp3.is_file() and txt.is_file()):
+    record = read_record(data_dir, stem)
+    if not mp3.is_file():
+        return None
+    if record is None and not txt.is_file():
         return None
     raw_txt = data_dir / f"{stem}.raw.txt"
     fixed_txt = data_dir / f"{stem}.fixed.txt"
@@ -243,15 +717,16 @@ def entry_for(data_dir: Path, stem: str) -> Entry | None:
         timestamp=_parse_timestamp(stem),
         meta=meta if meta.is_file() else None,
         rating=rating if rating.is_file() else None,
+        record=record,
     )
 
 
 def list_entries(data_dir: Path) -> list[Entry]:
-    """Every archived pair in `data_dir`, newest first.
+    """Every archived recording in `data_dir`, newest first.
 
-    An `.mp3` with no matching `.txt` -- `store()` failed partway, or something else put
-    a stray file there -- is skipped rather than raising: `store()` never raises either,
-    so a partial archive must not make the review window unusable.
+    An `.mp3` with neither a record nor a `.txt` -- `store()` failed partway, or something
+    else put a stray file there -- is skipped rather than raising: `store()` never raises
+    either, so a partial archive must not make the review window unusable.
     """
     entries = []
     for mp3 in data_dir.glob("ptt_*.mp3"):
@@ -262,88 +737,141 @@ def list_entries(data_dir: Path) -> list[Entry]:
     return entries
 
 
-def verdict(entry: Entry) -> Verdict:
-    """BACKLOG.md item 6's scheme: absent `.fixed.txt` is "unreviewed"; identical to
-    `.txt` (after the same whitespace normalisation the archive already applies) is
-    "confirmed"; anything else is "corrected". This is the one place both `ptt fix` and
-    the review window read to decide what to show."""
-    if entry.fixed_txt is None:
-        return "unreviewed"
+# ------------------------------------------------------------------ one entry's contents
+# Everything below reads the record first and the legacy sidecar only as a fallback. The
+# record is authoritative wherever it has an answer, which is what lets a migrated entry
+# and a freshly archived one behave identically to `ptt review`, `ptt fix` and F2 without
+# any of them knowing which kind they are looking at.
+
+def entry_record(entry: Entry) -> dict | None:
+    """The record for `entry` -- the copy read when the entry was built, or a fresh read
+    for an `Entry` constructed by hand (tests, and `app.py`'s own bookkeeping)."""
+    if entry.record is not None:
+        return entry.record
+    return read_record(entry.mp3.parent, entry.stem)
+
+
+def entry_text(entry: Entry) -> str:
+    """The archived transcript: the record's primary decode (see `primary_decode`), or
+    the legacy `<stem>.txt`, or "" when neither is readable. The one place anything is
+    allowed to ask "what did this recording transcribe to" -- `entry.txt` is not it any
+    more, because a recording archived after the two-file change has no `.txt` at all."""
+    decode = primary_decode(entry_record(entry))
+    if decode is not None and isinstance(decode.get("text"), str):
+        return decode["text"].strip()
+    return (_read_text_file(entry.txt) or "").strip()
+
+
+def entry_raw_text(entry: Entry) -> str | None:
+    """The unfiltered transcript, when the hallucination filter actually dropped
+    something for this entry, else None -- the `[raw]` flag in the review table and the
+    material for tuning `HALLUCINATIONS`."""
+    record = entry_record(entry)
+    if record is not None:
+        decode = primary_decode(record)
+        raw = decode.get("raw_text") if decode else None
+        return raw if isinstance(raw, str) else None
+    raw = _read_text_file(entry.raw_txt)
+    return None if raw is None else raw.strip()
+
+
+def _mtime(path: Path | None) -> float:
+    if path is None:
+        return -1.0
     try:
-        original = entry.txt.read_text(encoding="utf-8").strip()
-        fixed = entry.fixed_txt.read_text(encoding="utf-8").strip()
+        return path.stat().st_mtime
     except OSError:
+        return -1.0
+
+
+def entry_correction(entry: Entry) -> str | None:
+    """The text as it should have been, or None if nobody has said.
+
+    The record wins, with one deliberate exception: `ptt fix` hands a plain
+    `<stem>.fixed.txt` to the system editor, because that is the only way to let an
+    ordinary Ctrl+S record a correction (see cli.py) -- and it seeds that file *and* the
+    record with the same text at the same moment, so the two are equal by construction
+    until somebody edits one of them. Whichever was written last is therefore the later
+    intent, and that is what this returns. Nothing else writes `.fixed.txt`.
+    """
+    record = entry_record(entry)
+    from_record = record.get("correction") if isinstance(record, dict) else None
+    if not isinstance(from_record, str):
+        from_record = None
+    legacy = _read_text_file(entry.fixed_txt)
+    legacy = None if legacy is None else legacy.strip()
+    if legacy is None:
+        return from_record
+    if from_record is None:
+        return legacy
+    json_path = record_path(entry.mp3.parent, entry.stem)
+    return legacy if _mtime(entry.fixed_txt) > _mtime(json_path) else from_record
+
+
+def verdict(entry: Entry) -> Verdict:
+    """BACKLOG.md item 6's scheme, now over the record: no correction is "unreviewed";
+    a correction equal to the transcript (after the same whitespace normalisation the
+    archive already applies) is "confirmed"; anything else is "corrected". This is the
+    one place both `ptt fix` and the review window read to decide what to show."""
+    correction = entry_correction(entry)
+    if correction is None:
         return "unreviewed"
-    return "confirmed" if fixed == original else "corrected"
-
-
-def _fixed_path(entry: Entry) -> Path:
-    return entry.txt.parent / f"{entry.stem}.fixed.txt"
+    return "confirmed" if correction.strip() == entry_text(entry).strip() else "corrected"
 
 
 def confirm_correct(entry: Entry) -> Path:
-    """Copy `<stem>.txt` verbatim to `<stem>.fixed.txt` -- the verdict is "confirmed"
-    as long as the two stay identical. Overwrites an existing `.fixed.txt`: calling this
-    is always an explicit "mark it correct" action, never accidental."""
-    fixed = _fixed_path(entry)
-    fixed.write_text(entry.txt.read_text(encoding="utf-8"), encoding="utf-8")
-    return fixed
+    """Record the transcript as correct as it stands -- the verdict is "confirmed" as
+    long as the two stay identical. Overwrites an existing correction: calling this is
+    always an explicit "mark it correct" action, never accidental. Returns the record it
+    wrote, which is `<stem>.json` now rather than `<stem>.fixed.txt`."""
+    return write_correction(entry, entry_text(entry))
 
 
 def write_correction(entry: Entry, corrected_text: str) -> Path:
-    """Write an edited transcript to `<stem>.fixed.txt` -- the verdict is "corrected" as
-    long as it differs from `<stem>.txt`. One write path shared by the review window's
-    "Save correction" button and (via `confirm_correct` when there is nothing to edit)
-    `ptt fix`, so the two front ends over `.fixed.txt` cannot drift apart. The F2 rating
-    flow (`app.py`'s `_mark_last`) reuses this exact function for the same reason: there
-    must stay only one thing that writes `.fixed.txt`.
-    """
-    fixed = _fixed_path(entry)
-    fixed.write_text(corrected_text if corrected_text.endswith("\n")
-                     else corrected_text + "\n", encoding="utf-8")
-    return fixed
+    """Write an edited transcript into `<stem>.json`'s `correction` -- the verdict is
+    "corrected" as long as it differs from the transcript. One write path shared by the
+    review window's "Save correction" button, `ptt fix` and the F2 rating flow
+    (`app.py`'s `_apply_rating`), so the front ends over one field cannot drift apart."""
+    set_correction(entry.mp3.parent, entry.stem, corrected_text)
+    return record_path(entry.mp3.parent, entry.stem)
 
 
 # ------------------------------------------------------------------ rating (F2)
-def _rating_path(entry: Entry) -> Path:
-    return entry.txt.parent / f"{entry.stem}.rating.txt"
-
-
 def write_rating(entry: Entry, rating: str) -> Path:
-    """Write `<stem>.rating.txt` -- one of "ideal"/"normal"/"bad", the same tokens
-    `rating.py`'s popup reports. Overwrites an existing rating: pressing F2 again after a
-    misclick is meant to replace the previous verdict, not accumulate history."""
-    if rating not in VALID_RATINGS:
-        raise ValueError(f"rating must be one of {', '.join(VALID_RATINGS)}, not {rating!r}")
-    path = _rating_path(entry)
-    path.write_text(rating + "\n", encoding="utf-8")
-    return path
+    """Write the F2 verdict -- one of "ideal"/"normal"/"bad", the same tokens `rating.py`'s
+    popup reports -- into `<stem>.json`. Overwrites an existing rating: pressing F2 again
+    after a misclick is meant to replace the verdict, not to accumulate history."""
+    set_rating(entry.mp3.parent, entry.stem, rating)
+    return record_path(entry.mp3.parent, entry.stem)
 
 
 def read_rating(entry: Entry) -> str | None:
-    """The rating for `entry`, or None if there is none or the file is unreadable/does
-    not hold one of the known tokens -- tolerant, like `read_meta`, because this only
-    ever held a preference, not something dictation depends on."""
-    if entry.rating is None:
-        return None
-    try:
-        value = entry.rating.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
+    """The rating for `entry`, or None if there is none, or it is unreadable, or it does
+    not hold one of the known tokens -- tolerant, like `read_meta`, because this only ever
+    held a preference, not something dictation depends on."""
+    record = entry_record(entry)
+    if isinstance(record, dict):
+        value = record.get("rating")
+        if isinstance(value, str) and value in VALID_RATINGS:
+            return value
+        if value is not None or entry.rating is None:
+            return None
+    value = (_read_text_file(entry.rating) or "").strip()
     return value if value in VALID_RATINGS else None
 
 
 def read_meta(entry: Entry) -> dict | None:
-    """The `{"duration_s": ..., "asr_ms": ...}` sidecar for `entry`, or None if it does
-    not exist or fails to parse -- entries archived before `store()` grew this parameter
-    have no `.meta.json` at all, which is not an error, just "nothing recorded"."""
-    if entry.meta is None:
-        return None
-    try:
-        raw = entry.meta.read_text(encoding="utf-8")
-        value = json.loads(raw)
-    except (OSError, ValueError):
-        return None
+    """`{"duration_s": ..., "asr_ms": ...}` for `entry`, or None when neither is
+    recorded. Reads the record's `duration_s` and its primary decode's `asr_ms`, falling
+    back to the legacy `<stem>.meta.json`; entries archived before either existed have
+    no timing at all, which is not an error, just "nothing recorded"."""
+    record = entry_record(entry)
+    if isinstance(record, dict):
+        decode = primary_decode(record) or {}
+        meta = {"duration_s": record.get("duration_s"), "asr_ms": decode.get("asr_ms")}
+        if meta["duration_s"] is not None or meta["asr_ms"] is not None:
+            return meta
+    value = _read_json(entry.meta) if entry.meta is not None else None
     return value if isinstance(value, dict) else None
 
 

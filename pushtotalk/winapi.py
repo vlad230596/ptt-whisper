@@ -348,6 +348,35 @@ DrawTextW = _decl(user32, "DrawTextW", ctypes.c_int,
                   w.HDC, w.LPCWSTR, ctypes.c_int, POINTER(w.RECT), w.UINT)
 GetDC = _decl(user32, "GetDC", w.HDC, w.HWND)
 ReleaseDC = _decl(user32, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
+SaveDC = _decl(gdi32, "SaveDC", ctypes.c_int, w.HDC)
+RestoreDC = _decl(gdi32, "RestoreDC", w.BOOL, w.HDC, ctypes.c_int)
+
+# Regions -- GDI's vector clip primitive, used by osd.py to fill a microphone-shaped
+# glyph from the bottom without a bitmap mask. A region is an ordinary GDI object: it
+# must be DeleteObject'ed, and SelectClipRgn/ExtSelectClipRgn do *not* take ownership of
+# the one they are given, so a cached region stays the caller's to free.
+CreateRectRgn = _decl(gdi32, "CreateRectRgn", w.HRGN,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+CreateRoundRectRgn = _decl(gdi32, "CreateRoundRectRgn", w.HRGN,
+                           ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                           ctypes.c_int, ctypes.c_int)
+CreateEllipticRgn = _decl(gdi32, "CreateEllipticRgn", w.HRGN,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+CombineRgn = _decl(gdi32, "CombineRgn", ctypes.c_int,
+                   w.HRGN, w.HRGN, w.HRGN, ctypes.c_int)
+OffsetRgn = _decl(gdi32, "OffsetRgn", ctypes.c_int, w.HRGN, ctypes.c_int, ctypes.c_int)
+# ExtSelectClipRgn rather than SelectClipRgn: a BeginPaint DC already carries the update
+# region as its clip, and SelectClipRgn would replace it outright, so RGN_AND is what
+# keeps a partial repaint partial.
+ExtSelectClipRgn = _decl(gdi32, "ExtSelectClipRgn", ctypes.c_int,
+                         w.HDC, w.HRGN, ctypes.c_int)
+
+RGN_AND = 1
+RGN_OR = 2
+RGN_XOR = 3
+RGN_DIFF = 4
+RGN_COPY = 5
+NULLREGION = 1
 
 # ------------------------------- monitors & dpi -----------------------------
 GetCursorPos = _decl(user32, "GetCursorPos", w.BOOL, POINTER(w.POINT))

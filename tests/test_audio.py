@@ -51,25 +51,30 @@ def test_mp3_round_trip(tmp_path) -> None:
     assert recorder.rms(decoded) == pytest.approx(recorder.rms(source), rel=0.1)
 
 
-def test_store_writes_the_pair_and_skips_raw_when_unchanged(tmp_path) -> None:
+def test_store_writes_exactly_two_files_and_no_raw_when_unchanged(tmp_path) -> None:
+    """The whole point of the record: an archived utterance is the audio and one JSON,
+    not a growing pile of sidecars."""
     audio = _tone(0.5, 16000)
     archive.store(tmp_path, "ptt_test_1", audio, 16000, "текст", "текст")
-    assert (tmp_path / "ptt_test_1.mp3").is_file()
-    assert (tmp_path / "ptt_test_1.txt").read_text(encoding="utf-8") == "текст\n"
-    assert not (tmp_path / "ptt_test_1.raw.txt").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ptt_test_1.json",
+                                                          "ptt_test_1.mp3"]
+    decode = archive.read_record(tmp_path, "ptt_test_1")["decodes"][0]
+    assert decode["text"] == "текст"
+    assert decode["raw_text"] is None
 
 
-def test_store_writes_raw_when_filtering_changed_the_text(tmp_path) -> None:
+def test_store_keeps_raw_text_when_filtering_changed_the_text(tmp_path) -> None:
     audio = _tone(0.5, 16000)
     archive.store(tmp_path, "ptt_test_2", audio, 16000,
                   "текст", "текст\nПродолжение следует...")
-    assert (tmp_path / "ptt_test_2.raw.txt").is_file()
+    decode = archive.read_record(tmp_path, "ptt_test_2")["decodes"][0]
+    assert decode["raw_text"] == "текст\nПродолжение следует..."
 
 
-def test_txt_has_no_bom(tmp_path) -> None:
+def test_the_record_has_no_bom(tmp_path) -> None:
     """The archive is batch-processed later; a BOM would show up as a stray character."""
     archive.store(tmp_path, "ptt_test_3", _tone(0.2, 16000), 16000, "текст", "текст")
-    assert (tmp_path / "ptt_test_3.txt").read_bytes()[:3] != b"\xef\xbb\xbf"
+    assert (tmp_path / "ptt_test_3.json").read_bytes()[:3] != b"\xef\xbb\xbf"
 
 
 def test_device_name_matching_tolerates_mme_truncation() -> None:

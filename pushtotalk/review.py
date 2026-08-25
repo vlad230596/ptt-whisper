@@ -113,7 +113,7 @@ def flag_text(entry: archive.Entry, text: str) -> str:
     parts = []
     if archive.looks_unpunctuated(text):
         parts.append("!")
-    if entry.raw_txt is not None:
+    if archive.entry_raw_text(entry) is not None:
         parts.append("[raw]")
     return " ".join(parts)
 
@@ -140,14 +140,10 @@ def rating_text(entry: archive.Entry) -> str:
 
 
 def _load_rows(data_dir: Path) -> list[tuple[archive.Entry, str]]:
-    rows = []
-    for entry in archive.list_entries(data_dir):
-        try:
-            text = entry.txt.read_text(encoding="utf-8").strip()
-        except OSError:
-            text = ""
-        rows.append((entry, text))
-    return rows
+    """Every archived recording with its transcript. The transcript comes from
+    `archive.entry_text`, not from `entry.txt`: a recording archived after the two-file
+    change has no `.txt` at all, and a migrated one may have both."""
+    return [(entry, archive.entry_text(entry)) for entry in archive.list_entries(data_dir)]
 
 
 # ------------------------------------------------------------------ lifecycle

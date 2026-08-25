@@ -40,6 +40,53 @@ _DIAG_FLAT_MIN_DURATION_SEC = 12.0
 _DIAG_FLAT_MAX_PUNCT_PER_100_CHARS = 1.0
 _PUNCTUATION = ".,!?;:-–—"
 
+# Keys a caller may replace for one `transcribe()` call via `overrides=` -- see
+# `Engine.effective_options`. This exists so a sweep tool can decode the same recording
+# under many settings through *this* code path (the same VAD, prompt, batching and
+# diagnostics a real dictation gets) without writing the real settings.json, which the
+# live app re-reads on every dictation and would pick up mid-sweep. It is not a second
+# settings mechanism: nothing persists it, nothing reads it from anywhere, and it lives
+# only for the duration of one call (CLAUDE.md, "settings.json is the only file outside
+# config.py the app writes to").
+OVERRIDABLE = (
+    "language",
+    "multilingual",
+    "hotwords",
+    "initial_prompt",
+    "vad_filter",
+    "speech_pad_ms",
+    "condition_on_previous_text",
+    "temperature",
+    "batch_mode",
+    "batch_above_sec",
+    "batch_size",
+)
+
+# Reported by `effective_options()` but *not* overridable per call: `Engine.load()`
+# builds the WhisperModel once from these and there is no reload/unload path, so a
+# per-call override would silently do nothing. Listed separately from "unknown key"
+# only so the error can say why.
+LOAD_TIME_KEYS = ("compute_type", "model_dir")
+
+# faster-whisper's own documented defaults for the two options this project has never
+# passed (verified against faster_whisper/transcribe.py 1.2.1: both
+# `WhisperModel.transcribe` and `BatchedInferencePipeline.transcribe` declare
+# `condition_on_previous_text: bool = True` and
+# `temperature = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]`).
+#
+# They are reported by `effective_options()` like everything else, but forwarded to the
+# model *only when the effective value differs from the default recorded here*. That is
+# what keeps an un-overridden call byte-identical to what it was before overrides
+# existed -- the kwargs dict is unchanged, not merely equivalent -- while still making
+# both settings reachable. Both are implicated in the tail-degeneration bugs (CLAUDE.md
+# "Known limitations", BACKLOG items 14/16/17: a temperature fallback poisons the
+# context that `condition_on_previous_text` then carries forward), and neither had ever
+# been testable here.
+LIBRARY_DEFAULTS = {
+    "condition_on_previous_text": True,
+    "temperature": (0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+}
+
 
 class _Diagnostics:
     """Cheap per-segment bookkeeping, collected while draining the same generator
@@ -124,6 +171,11 @@ class Engine:
         self._batched: BatchedInferencePipeline | None = None
         self.compute_type = cfg.COMPUTE_TYPE
         self.compute_type_source = settings.CONFIG_SOURCE
+        # Recorded for `effective_options()` to report: the sweep tools that read it
+        # need to know which weights produced a result, and reconstructing that after
+        # the fact is the exact failure mode BACKLOG item 18 is about.
+        self.model_dir = cfg.MODEL_DIR
+        self.model_dir_source = settings.CONFIG_SOURCE
         self.batch_mode = cfg.BATCH_MODE
         self.batch_mode_source = settings.CONFIG_SOURCE
 
@@ -155,6 +207,7 @@ class Engine:
         # only on the reference RTX 5080; a GPU with real int8 support (e.g. Turing)
         # can be switched here without touching config.py.
         self.compute_type, self.compute_type_source = compute_type, type_source
+        self.model_dir, self.model_dir_source = model_dir, dir_source
         self._model = WhisperModel(
             model_dir, device=cfg.DEVICE, compute_type=compute_type
         )
@@ -183,11 +236,119 @@ class Engine:
         log.info("warm-up transcription took %.1f s", took)
         return took
 
+    def effective_options(self, overrides: dict | None = None, *,
+                          vad: bool = True) -> dict:
+        """Every setting that will actually be in force for a `transcribe()` call.
+
+        One function resolves them and `transcribe()` builds its kwargs from what this
+        returns, so the values *reported* cannot drift from the values *used*. That is
+        the whole point: BACKLOG item 18 is a list of investigations that each had to
+        reconstruct, after the fact and from a `settings.json` that had since changed,
+        which settings produced a given transcript. A result recorded next to the
+        settings this returns needs no reconstruction.
+
+        `overrides` replaces individual resolved values for this one call. Keys must be
+        in `OVERRIDABLE`; an unknown key raises rather than being ignored, because a
+        sweep that believes it tested something it did not is worse than one that fails.
+        `compute_type`/`model_dir` are reported but rejected as overrides: `load()`
+        builds the WhisperModel from them once and there is no reload path, so a
+        per-call override would silently do nothing.
+
+        Nothing here persists. This is a per-call argument, not a competing settings
+        mechanism -- `settings.json` remains the only file the app writes preferences to.
+        """
+        if overrides:
+            unknown = set(overrides) - set(OVERRIDABLE)
+            load_time = unknown & set(LOAD_TIME_KEYS)
+            if load_time:
+                raise ValueError(
+                    f"{', '.join(sorted(load_time))} cannot be overridden per call: the "
+                    "model is built from them once in load() and there is no reload path"
+                )
+            if unknown:
+                raise ValueError(
+                    f"unknown override(s): {', '.join(sorted(unknown))}. "
+                    f"Overridable: {', '.join(OVERRIDABLE)}"
+                )
+        overrides = dict(overrides or {})
+
+        # Resolved fresh here, exactly as they were resolved inline before, so a
+        # settings.json edit still reaches the very next dictation with no restart.
+        hotwords = overrides.get("hotwords")
+        if hotwords is None:
+            hotwords, _ = settings.effective_hotwords()
+        speech_pad_ms = overrides.get("speech_pad_ms")
+        if speech_pad_ms is None:
+            speech_pad_ms, _ = settings.effective_speech_pad_ms()
+        batch_mode = overrides.get("batch_mode")
+        if batch_mode is None:
+            batch_mode, _ = settings.effective_batch_mode()
+        batch_above_sec = overrides.get("batch_above_sec")
+        if batch_above_sec is None:
+            batch_above_sec, _ = settings.effective_batch_above_sec()
+        batch_size = overrides.get("batch_size")
+        if batch_size is None:
+            batch_size, _ = settings.effective_batch_size()
+
+        return {
+            "language": overrides.get("language", cfg.LANGUAGE),
+            "multilingual": overrides.get("multilingual", True),
+            "hotwords": hotwords,
+            # Derived from whichever hotwords won, not from cfg: overriding the word
+            # list without the prompt would be half an override, since the prompt is
+            # what teaches casing (CLAUDE.md, "initial_prompt built from HOTWORDS").
+            # An explicit initial_prompt override still wins over the derivation.
+            "initial_prompt": overrides.get(
+                "initial_prompt", settings.initial_prompt_for(hotwords)),
+            "vad_filter": overrides.get("vad_filter", vad),
+            "speech_pad_ms": speech_pad_ms,
+            "condition_on_previous_text": overrides.get(
+                "condition_on_previous_text",
+                LIBRARY_DEFAULTS["condition_on_previous_text"]),
+            "temperature": overrides.get(
+                "temperature", LIBRARY_DEFAULTS["temperature"]),
+            "batch_mode": batch_mode,
+            "batch_above_sec": batch_above_sec,
+            "batch_size": batch_size,
+            # Fixed at load() time -- reported so a recorded result says which weights
+            # and precision produced it, not overridable for the reason in the docstring.
+            "compute_type": self.compute_type,
+            "model_dir": str(self.model_dir),
+        }
+
+    @staticmethod
+    def _model_kwargs(effective: dict) -> dict:
+        """The subset of `effective_options()` that faster-whisper is actually called
+        with, in the shape it wants.
+
+        `condition_on_previous_text`/`temperature` are forwarded **only when they differ
+        from the library's own defaults** (see LIBRARY_DEFAULTS). This project never
+        passed them, and an un-overridden call must keep sending byte-identical kwargs
+        rather than merely equivalent ones -- so the un-overridden path stays exactly
+        what it was before overrides existed, and only a deliberate override changes it.
+        """
+        kwargs = {
+            "language": effective["language"],
+            "multilingual": effective["multilingual"],
+            "hotwords": effective["hotwords"],
+            "initial_prompt": effective["initial_prompt"],
+            "vad_filter": effective["vad_filter"],
+            # Only speech_pad_ms is overridden; faster-whisper's own VadOptions defaults
+            # (threshold, min_silence_duration_ms, etc.) apply to everything else.
+            "vad_parameters": {"speech_pad_ms": effective["speech_pad_ms"]},
+        }
+        for key, default in LIBRARY_DEFAULTS.items():
+            value = effective[key]
+            if value != default:
+                kwargs[key] = list(value) if key == "temperature" else value
+        return kwargs
+
     def transcribe(
         self,
         audio: np.ndarray,
         *,
         vad: bool = True,
+        overrides: dict | None = None,
         on_start: Callable[[float, float], None] | None = None,
         on_progress: Callable[[float], None] | None = None,
     ) -> list[str]:
@@ -213,45 +374,24 @@ class Engine:
             raise RuntimeError("the model is not loaded yet")
 
         duration = len(audio) / cfg.SAMPLE_RATE
-        # Read fresh on every call, like the batching pair below -- a settings.json
-        # `hotwords` override (the review window, `ptt review`) has to change both the
-        # word list *and* the prompt that teaches casing, or the override would be half
-        # applied. cfg.HOTWORDS/cfg.INITIAL_PROMPT are only the defaults now.
-        hotwords, _ = settings.effective_hotwords()
-        # Read fresh on every call, same as hotwords above: a settings.json
-        # `speech_pad_ms` override (chooser -> "Model" tab) is a per-machine, opt-in
-        # attempt at the run-on/unpunctuated decoding bug in CLAUDE.md's "Known
-        # limitations" (see config.py's SPEECH_PAD_MS and BACKLOG item 16) and has to
-        # reach the very next dictation, not just the next restart.
-        speech_pad_ms, _ = settings.effective_speech_pad_ms()
-        options = dict(
-            language=cfg.LANGUAGE,
-            multilingual=True,
-            hotwords=hotwords,
-            initial_prompt=settings.initial_prompt_for(hotwords),
-            # Not optional, and not a default: faster-whisper's Python API leaves
-            # vad_filter off, while the bundled engine had it on. Without it an
-            # accidental tap on a quiet room produces a confident hallucination --
-            # measured on 2.5 s of silence and on 2.5 s of room noise, both gave
-            # "Subtitles by the Amara.org community", and earlier runs echoed the
-            # initial prompt's term list back as a sentence. With it, both come back
-            # empty. On real speech it changes nothing: the same 35 s utterance
-            # decoded to a byte-identical 526 characters either way.
-            vad_filter=vad,
-            # Only speech_pad_ms is overridden here; faster-whisper's own VadOptions
-            # defaults (threshold, min_silence_duration_ms, etc.) apply to everything
-            # else -- there is no other vad_parameters use in this project to preserve.
-            vad_parameters={"speech_pad_ms": speech_pad_ms},
-        )
-        # Read fresh on every call (unlike load() above) -- this is the entire mechanism
-        # that makes a settings.json change apply to the very next dictation instead of
-        # needing a restart. batch_mode picks the strategy outright: "sequential"/
-        # "batched" bypass the threshold entirely; "adaptive" -- and anything
-        # unrecognised, as a safe fallback -- consults BATCH_ABOVE_SEC below. Default is
-        # "sequential" (see BATCH_MODE in config.py and BACKLOG item 10): the measured
-        # speed win did not hold up against real usage, and batching can lose
-        # punctuation on a long, pause-free utterance.
-        mode, _ = settings.effective_batch_mode()
+        # One resolution of everything, reported and used from the same dict -- see
+        # effective_options(). Still read fresh on every call, which is the entire
+        # mechanism that makes a settings.json change apply to the very next dictation
+        # instead of needing a restart. `vad_filter` is not optional and not a library
+        # default: without it an accidental tap on a quiet room produces a confident
+        # hallucination -- measured on 2.5 s of silence and on 2.5 s of room noise, both
+        # gave "Subtitles by the Amara.org community". With it, both come back empty. On
+        # real speech it changes nothing: the same 35 s utterance decoded to a
+        # byte-identical 526 characters either way.
+        effective = self.effective_options(overrides, vad=vad)
+        options = self._model_kwargs(effective)
+        # batch_mode picks the strategy outright: "sequential"/"batched" bypass the
+        # threshold entirely; "adaptive" -- and anything unrecognised, as a safe
+        # fallback -- consults batch_above_sec below. Default is "sequential" (see
+        # BATCH_MODE in config.py and BACKLOG item 10): the measured speed win did not
+        # hold up against real usage, and batching can lose punctuation on a long,
+        # pause-free utterance.
+        mode = effective["batch_mode"]
         if mode == "sequential":
             batched = False
         elif mode == "batched":
@@ -260,13 +400,11 @@ class Engine:
             # Only worth batching once the utterance is long enough to contain several
             # VAD chunks; on a short clip there is nothing to parallelise and it is
             # slower.
-            batch_above_sec, _ = settings.effective_batch_above_sec()
-            batched = duration > batch_above_sec
+            batched = duration > effective["batch_above_sec"]
         pipeline = "batched" if batched else "sequential"
         if batched:
-            batch_size, _ = settings.effective_batch_size()
             segments, info = self._batched.transcribe(
-                audio, batch_size=batch_size, **options
+                audio, batch_size=effective["batch_size"], **options
             )
         else:
             segments, info = self._model.transcribe(audio, **options)

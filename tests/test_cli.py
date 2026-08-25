@@ -85,22 +85,26 @@ def test_fix_with_no_archive_at_all_is_reported_not_raised(dataset_dir) -> None:
 
 
 def test_fix_ok_marks_the_newest_entry_correct(dataset_dir) -> None:
+    from pushtotalk import archive
+
     _make_pair(dataset_dir, "ptt_20260819_090000_1", text="first")
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="second, newest")
     args = build_parser().parse_args(["fix", "--ok"])
     assert cli._fix(args) == 0
-    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
-    assert fixed.read_text(encoding="utf-8") == "second, newest\n"
-    assert not (dataset_dir / "ptt_20260819_090000_1.fixed.txt").exists()
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
+        "second, newest")
+    assert archive.read_record(dataset_dir, "ptt_20260819_090000_1") is None
 
 
 def test_fix_ok_with_an_explicit_stamp(dataset_dir) -> None:
+    from pushtotalk import archive
+
     _make_pair(dataset_dir, "ptt_20260819_090000_1", text="first")
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="second, newest")
     args = build_parser().parse_args(["fix", "ptt_20260819_090000_1", "--ok"])
     assert cli._fix(args) == 0
-    assert (dataset_dir / "ptt_20260819_090000_1.fixed.txt").read_text(
-        encoding="utf-8") == "first\n"
+    assert archive.read_record(dataset_dir, "ptt_20260819_090000_1")["correction"] == (
+        "first")
 
 
 def test_fix_an_unknown_stamp_is_reported_not_raised(dataset_dir) -> None:
@@ -110,6 +114,11 @@ def test_fix_an_unknown_stamp_is_reported_not_raised(dataset_dir) -> None:
 
 
 def test_fix_without_ok_seeds_fixed_txt_and_opens_it(dataset_dir, monkeypatch) -> None:
+    """The editor path is the one place a `.fixed.txt` is still written: an editor needs
+    a plain-text file, and the record gets the same text at the same moment so the two
+    only ever differ because somebody saved an edit."""
+    from pushtotalk import archive
+
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="needs a look")
     opened = []
     monkeypatch.setattr(cli.os, "startfile", lambda path: opened.append(path))
@@ -118,6 +127,8 @@ def test_fix_without_ok_seeds_fixed_txt_and_opens_it(dataset_dir, monkeypatch) -
     fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
     assert fixed.read_text(encoding="utf-8") == "needs a look\n"
     assert opened == [str(fixed)]
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
+        "needs a look")
 
 
 def test_fix_without_ok_opens_an_existing_fixed_txt_without_reseeding_it(
@@ -133,6 +144,37 @@ def test_fix_without_ok_opens_an_existing_fixed_txt_without_reseeding_it(
     assert cli._fix(args) == 0
     assert fixed.read_text(encoding="utf-8") == "already corrected\n"
     assert opened == [str(fixed)]
+
+
+# ------------------------------------------------------------------ `ptt migrate-archive`
+def test_migrate_archive_defaults_to_writing_the_real_dataset_dir() -> None:
+    args = build_parser().parse_args(["migrate-archive"])
+    assert args.dry_run is False
+    assert args.data_dir is None
+
+
+def test_migrate_archive_writes_the_records(dataset_dir, capsys) -> None:
+    from pushtotalk import archive
+
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
+    args = build_parser().parse_args(["migrate-archive"])
+    assert cli._migrate_archive(args) == 0
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1") is not None
+    assert "created 1 records" in capsys.readouterr().out
+
+
+def test_migrate_archive_dry_run_writes_nothing(dataset_dir, capsys) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
+    args = build_parser().parse_args(["migrate-archive", "--dry-run"])
+    assert cli._migrate_archive(args) == 0
+    assert not (dataset_dir / "ptt_20260819_120000_1.json").exists()
+    assert "would create 1 records" in capsys.readouterr().out
+
+
+def test_migrate_archive_on_a_missing_directory_is_reported_not_raised(tmp_path) -> None:
+    args = build_parser().parse_args(
+        ["migrate-archive", "--data-dir", str(tmp_path / "nope")])
+    assert cli._migrate_archive(args) == 1
 
 
 def test_bare_invocation_means_run() -> None:

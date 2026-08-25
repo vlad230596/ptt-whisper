@@ -36,7 +36,10 @@ def main() -> None:
             audio = archive.decode_mp3(entry.mp3, cfg.SAMPLE_RATE)
             segments = engine.transcribe(audio, vad=True)
             new_text = text.clean(segments).strip()
-            old_text = entry.txt.read_text(encoding="utf-8").strip()
+            # archive.entry_text reads the record first and falls back to the
+            # legacy .txt, so this keeps working for recordings archived after
+            # the JSON migration, which no longer write a .txt at all.
+            old_text = (archive.entry_text(entry) or "").strip()
         except Exception as exc:  # noqa: BLE001 -- one bad file must not kill the run
             errors.append((entry.stem, repr(exc)))
             print(f"[{i}/{len(entries)}] ERROR {entry.stem}: {exc!r}", flush=True)

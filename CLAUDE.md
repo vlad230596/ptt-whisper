@@ -49,11 +49,11 @@ No pywin32, no AutoHotkey, no external processes at run time.
 ```
 D:\Git\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             372 unit + integration tests, pytest
+├─ tests\             537 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
-├─ dataset\           ptt_<stamp>.mp3 + .txt (+ .raw.txt/.fixed.txt/.meta.json/.rating.txt)
+├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance)
 ├─ logs\              pushtotalk.log (rotating)
 ├─ assets\            generated .ico files
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
@@ -636,12 +636,152 @@ dictation — the "no bar with no data yet" behaviour is unchanged). `_ESTIMATE_
 is untouched and still keeps the bar from claiming completion early, which still matters
 given the residual scatter a median does not remove.
 
-### Archiving
-Every successful utterance is kept as `dataset\ptt_<stamp>.mp3` + `.txt` (UTF-8, no BOM).
-mp3 is encoded in-process by PyAV, ~3.2 KB per second of audio. A `.raw.txt` appears
-**only** when the hallucination filter actually dropped something — that is the material
-for refining the blocklist. Archiving never raises: a failed archive must not lose the
-paste.
+### The recording line is one live widget, not three features — and its geometry is frozen
+BACKLOG items 2 (elapsed counter), 12 (early "the mic is dead" warning) and 13 (live level
+meter) were written as three entries and are one line on screen; each of the three says so
+about the other two. They landed together, 2026-08-24, as `osd.StatusWindow.show_live()`
+plus one provider, `App._rec_frame`.
+
+**The tick belongs to the OSD, not to `app.py`.** The OSD window already lives on the
+keyboard hook's message-pump thread, so a repeating `SetTimer` there needs no cross-thread
+marshalling and dies cleanly with the window; a `threading.Timer` in `app.py` would need
+both. The cost of that choice is that `provider()` runs **on the hook's thread**, which is
+the one thread in this program with a hard latency budget — Windows silently removes a
+low-level keyboard hook whose callback exceeds `LowLevelHooksTimeout` (300 ms), and the
+hotkey then just stops working with no error anywhere. So the frame was measured, not
+assumed: **1.6 µs per call**, of which `Recorder.read_level()` is a lock, three reads and a
+sqrt. Nothing that blocks, allocates unboundedly or touches the disk may be added to it.
+
+**The tray tooltip counter is on a different thread for a reason that is about the tail,
+not the median — and the median was measured before the claim was made.** Item 2 asks for
+`PushToTalk — recording 4.2s` in the tooltip, and the first pass here refused it on the
+grounds that a `Shell_NotifyIcon` per tick would not fit the hook thread's budget. Timed,
+`NIM_MODIFY` is a **1.1 ms median / 1.7 ms max** over 200 calls on an idle machine: ~700x
+the frame it would have joined, but 0.4% of 300 ms, so that refusal was wrong as stated.
+What is actually disqualifying is that the call is a synchronous IPC to explorer.exe with
+no ceiling of its own — a busy or restarting explorer answers when it answers, and a stall
+there unhooks the keyboard silently. So `_TrayTicker` is a daemon thread at
+`TRAY_TICK_MS` (1000), where a stall costs a late tooltip and nothing more, and
+`Tray.set_status` gained the lock that makes its "safe from any thread" docstring true now
+that two threads reach it. It is stopped and **joined** before the idle tooltip is written,
+or a tick in flight would land after it and freeze a finished recording's time there.
+
+**The geometry is measured once and never again.** `show_live` takes a `label_template` and
+a `value_template`, measures the window against them, places it once, and thereafter only
+`InvalidateRect`s — no `SetWindowPos`, no re-place, no following the mouse. A window that
+resized when the counter went `9.9s` → `10.1s`, or when the label grew to the warning, is
+worse than no counter at all. Two templates rather than one because the line is drawn in
+two faces and the same string is a different width in each: `"00:00.0"` measures 46 px in
+Segoe UI and 56 px in Consolas at 11 pt/96 dpi, so a single template would size the box
+wrong by ~10 px whichever font it was measured in. An integration test pins this directly —
+it collects `GetWindowRect` on every pump iteration and asserts a single value while the
+value's width, the label, the bar and the alert colour all change underneath.
+
+**The two-font split is honest about being unproven.** Item 2 decided the value should be
+drawn in a monospace face (`OSD_FONT_MONO`, Consolas — it ships with Windows, Cascadia Mono
+only comes with Windows Terminal) because Segoe UI's digits are not tabular. Implemented as
+decided, but measured here **every Segoe UI digit is 8 px at 11 pt/96 dpi, the same as
+Consolas**; the faces differ only on `.` and `:`, which are constant characters. At this
+size the fixed slot is what stops the digits moving, not the font. Kept anyway because it
+is right at other sizes and DPIs and for any face with proportional digits — but do not
+cite it as a measured fix. Its one real cost: the faces have different line heights (20 px
+vs 18 px), so `DT_VCENTER` leaves their baselines a pixel or two apart, fixed for the whole
+run so nothing moves.
+
+**A `None` level means "nothing arrived", and the bar and the warning treat it
+differently — deliberately.** `Recorder.read_level()` returns `None` when no capture block
+arrived in that window at all, and `(0.0, 0.0)` when blocks arrived and were digital
+silence. That distinction is not theoretical: on real WASAPI the stream delivers nothing
+for the first ~40 ms of every recording. `LevelMonitor.read()` deliberately keeps
+conflating the two — someone watching the chooser's bar cannot act on the difference —
+which is why the accumulator itself (`_LevelAccumulator`, shared by both so the arithmetic
+exists once) reports `None` and each caller decides.
+
+The **bar** holds its last fraction through a `None`: flipping it off and back on for one
+missed window is exactly the flicker the frozen geometry exists to prevent, and before the
+first sample there is simply no bar (not a fake empty one). The **warning** does the
+opposite — a `None` can *start* a silence run but can never *clear* one. That asymmetry was
+a correction, not the first design: refusing to start a run on a `None` (on the reasoning
+that an absence of measurement is not a measurement of absence) left a stream that opens
+and then delivers *nothing at all* as the one input that never warned, while a merely muted
+device — which does deliver blocks, of zeros — did. Since any above-threshold sample clears
+whatever run a `None` started, the opening tick can never reach the end of the window on a
+live microphone, so both cases now come out right.
+
+**It reports and never cancels.** `_finish`'s end-of-recording `MIN_RMS` check is untouched
+and remains the authoritative word on whether anything was captured. Nothing on this path
+may stop or discard a recording: "quiet speech" and "dead mic" are only told apart at that
+same threshold, and a false auto-cancel loses a real dictation outright, which is a worse
+failure than a warning that turns out to be wrong. `recorder.SilenceTracker` therefore has
+no surface for stopping anything — `update`/`reset`, nothing else — and takes `now` as an
+argument rather than reading a clock, so the five-second window is walked in tests without
+sleeping through it.
+
+The level-to-bar curve is `micui.py`'s, copied rather than reinvented: `recorder.dbfs()`
+against `METER_FLOOR_DB`, then `(db - floor) / -floor`, clamped. A linear RMS mapping would
+leave ordinary speech barely moving the needle. New constants: `REC_TICK_MS` (100),
+`OSD_FONT_MONO`, `SILENCE_WARNING_MS` (5000). Still not built, and still worth doing:
+item 13's microphone-glyph-shaped fill, which needs a bitmap mask or stacked shapes because
+GDI has no cheap vector fill-clip.
+
+
+### Archiving: two files per utterance, and the settings travel with the result
+Every successful utterance is kept as `dataset\ptt_<stamp>.mp3` plus one
+`dataset\ptt_<stamp>.json`. mp3 is encoded in-process by PyAV, ~3.2 KB per second of
+audio. Archiving never raises: a failed archive must not lose the paste.
+
+**It used to be a pile — `.txt`, `.raw.txt`, `.fixed.txt`, `.meta.json`, `.rating.txt` —
+and the owner asked for audio and one JSON instead (2026-08-24).** That is the visible
+half. The half that matters is *why* the JSON holds a **list** of decodes rather than one:
+BACKLOG items 14, 16, 17 and 18 are one long investigation into decode degeneration, and
+every one of them ran aground on the same two things — a result whose settings had to be
+reconstructed after the fact from a `settings.json` that had since changed, and a
+conclusion drawn from a single decode that did not survive being repeated. A record shaped
+like `{rating, correction, decodes: [{text, raw_text, asr_ms, settings, preset, repeat,
+source}, ...]}` ends both: every result carries the settings that produced it, and the same
+recording can be decoded again and again without anything being overwritten.
+
+`settings` is what was **actually in effect**, never what was requested — it comes from
+`Engine.effective_options()`, the same function `transcribe()` builds its kwargs from, so
+the reported values cannot drift from the used ones. For the 160 entries migrated from the
+old sidecars it is `null`, visibly and deliberately: their settings are genuinely unknown,
+and guessing them from today's config would recreate the exact failure this format exists
+to end.
+
+**Durability is a requirement, not a nicety.** `append_decode()` writes the whole record to
+a temp file, fsyncs it and renames it into place before returning — measured ~24 ms per
+append, fsync-dominated. An overnight sweep stopped after six passes leaves six passes on
+disk. Unlike `store()`, it *raises* on a write failure: silently losing a decode that cost
+GPU minutes is worse than stopping. Cross-process safety is an advisory `O_CREAT|O_EXCL`
+lock file plus a process-local lock, verified with 6 interpreters × 40 appends to one
+record (240/240 landed, in order, no leftovers). Its limits are real and worth knowing: a
+lock that cannot be taken in 10 s is bypassed with a warning rather than losing the write,
+the directory entry is not fsynced (so a power cut between fsync and rename can still lose
+the newest append; a killed process cannot), and a corrupt record is moved aside to
+`.json.corrupt` rather than overwritten.
+
+**The legacy sidecars are gone (2026-08-25), on the owner's explicit call: exactly two
+files per recording, nothing else.** The migration itself never deleted anything — it was
+`ptt migrate-archive` run twice (idempotent, and the second run picked up 6 recordings
+dictated meanwhile by the still-stale background instance), then a verification pass
+proving the record is a complete superset of every sidecar it was about to replace: each
+`.txt` byte-equal to its migrated `live` decode, each `.fixed.txt` to `correction`, each
+`.rating.txt` to `rating`, each `.meta.json`'s `duration_s`/`asr_ms` present. 0 problems
+across 169 recordings, then 215 files removed, leaving 169 mp3 + 169 json and no stem with
+anything else. Two backups were taken first and are in the session scratchpad.
+
+The record-first readers (`entry_text`, `entry_correction`, `read_rating`, `read_meta`,
+`legacy_record`) **keep their sidecar fallbacks**, deliberately: an instance running
+pre-change code still writes the old format until it is restarted, and those stems need to
+be readable until the next `ptt migrate-archive` folds them in. Once no such instance
+exists anywhere, that fallback is dead code and can go — but deleting a reader is cheap to
+regret and cheap to keep.
+
+`raw_text` keeps its old meaning: present only when the hallucination filter actually
+dropped something, which is the material for refining the blocklist. Note what the format
+change did to the two tests in `tests/test_text.py` that guard it — they used to re-filter
+one `.txt` per recording and now walk every decode in every record, so a 1300-decode sweep
+is 1300 chances to catch a blocklist pattern that has grown too broad instead of 169.
 
 ### A rolling, lossless, single-file capture of the most recent recording only
 This session's decode-bug investigations (BACKLOG item 16, "Known limitations" above) kept
@@ -683,6 +823,11 @@ whose callback exceeds `LowLevelHooksTimeout` (300 ms default), and the hotkey t
 stops working with no error anywhere. `hotkeys.py` classifies and queues; everything slow
 happens on the worker thread. Keep it that way.
 
+That thread now runs **two** things per recording, not one: the hook callback itself and
+the OSD's 100 ms live tick, which calls `App._rec_frame` (measured at 1.6 us -- see the
+recording-line decision above). They share the same 300 ms budget. Anything added to
+either is added to both.
+
 **COM must be initialised on any thread that starts a capture.** WASAPI is COM-based and
 PortAudio leaves the apartment to the caller. Without `winapi.ensure_com()` the stream
 fails with a misleading `Unanticipated host error ... WdmSyncIoctl`, naming a host API
@@ -691,7 +836,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 377 tests, ~12 s
+uv run pytest                        # 537 tests, ~25 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone

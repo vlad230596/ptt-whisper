@@ -32,7 +32,7 @@ from pathlib import Path
 from . import archive, asr, config as cfg, media, micui, paste, rating, recorder, service, settings, text
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
-from .osd import StatusWindow
+from .osd import LiveFrame, StatusWindow
 from .tray import MenuItem, Tray
 
 log = logging.getLogger("pushtotalk")
@@ -125,6 +125,53 @@ class _ProgressTicker:
                 self._osd.show(f"Transcribing ... {elapsed:.1f}s", 0)
 
 
+class _TrayTicker:
+    """Keeps the tray tooltip counting while a recording runs.
+
+    Why this is a thread of its own rather than another job for the OSD's live tick,
+    which is already computing the very same number: `Tray.set_status` is a synchronous
+    IPC to explorer.exe, and the OSD's tick runs on the keyboard hook's thread. Measured
+    here on an idle machine it is a 1.1 ms median against that thread's 300 ms
+    `LowLevelHooksTimeout` -- comfortably affordable, so the cost is not the objection.
+    The tail is: the call has no ceiling of its own, because a busy or restarting
+    explorer answers when it answers, and a stall there would silently unhook the
+    keyboard and take the dictation key down with it, with nothing in any log to say so.
+    A daemon thread that blocks instead costs a late tooltip and nothing else.
+
+    Same shape as `_ProgressTicker` above -- a `threading.Event` doubling as the sleep
+    and the stop signal -- because that pattern is already here and already understood,
+    not because a recording needs anything a decode does not.
+    """
+
+    def __init__(self, tray: Tray | None, started: float) -> None:
+        self._tray = tray
+        self._started = started
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="tray-ticker")
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Joined, not merely signalled: the caller sets the tooltip back to its idle
+        text immediately afterwards, and a tick still in flight would otherwise land
+        after it and leave a stopped recording's time frozen in the tooltip."""
+        self._stop.set()
+        self._thread.join()
+
+    def _run(self) -> None:
+        while not self._stop.wait(cfg.TRAY_TICK_MS / 1000):
+            if self._tray is None:
+                continue
+            elapsed = format_elapsed(time.monotonic() - self._started)
+            try:
+                self._tray.set_status(f"PushToTalk — recording {elapsed}", active=True)
+            except Exception:
+                # A tooltip is the least important thing on screen; explorer having a
+                # bad day must not take a recording with it.
+                log.exception("could not update the tray tooltip")
+                return
+
+
 def setup_logging() -> None:
     log_dir = Path(cfg.LOG_DIR)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +196,57 @@ def claim_single_instance() -> bool:
     it must stay open for the lifetime of the process."""
     W.CreateMutexW(None, True, _MUTEX_NAME)
     return ctypes.get_last_error() != W.ERROR_ALREADY_EXISTS
+
+
+# ------------------------------------------------------------- the live REC line
+# The two halves of the recording status line, and the templates the OSD window is
+# measured against once, when live mode starts (see `osd.StatusWindow.show_live`):
+# nothing `App._rec_frame` returns may be wider than these, or it is clipped rather than
+# making the window grow mid-recording.
+_REC_LABEL = "REC"
+# The whole label while the silence warning is up. Deliberately this short: BACKLOG
+# item 13's point is that the bar is the primary "the mic is dead" signal and the label
+# must stop fighting it for space in a small tooltip window -- a bar sitting flat at zero
+# already says "check the microphone" better than a sentence would.
+_REC_LABEL_SILENT = "REC — no sound"
+# Minutes always present, exactly one decimal -- BACKLOG item 2 decided this explicitly:
+# a counter that changes shape at 60 s is exactly the jitter a fixed-width slot exists to
+# prevent, and it is the widest string `format_elapsed` can produce.
+_ELAPSED_TEMPLATE = "00:00.0"
+_ELAPSED_MAX_S = 99 * 60 + 59.9  # the largest reading that still fits the template
+
+
+def format_elapsed(seconds: float) -> str:
+    """`seconds` as MM:SS.s -- "00:00.0", "00:04.2", "01:05.0".
+
+    Never wider than `_ELAPSED_TEMPLATE`, which the OSD's frozen geometry depends on, so
+    both ends are clamped rather than left to grow: a negative value cannot happen
+    (`_rec_started` is set before the line goes up) but would print as "-1:-1.-8" if it
+    did, and an hour and a half of a stuck key would need a three-digit minute field the
+    window has no room for. Both clamps produce a wrong-but-harmless reading of a display
+    that is already saying something strange is going on.
+
+    Truncated, not rounded: the counter must never show a tenth that has not elapsed yet,
+    and 59.98 s has to read "00:59.9" rather than rounding up into a "00:60.0" that does
+    not exist.
+    """
+    tenths = int(max(0.0, min(seconds, _ELAPSED_MAX_S)) * 10)
+    return f"{tenths // 600:02d}:{tenths // 10 % 60:02d}.{tenths % 10}"
+
+
+def level_fraction(rms: float, floor_db: float | None = None) -> float:
+    """An rms amplitude as a 0..1 bar fraction, on the same curve the microphone
+    chooser's meter already draws (`micui._tick`): dBFS with `cfg.METER_FLOOR_DB` as the
+    floor, normalised across that range.
+
+    Copied rather than reinvented on purpose -- BACKLOG item 13 is explicit that a linear
+    rms mapping would leave ordinary speech (around -25 dBFS here, i.e. rms 0.056) barely
+    moving the needle, which is the opposite of legible. `floor_db` is an argument for the
+    same reason `recorder.SilenceTracker` takes its threshold as one: testable without
+    monkeypatching config. It must be negative, which every meaningful dBFS floor is.
+    """
+    floor = cfg.METER_FLOOR_DB if floor_db is None else floor_db
+    return max(0.0, min(1.0, (recorder.dbfs(rms, floor) - floor) / -floor))
 
 
 class App:
@@ -184,10 +282,22 @@ class App:
         self._pending_rating: tuple[archive.Entry, str | None, str] | None = None
 
         self._recording = False
+        # Runs only while a recording does; see _TrayTicker for why it is not folded
+        # into the OSD's live tick, which already computes the same number.
+        self._tray_ticker: _TrayTicker | None = None
         # Set while an utterance is being finished off, so a key press that lands in
         # the middle of it can be rejected at the door instead of queued.
         self._busy = threading.Event()
         self._rec_started = 0.0
+        # The live REC line's state, all of it reset by _start_recording() on the worker
+        # thread and then read/written only by _rec_frame() on the OSD's own thread. The
+        # two never overlap: live mode does not exist until show_live() at the very end of
+        # _start_recording, and the next ordinary show() cancels it (see _show_recording).
+        self._silence = recorder.SilenceTracker(cfg.MIN_RMS, cfg.SILENCE_WARNING_MS)
+        self._silence_warned = False
+        # None until the first real level sample of the current recording: no bar at all
+        # rather than an empty one, which reads as a dead microphone (BACKLOG item 13).
+        self._rec_level: float | None = None
         self._target_hwnd = 0
         self._rec_seq = 0
         # Wall-clock seconds of decode per second of *speech* (post-VAD, not raw
@@ -207,6 +317,82 @@ class App:
         if self._osd is not None:
             self._osd.show(message, timeout_ms, error=error)
         log.log(logging.ERROR if error else logging.INFO, "status: %s", message)
+
+    def _show_recording(self) -> None:
+        """Put the live recording line up: elapsed counter, level bar, silence warning.
+
+        There is no matching stop call to forget on the way out -- `show()` and `hide()`
+        cancel live mode by themselves (see `osd.StatusWindow.show_live`), so every path
+        out of a recording replaces this line simply by saying whatever it was going to
+        say anyway: "Too short -- cancelled", "No audio captured ...", "Waiting for the
+        model ...", "Transcribing ...", the worker's own "Error: ..." handler, or
+        `_shutdown`'s `StatusWindow.destroy()`.
+
+        One log line per recording, keeping the "status: REC ..." shape the static line
+        used to write -- the live frames themselves are never logged, at 10 Hz they would
+        be nothing but noise.
+        """
+        if self._osd is not None:
+            self._osd.show_live(self._rec_frame, label_template=_REC_LABEL_SILENT,
+                                value_template=_ELAPSED_TEMPLATE)
+        log.info("status: REC ... (live, %d ms tick)", cfg.REC_TICK_MS)
+
+    def _rec_frame(self, now: float | None = None) -> LiveFrame:
+        """One frame of the recording line: (label, elapsed, level fraction, alert).
+
+        **This runs on the OSD's message-pump thread, which is the keyboard hook's
+        thread** (see `osd.StatusWindow.show_live`), so everything in it is either
+        arithmetic or a read of something another thread already computed:
+        `Recorder.read_level()` is a lock, three reads and a sqrt. The whole frame
+        measured **1.6 us per call** here (20k calls, each with a real 10 ms capture
+        block accumulated first so the sqrt path is taken), against a 100 ms tick and
+        Windows' 300 ms `LowLevelHooksTimeout`. Nothing that blocks or touches the disk
+        may be added: an overrun silently unhooks the keyboard hook and the hotkey then
+        dies with no error anywhere.
+
+        Reports and nothing more: a recording is never cancelled or discarded from here.
+        `_finish`'s end-of-recording `MIN_RMS` check stays the authoritative word on
+        whether anything was captured (BACKLOG item 12), because "quiet speech" and "dead
+        mic" are only told apart at that same threshold and a false auto-cancel loses a
+        real dictation, which is worse than a warning that turns out to be wrong.
+
+        `now` is injectable so the tests can walk the whole five-second silence window
+        without sleeping through it; live it is always the real monotonic clock.
+        """
+        if now is None:
+            now = time.monotonic()
+        window = self._recorder.read_level()
+        rms = None if window is None else window[0]
+        if rms is not None:
+            self._rec_level = level_fraction(rms)
+        # `None` -- no capture block arrived in this tick's window at all -- deliberately
+        # leaves the bar exactly as it was. Before the first sample that means no bar
+        # (item 13's "no fake empty bar" for the opening tick or two -- which really
+        # happens: the stream delivers nothing for the first ~40 ms).
+        # After it, holding the last fraction is the defensible choice: flipping the bar
+        # off and back on for one missed window is exactly the flicker the frozen geometry
+        # exists to prevent, and "no measurement" honestly reads as "unchanged", not as
+        # "silent". The *bar* holds; the warning deliberately does not follow the same
+        # rule -- see SilenceTracker.update on why a None starts a silence run even
+        # though it can never clear one.
+        alert = self._silence.update(rms, now)
+        if alert and not self._silence_warned:
+            # Once per recording, never once per tick: this exists so that a post-mortem
+            # in logs/pushtotalk.log shows the warning was on screen at all.
+            self._silence_warned = True
+            log.warning(
+                "nothing above rms %s for %.0fs of this recording from %r -- muted, "
+                "unplugged, or the wrong device? Recording continues regardless.",
+                cfg.MIN_RMS, cfg.SILENCE_WARNING_MS / 1000, self._mic,
+            )
+        return (_REC_LABEL_SILENT if alert else _REC_LABEL,
+                format_elapsed(now - self._rec_started),
+                self._rec_level, alert)
+
+    def _stop_tray_ticker(self) -> None:
+        ticker, self._tray_ticker = self._tray_ticker, None
+        if ticker is not None:
+            ticker.stop()
 
     def _tray_state(self, state: str) -> None:
         if self._tray is not None:
@@ -254,7 +440,12 @@ class App:
     def _shutdown(self) -> None:
         log.info("shutting down")
         micui.request_close()  # its thread is a daemon, but its audio stream is not
+        self._stop_tray_ticker()  # before the Tray it writes to is destroyed below
         if self._recording:
+            # No _osd.hide() to go with this: quitting mid-recording leaves the live line
+            # up for the few milliseconds until destroy() below, whose WM_DESTROY kills
+            # the tick timer and drops the provider. A posted hide() would not be pumped
+            # anyway -- this runs after the message loop has already returned.
             self._recorder.abort()
         self._media_pool.shutdown(wait=False)
         if self._tray is not None:
@@ -333,16 +524,28 @@ class App:
             return
         self._recording = True
         self._rec_started = time.monotonic()
+        # Per-recording state for the live line, reset before it can be polled: a silence
+        # run from the previous dictation must not carry over, and neither must its last
+        # level (the bar would open at the volume of a recording that is already over).
+        # Recorder.start() has already reset its own level window.
+        self._silence.reset()
+        self._silence_warned = False
+        self._rec_level = None
         if cfg.PAUSE_MEDIA:
             self._media_pool.submit(self._media.pause)
-        self._status("REC ...", 0)
+        self._show_recording()
         self._tray_state("recording")
+        self._tray_ticker = _TrayTicker(self._tray, self._rec_started)
 
     def _finish_recording(self) -> None:
         if not self._recording:
             return
         self._recording = False
         elapsed_ms = (time.monotonic() - self._rec_started) * 1000
+        # Stopped here rather than in the `finally` below: the recording is over the
+        # moment the key comes up, and a tooltip that kept counting through
+        # transcription would be reporting a number that has stopped meaning anything.
+        self._stop_tray_ticker()
         self._busy.set()
         try:
             self._finish(elapsed_ms)
@@ -413,7 +616,8 @@ class App:
         if cfg.KEEP_AUDIO:
             data_dir = Path(cfg.DATA_DIR)
             archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE, clean, raw,
-                          duration_s=elapsed_ms / 1000, asr_ms=asr_ms)
+                          duration_s=elapsed_ms / 1000, asr_ms=asr_ms,
+                          asr_settings=self._engine.effective_options())
             # None if store() failed partway (it never raises) -- F2 then reports
             # "nothing to rate yet" instead of rating a file that does not exist.
             self._last_entry = archive.entry_for(data_dir, stem)
@@ -580,10 +784,7 @@ class App:
             return
         note = f"Rating saved: {token}"
         if captured is not None and captured.strip():
-            try:
-                original = entry.txt.read_text(encoding="utf-8").strip()
-            except OSError:
-                original = None
+            original = archive.entry_text(entry) or None
             # Same stripped-whitespace comparison archive.verdict() already uses to tell
             # "confirmed" from "corrected" -- a selection that is only whitespace-different
             # from the archived transcript is not a correction worth recording.

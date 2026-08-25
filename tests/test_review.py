@@ -7,6 +7,8 @@ through a small fake that records what was drawn, not through a real window.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -132,7 +134,7 @@ def test_preview_text_truncates_a_long_preview() -> None:
 def test_flag_text_is_empty_for_a_clean_entry() -> None:
     from pushtotalk import archive
 
-    entry = archive.Entry(stem="s", mp3=None, txt=None, raw_txt=None,
+    entry = archive.Entry(stem="s", mp3=Path("s.mp3"), txt=Path("s.txt"), raw_txt=None,
                           fixed_txt=None, timestamp=None)
     assert review_module.flag_text(entry, "Привет, мир.") == ""
 
@@ -148,7 +150,7 @@ def test_flag_text_marks_a_raw_txt(dataset_dir) -> None:
 def test_flag_text_marks_the_unpunctuated_shape() -> None:
     from pushtotalk import archive
 
-    entry = archive.Entry(stem="s", mp3=None, txt=None, raw_txt=None,
+    entry = archive.Entry(stem="s", mp3=Path("s.mp3"), txt=Path("s.txt"), raw_txt=None,
                           fixed_txt=None, timestamp=None)
     assert review_module.flag_text(entry, "привет как дела все хорошо") == "!"
 
@@ -301,15 +303,19 @@ def test_on_search_changed_filters_the_table(review, dataset_dir) -> None:
 
 
 # ------------------------------------------------------------------ save / confirm
-def test_save_correction_writes_fixed_txt(review, dataset_dir) -> None:
+def test_save_correction_writes_the_correction_into_the_record(review, dataset_dir) -> None:
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
     review._reload()
     review._dpg = _FakeDpg({review_module._TEXT_FIELD: "corrected text"})
     review._select(0)
     review._dpg.values[review_module._TEXT_FIELD] = "corrected text"
     review._on_save_correction_clicked()
-    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
-    assert fixed.read_text(encoding="utf-8") == "corrected text\n"
+    from pushtotalk import archive
+
+    record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
+    assert record["correction"] == "corrected text"
+    # The legacy sidecar is a read-only fallback now; saving must not resurrect it.
+    assert not (dataset_dir / "ptt_20260819_120000_1.fixed.txt").exists()
 
 
 def test_save_correction_status_survives_the_reload(review, dataset_dir) -> None:
@@ -323,7 +329,7 @@ def test_save_correction_status_survives_the_reload(review, dataset_dir) -> None
     review._dpg.values[review_module._TEXT_FIELD] = "corrected text"
     review._on_save_correction_clicked()
     assert "saved" in review._dpg.values[review_module._STATUS]
-    assert "ptt_20260819_120000_1.fixed.txt" in review._dpg.values[review_module._STATUS]
+    assert "ptt_20260819_120000_1.json" in review._dpg.values[review_module._STATUS]
 
 
 def test_mark_correct_status_survives_the_reload(review, dataset_dir) -> None:
@@ -347,8 +353,12 @@ def test_mark_correct_copies_the_archived_text(review, dataset_dir) -> None:
     review._dpg = _FakeDpg()
     review._select(0)
     review._on_mark_correct_clicked()
-    fixed = dataset_dir / "ptt_20260819_120000_1.fixed.txt"
-    assert fixed.read_text(encoding="utf-8").strip() == "archived text"
+    from pushtotalk import archive
+
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
+        "archived text")
+    assert review_module.archive.verdict(
+        archive.entry_for(dataset_dir, "ptt_20260819_120000_1")) == "confirmed"
 
 
 # ------------------------------------------------------------------ re-run
@@ -402,7 +412,7 @@ def test_rerun_saves_the_hotwords_and_shows_the_new_transcript(
     assert "the re-run transcript" in review._dpg.values[review_module._RERUN_OUTPUT]
 
 
-def test_rerun_never_writes_fixed_txt_by_itself(
+def test_rerun_never_records_a_correction_by_itself(
     review, dataset_dir, settings_file, monkeypatch,
 ) -> None:
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
@@ -416,4 +426,8 @@ def test_rerun_never_writes_fixed_txt_by_itself(
 
     review._on_rerun_clicked()
 
+    from pushtotalk import archive
+
     assert not (dataset_dir / "ptt_20260819_120000_1.fixed.txt").exists()
+    record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
+    assert record is None or record["correction"] is None

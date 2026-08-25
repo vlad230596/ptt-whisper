@@ -128,7 +128,14 @@ microphone](#choosing-the-microphone).
 ## Features
 
 - **Push-to-talk on a global hotkey**, hold-to-record, with an on-screen status line and a
-  tray icon that changes while recording.
+  tray icon that changes while recording. While the key is held the status line counts
+  the seconds and shows the microphone's live level as a bar, so a dead or muted input
+  is visible within a second or two instead of after the whole utterance -- and if the
+  level stays flat for five seconds it says so in words as well. It never cancels the
+  recording on that signal: quiet speech and a dead microphone are only told apart at
+  a threshold, and a wrong guess would throw away a real dictation.
+  The tray tooltip counts the same seconds, for when the status line is not where you
+  are looking.
 - **Pastes into the window you started in**, restores your focus afterwards, and falls
   back to the clipboard rather than pasting somewhere wrong.
 - **Project vocabulary**: one `HOTWORDS` list feeds both `hotwords` and the initial
@@ -381,10 +388,15 @@ run before and after a change to `HOTWORDS` or the model — is still open.
 6. The text goes on the clipboard, is pasted with Ctrl+V into the remembered window, and
    focus goes back to wherever you moved on to. **The dictation keeps the clipboard** --
    the previous contents are not put back.
-7. The utterance is archived to `dataset/` as an `.mp3` + `.txt` pair, plus a `.raw.txt`
-   when filtering actually changed something and a `.meta.json` with the recording
-   duration and real ASR decode time. Pressing F2 afterwards adds a `.rating.txt` and,
-   if you selected a correction, a `.fixed.txt`.
+7. The utterance is archived to `dataset/` as two files: the `.mp3` and one `.json`
+   holding the transcript, the recording duration, the real ASR decode time, and the
+   exact settings that produced it. Pressing F2 afterwards records your rating, and your
+   correction if you selected one, into the same file. The JSON keeps a *list* of
+   decodes, so the same recording can be re-decoded later under different settings
+   without losing what is already there. There is nothing else on disk per recording:
+   exactly the `.mp3` and the `.json`. Recordings archived in the older multi-file format
+   are folded in by `ptt migrate-archive`, which is idempotent and never deletes
+   anything — removing the old files afterwards is a separate, deliberate step.
 
 If the text cannot be delivered — the window is gone, or it refuses focus — it is left on
 the clipboard on purpose. A Ctrl+V away beats a lost dictation.
