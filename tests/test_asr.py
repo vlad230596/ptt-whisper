@@ -40,8 +40,12 @@ class _Segment:
 class _FakeModel:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        # Kept apart from `calls`, which existing tests assert the exact key set of --
+        # see audio_source's tests below for why the actual audio array matters too.
+        self.audios: list[np.ndarray] = []
 
     def transcribe(self, audio, **options):
+        self.audios.append(audio)
         self.calls.append({"kind": "sequential", **options})
         return [_Segment("sequential")], object()
 
@@ -49,8 +53,10 @@ class _FakeModel:
 class _FakeBatched:
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.audios: list[np.ndarray] = []
 
     def transcribe(self, audio, batch_size, **options):
+        self.audios.append(audio)
         self.calls.append({"kind": "batched", "batch_size": batch_size, **options})
         return [_Segment("batched")], object()
 
@@ -360,3 +366,74 @@ def test_effective_options_is_json_serialisable(engine: asr.Engine) -> None:
     """It goes straight into dataset/<stem>.json as the settings snapshot, so a value
     json cannot encode would fail at archive time, long after the decode is paid for."""
     json.dumps(engine.effective_options())
+
+
+# ------------------------------------------------------------------ audio_source
+# The default is "mp3" (config.py's AUDIO_SOURCE, BACKLOG item 21), so every other test
+# in this file already exercises the round-trip through a real, un-mocked
+# archive.mp3_roundtrip on every call -- these are the ones that check the mechanism
+# itself rather than merely relying on it not blowing up.
+def test_audio_source_default_is_mp3_and_round_trips_the_audio(
+    engine: asr.Engine, settings_file, monkeypatch,
+) -> None:
+    sentinel = np.ones(10, dtype=np.float32)
+    calls: list[tuple] = []
+
+    def fake_roundtrip(samples, rate):
+        calls.append((samples, rate))
+        return sentinel
+
+    monkeypatch.setattr(asr.archive, "mp3_roundtrip", fake_roundtrip)
+    audio = _audio(1.0)
+    engine.transcribe(audio)
+
+    assert len(calls) == 1
+    assert calls[0][0] is audio
+    assert calls[0][1] == cfg.SAMPLE_RATE
+    # The model received the round-tripped array, not the caller's original one.
+    assert engine._model.audios[-1] is sentinel
+
+
+def test_audio_source_raw_override_skips_the_round_trip(
+    engine: asr.Engine, settings_file, monkeypatch,
+) -> None:
+    def fail(*a, **kw):
+        raise AssertionError("mp3_roundtrip must not run for audio_source='raw'")
+
+    monkeypatch.setattr(asr.archive, "mp3_roundtrip", fail)
+    audio = _audio(1.0)
+    engine.transcribe(audio, overrides={"audio_source": "raw"})
+    assert engine._model.audios[-1] is audio
+
+
+def test_audio_source_setting_json_override_reaches_the_round_trip_too(
+    engine: asr.Engine, settings_file, monkeypatch,
+) -> None:
+    """No restart, only settings.json -- read fresh on every call, same as
+    batch_mode/speech_pad_ms."""
+    calls: list[tuple] = []
+    monkeypatch.setattr(asr.archive, "mp3_roundtrip",
+                        lambda samples, rate: calls.append(1) or samples)
+
+    assert settings.set_asr_override(audio_source="raw")
+    engine.transcribe(_audio(1.0))
+    assert not calls
+
+    assert settings.set_asr_override(audio_source="mp3")
+    engine.transcribe(_audio(1.0))
+    assert calls
+
+
+def test_audio_source_mp3_reaches_the_batched_pipeline_too(
+    engine: asr.Engine, settings_file, monkeypatch,
+) -> None:
+    sentinel = np.ones(10, dtype=np.float32)
+    monkeypatch.setattr(asr.archive, "mp3_roundtrip", lambda samples, rate: sentinel)
+    assert settings.set_asr_override(batch_mode="batched")
+    engine.transcribe(_audio(1.0))
+    assert engine._batched.audios[-1] is sentinel
+
+
+def test_effective_options_reports_audio_source(engine: asr.Engine, settings_file) -> None:
+    assert engine.effective_options()["audio_source"] == cfg.AUDIO_SOURCE
+    assert engine.effective_options({"audio_source": "raw"})["audio_source"] == "raw"

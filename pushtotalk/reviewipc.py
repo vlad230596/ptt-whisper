@@ -1,0 +1,173 @@
+"""Local-loopback IPC so the review window (`ptt review`) can decode through the
+*already-loaded* model in a running PushToTalk instance instead of loading a second copy
+of large-v3 into VRAM every time it opens standalone.
+
+Try-then-fall-back on both sides, by design: review.py's own invariant is that it never
+*depends* on a background instance being alive (CLAUDE.md / review.py's module docstring,
+"no dependency on a running background instance"), so a missing or unreachable server
+here is a normal, expected state -- `try_transcribe()` returns None rather than raising,
+and the caller's fallback is a plain `if result is None`. The server side is equally
+non-fatal: a bind failure (port already in use, an odd permissions setup) is something
+`app.py` logs and shrugs off, because live dictation must never depend on this either.
+
+Loopback-only (127.0.0.1, never 0.0.0.0 -- see config.py's REVIEW_IPC_HOST) and stdlib
+only (`socket`, `struct`, `json`): no pywin32, no new dependency, and nothing bound here
+can be reached from outside this machine or trigger a Windows Firewall prompt.
+
+**Every `Engine.transcribe()` call this reaches still runs on the main app's own worker
+thread**, not on the socket-accept thread -- `engine_call` is supplied by `app.py` and is
+free to hop threads internally (see `App._handle_review_decode`). This module knows
+nothing about that; it only knows how to move bytes across the wire.
+
+Wire format, one request per connection (requests are rare and manual -- there is no
+reason to keep a connection open between them): a 4-byte big-endian length prefix, a
+UTF-8 JSON header, then -- for a request only -- the raw little-endian float32 PCM audio
+the header's `n_samples` describes. A response carries no audio, just the header:
+`{"ok": True, "text": ..., "raw_text": ..., "asr_ms": ..., "effective_options": {...}}`
+or `{"ok": False, "error": "..."}`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import socket
+import struct
+import threading
+from typing import Callable
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+_LEN = struct.Struct(">I")
+# Small: connections are one-shot and sequential by nature (review's own Run button
+# only ever has one decode in flight), not a real listen queue.
+_BACKLOG = 2
+
+# (audio, overrides) -> a JSON-serialisable response dict, already shaped as either the
+# success or the {"ok": False, "error": ...} failure -- see app.py's
+# App._handle_review_decode, the only real implementation.
+EngineCall = Callable[["np.ndarray", dict], dict]
+
+
+def _send(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
+    body = json.dumps(header).encode("utf-8")
+    sock.sendall(_LEN.pack(len(body)))
+    sock.sendall(body)
+    if payload:
+        sock.sendall(payload)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    chunks = []
+    remaining = n
+    while remaining > 0:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError("connection closed mid-frame")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _recv_header(sock: socket.socket) -> dict:
+    (length,) = _LEN.unpack(_recv_exact(sock, 4))
+    header = json.loads(_recv_exact(sock, length).decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"expected a JSON object, got {header!r}")
+    return header
+
+
+# ------------------------------------------------------------------ server (app.py)
+class Server:
+    """A bound, listening socket plus its accept-loop thread. `port` is the real bound
+    port -- read it back after `serve(..., port=0)` for an OS-assigned one, which is what
+    tests want; the running app always passes a fixed port."""
+
+    def __init__(self, sock: socket.socket, thread: threading.Thread) -> None:
+        self._sock = sock
+        self.thread = thread
+        self.port = sock.getsockname()[1]
+
+    def close(self) -> None:
+        """Stop accepting; unblocks the accept loop, which then exits on its own."""
+        self._sock.close()
+
+
+def serve(engine_call: EngineCall, host: str, port: int) -> Server:
+    """Bind, listen, and start the accept loop on a daemon thread.
+
+    Raises `OSError` synchronously (bind/listen happen before the thread starts) so the
+    caller can decide whether that is fatal -- for the main app it is not, see
+    `app.py`'s `App.run()`.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # No SO_REUSEADDR: on Windows it does not mean what it means on POSIX -- it can
+        # let a second process silently bind the same port a listener is already using,
+        # instead of raising. That would defeat the one thing app.py actually wants from
+        # a bind failure here: a clear, loud "something's already on this port."
+        sock.bind((host, port))
+        sock.listen(_BACKLOG)
+    except OSError:
+        sock.close()
+        raise
+    thread = threading.Thread(target=_accept_loop, args=(sock, engine_call),
+                              name="review-ipc", daemon=True)
+    thread.start()
+    return Server(sock, thread)
+
+
+def _accept_loop(sock: socket.socket, engine_call: EngineCall) -> None:
+    log.info("review-ipc: listening on %s", sock.getsockname())
+    while True:
+        try:
+            conn, _addr = sock.accept()
+        except OSError:
+            log.info("review-ipc: listening socket closed")
+            return
+        try:
+            _handle_one(conn, engine_call)
+        except Exception:  # noqa: BLE001 -- one bad request must not kill the server
+            log.exception("review-ipc: request failed")
+        finally:
+            conn.close()
+
+
+def _handle_one(conn: socket.socket, engine_call: EngineCall) -> None:
+    header = _recv_header(conn)
+    n_samples = int(header["n_samples"])
+    audio = np.frombuffer(_recv_exact(conn, n_samples * 4), dtype="<f4").copy()
+    try:
+        result = engine_call(audio, header.get("overrides") or {})
+    except Exception as exc:  # noqa: BLE001 -- reported to the client, not raised here
+        log.exception("review-ipc: engine_call failed")
+        result = {"ok": False, "error": str(exc)}
+    _send(conn, result)
+
+
+# ------------------------------------------------------------------ client (review.py)
+def try_transcribe(
+    audio: "np.ndarray", overrides: dict, *, host: str, port: int, timeout: float,
+) -> dict | None:
+    """Ask a running instance's already-loaded model to decode `audio`.
+
+    None on any failure to reach or use it -- not running, connection refused, timed
+    out, a malformed reply -- so the caller's fallback is a plain `if result is None`.
+    Never raises: every failure mode here is "no shared engine available", not an error
+    worth surfacing on its own.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            header = {"overrides": overrides, "n_samples": len(audio)}
+            _send(sock, header, np.asarray(audio, dtype="<f4").tobytes())
+            response = _recv_header(sock)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log.info("review-ipc: no shared engine available (%s)", exc)
+        return None
+    if not response.get("ok"):
+        log.info("review-ipc: shared engine declined: %s", response.get("error"))
+        return None
+    return response

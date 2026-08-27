@@ -1,20 +1,61 @@
-"""The dataset review window (`ptt review`): browse `dataset/`, replay audio, correct a
-transcription, tweak `HOTWORDS` and re-transcribe on the spot to see whether it helped.
+"""The dataset review window (`ptt review`): browse `dataset/`, replay audio, compare
+what different settings made of the same recording, and re-decode it until the text is
+right.
+
+**It is a repair bench first and a review table second.** Browsing the archive was the
+original job (BACKLOG.md item 6), but the thing it is actually used for is the ten
+minutes after a dictation came out wrong: rather than retyping a mangled paragraph by
+hand, pick the recording, change a setting or two -- or a named preset -- press Run, and
+see whether the second or third attempt is good enough to keep. Every attempt is appended
+to `dataset/<stem>.json`, so nothing has to be remembered and nothing is lost by trying
+again.
+
+**The diff is what makes that fast.** Two decodes of a 300-word dictation usually differ
+in a handful of tokens, and reading two paragraphs to find them does not work. The A and
+B columns in the runs table pick any two attempts; `textdiff.py` colours what was removed
+red, what was added green, and what both agree on grey. Punctuation is diffed as its own
+token, deliberately -- the failure this project keeps chasing is a transcript that loses
+its punctuation, and that has to show up as a few red marks rather than as a wall of
+changed words.
+
+**Running here never changes settings.json.** The settings panel builds a per-call
+`overrides=` dict for `asr.Engine.transcribe` (see `asr.OVERRIDABLE`), which lives for
+exactly one decode. An experiment must not silently repoint the live dictation the
+background instance is doing at the same time; the Settings window is where a preference
+is made permanent. The presets in the combo are `pushtotalk/presets.py`'s -- the same
+definitions `tools/sweep.py` uses, so a result found here and a sweep arm mean the same
+thing.
+
+**This is a GUI front end over the archive, not a second source of truth.**
+`archive.list_entries`/`archive.verdict` classify what is on disk;
+`archive.confirm_correct`/`archive.write_correction` are the only two ways a correction
+gets written, and `cli.py`'s `ptt fix` uses the same two functions. Running a decode never
+records a correction by itself -- "Save correction" and "Mark correct as-is" are separate,
+explicit actions, so a comparison can never be mistaken for a verdict.
 
 **Its own window, not a third tab on `micui.py`'s chooser.** Browsing 386-and-growing
-recordings, playing audio and comparing a re-run is a different task from a quick
+recordings, playing audio and comparing re-runs is a different task from a quick
 microphone or ASR-settings tweak, and the chooser's size and "opened for a few seconds"
-feel do not fit a list that only grows. So this is a second, independent Dear PyGui
-window, run standalone via `ptt review` -- its own process, no dependency on a running
-background instance, exactly like `ptt mic` today.
+feel do not fit a list that only grows. Run standalone via `ptt review` -- its own
+process, no dependency on a running background instance, exactly like `ptt mic`.
 
-**This is a GUI front end over BACKLOG.md item 6's `.fixed.txt` scheme, not a second
-source of truth.** `archive.list_entries`/`archive.verdict` classify what is on disk;
-`archive.confirm_correct`/`archive.write_correction` are the only two ways a `.fixed.txt`
-gets written, and `cli.py`'s `ptt fix` uses the same two functions. Re-running a
-recording with edited hotwords never writes `.fixed.txt` by itself -- "Save correction"
-and "Mark correct as-is" are separate, explicit actions, so a comparison never gets
-mistaken for a verdict.
+**Run can decode from two different files for the same recording, and that is a different
+axis from the `audio_source` override.** `asr.OVERRIDABLE`'s own `audio_source` (mp3/raw
+*preprocessing*, whether `Engine.transcribe()` round-trips its input through mp3 one more
+time) is forced to `"raw"` here regardless of the panel, for the reason in
+`overrides_from_fields`'s own comment -- this window's input is already once-lossy, so the
+project-wide `"mp3"` default would silently apply a second lossy pass. What *this* section
+is about is a different question: *which file* supplies those input bytes in the first
+place. Every recording has an archived mp3 (`entry.mp3`, `_audio_for_selected`); a few
+recent ones also still have their true lossless capture in the raw-capture ring
+(`cfg.RAW_CAPTURE_DIR`, pruned to `raw_capture_keep` files -- see CLAUDE.md's "audio_source
+/ raw_capture_keep" and BACKLOG item 21, the investigation this exists to make
+interactive). The "decode from the raw capture instead" checkbox is hidden entirely when
+there is none for the selected stem, resets to unticked on every new selection, and its
+choice is recorded on the resulting decode as `capture_source`
+(`archive.VALID_CAPTURE_SOURCES`) so it stays visible later in the runs table and the pane
+combo (`decode_label`'s trailing `[raw]`) -- not folded into `settings`, which must stay
+exactly `Engine.effective_options()`'s own output. See `_run_audio_source`.
 
 Threading, DPI, font and context-lifetime conventions are copied from `micui.py`,
 because they were measured there, not because reinventing them here would meet a
@@ -25,28 +66,52 @@ Cyrillic archive text needs Segoe UI loaded explicitly; the DPI scale must be re
 `winapi.set_dpi_aware()`, not before. See micui.py's module docstring for the actual
 measurements -- they are not repeated here.
 
-Re-running a recording constructs `asr.Engine()` -- the same CUDA + model load `ptt
-doctor` pays for -- but only the first time "Re-run" is clicked in a session, and only
-then: opening the window, browsing and playing audio touch none of it.
+Running a decode constructs `asr.Engine()` -- the same CUDA + model load `ptt doctor`
+pays for -- but only the first time "Run" is clicked in a session, and only then: opening
+the window, browsing, comparing and playing audio touch none of it. **And, since
+2026-08-26, only when there is no running PushToTalk instance to borrow the model from
+instead.** The "use the running PushToTalk's model when available" checkbox (on by
+default) makes Run try `reviewipc.try_transcribe()` first -- a loopback socket into the
+main app's own already-loaded `Engine`, decoded on its worker thread so it is serialised
+against live dictation rather than racing it (see `reviewipc.py` and `app.py`'s
+`App._handle_review_decode`). This is try-then-fall-back, never a requirement: standalone
+`ptt review` with no PushToTalk running degrades to exactly the local-load path above, so
+the "no dependency on a running background instance" invariant two paragraphs up still
+holds.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
+import statistics
 import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
 
 from . import archive
+from . import asr
 from . import config as cfg
+from . import presets
+from . import reviewipc
 from . import settings
 from . import text as texttools
+from . import textdiff
 from . import winapi as W
 
 log = logging.getLogger(__name__)
+
+# The viewport title -- fixed, and imported by app.py's App._foreground_review_window()
+# so a second "Review dataset" tray click can find this window by title and bring it
+# forward instead of spawning a second `ptt review` process. One source of truth rather
+# than the same literal string in both files.
+WINDOW_TITLE = "PushToTalk - review"
 
 # One window at a time, same reasoning as micui.py: a second Dear PyGui context in one
 # process does not recover.
@@ -56,10 +121,100 @@ _close_requested = threading.Event()
 _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
 _SELECTED_LABEL = "review_selected_label"
-_TEXT_FIELD = "review_text_field"
-_HOTWORDS_FIELD = "review_hotwords_field"
-_RERUN_OUTPUT = "review_rerun_output"
+_RUNS_HOST = "review_runs_host"
+_DIFF_SUMMARY = "review_diff_summary"
 _STATUS = "review_status"
+_PROGRESS = "review_progress"
+
+# The two comparison panes. Each is a child window holding a group for the coloured diff
+# and one multiline input for the editable text -- both created once at build time, shown
+# one at a time. The input is *not* recreated per render on purpose: redrawing the widget
+# somebody is typing into loses the caret and, on a multiline input, the scroll position.
+_L_SOURCE = "review_left_source"
+_R_SOURCE = "review_right_source"
+_L_HOST = "review_left_host"
+_R_HOST = "review_right_host"
+_L_DIFF = "review_left_diff"
+_R_DIFF = "review_right_diff"
+_L_MINE = "review_left_mine"
+_R_MINE = "review_right_mine"
+
+# The two pane sources that are not a decode. Chosen as literal combo labels because a
+# combo's value *is* its label; `_pane_text` tells them apart from a decode label by
+# identity, and `decode_label` puts a "#" in front of every decode so the three can never
+# collide.
+MY_TEXT = "My text (editable)"
+REFERENCE = "Reference (saved)"
+
+# The settings panel. One tag per overridable option, plus the preset combo -- the values
+# are read straight back out of these in `_field_values()`, so the panel and the override
+# dict cannot drift apart the way two hand-maintained lists would.
+_F_PRESET = "review_f_preset"
+_F_LANGUAGE = "review_f_language"
+_F_MULTILINGUAL = "review_f_multilingual"
+_F_VAD = "review_f_vad_filter"
+_F_PAD = "review_f_speech_pad_ms"
+_F_CONDITION = "review_f_condition"
+_F_TEMPERATURE = "review_f_temperature"
+_F_BATCH_MODE = "review_f_batch_mode"
+_F_BATCH_ABOVE = "review_f_batch_above_sec"
+_F_BATCH_SIZE = "review_f_batch_size"
+_F_HOTWORDS = "review_f_hotwords"
+_F_PROMPT = "review_f_initial_prompt"
+
+# Widget tag <-> override key. Iterated in both directions (`_field_values`,
+# `_set_fields`), which is the whole reason it is one table rather than two functions
+# listing the same eleven names.
+FIELD_TAGS: dict[str, str] = {
+    "language": _F_LANGUAGE,
+    "multilingual": _F_MULTILINGUAL,
+    "vad_filter": _F_VAD,
+    "speech_pad_ms": _F_PAD,
+    "condition_on_previous_text": _F_CONDITION,
+    "temperature": _F_TEMPERATURE,
+    "batch_mode": _F_BATCH_MODE,
+    "batch_above_sec": _F_BATCH_ABOVE,
+    "batch_size": _F_BATCH_SIZE,
+    "hotwords": _F_HOTWORDS,
+    "initial_prompt": _F_PROMPT,
+}
+
+# The preset combo's "no preset, whatever is in the fields" entry. Not a preset name, and
+# never recorded as one -- see `_preset_for_record`.
+CUSTOM = "(custom)"
+
+# The "which bytes does Run decode" choice -- not one of FIELD_TAGS/asr.OVERRIDABLE (it
+# never reaches Engine.transcribe() as an override), and deliberately not called "audio
+# source" anywhere in the UI text: that name is already taken by asr.OVERRIDABLE's own
+# mp3/raw preprocessing knob, which this panel forces to "raw" regardless (see
+# overrides_from_fields) and does not expose as a field at all. This is a different
+# question -- which file on disk supplies the samples Run hands to Engine.transcribe() in
+# the first place -- so the checkbox is labelled around "raw capture" instead of "audio
+# source" to keep the two apart on screen. See archive.VALID_CAPTURE_SOURCES.
+_RUN_USE_RAW = "review_run_use_raw_capture"
+_RUN_RAW_HINT = "review_run_raw_hint"
+
+# "Use the running PushToTalk's already-loaded model instead of loading a second copy"
+# (reviewipc.py). Default on: reviewing and dictating at the same time is not a real
+# workflow (CLAUDE.md), so there is nothing to protect by defaulting it off, and the
+# whole point is to save the load every time this window is reopened standalone.
+# Try-then-fall-back either way -- unticking it, or no instance being reachable, both
+# just mean "load a local model", the only thing this window has ever done before.
+_RUN_USE_SHARED = "review_run_use_shared_engine"
+
+_DIFF_COLORS = {
+    textdiff.SAME: (150, 150, 150),
+    textdiff.DEL: (225, 105, 105),
+    textdiff.INS: (110, 200, 120),
+}
+
+# Fallback when the diff pane has not been laid out yet (before the first frame, and in
+# every test) -- `_pane_width_chars` measures the real width when it can.
+_DIFF_FALLBACK_CHARS = 150
+# Segoe UI 16 px averages a shade under 8 px per character on this machine across mixed
+# Russian and Latin text. Only used to turn a pixel width into a wrap column, where being
+# a character or two conservative costs nothing.
+_DIFF_PX_PER_CHAR = 7.8
 
 
 def is_open() -> bool:
@@ -119,16 +274,16 @@ def flag_text(entry: archive.Entry, text: str) -> str:
 
 
 def duration_text(entry: archive.Entry) -> str:
-    """The Duration column: recording length from `<stem>.meta.json`, or an em dash for
-    an entry archived before `store()` grew that sidecar."""
+    """The Duration column: recording length from the record, or an em dash for an entry
+    archived before `store()` recorded one."""
     meta = archive.read_meta(entry)
     duration = meta.get("duration_s") if meta else None
     return f"{duration:.1f}s" if duration is not None else "—"
 
 
 def asr_text(entry: archive.Entry) -> str:
-    """The ASR column: real decode time from `<stem>.meta.json`, or an em dash when
-    there is none recorded."""
+    """The ASR column: real decode time from the record, or an em dash when there is
+    none recorded."""
     meta = archive.read_meta(entry)
     asr_ms = meta.get("asr_ms") if meta else None
     return f"{asr_ms / 1000:.2f}s" if asr_ms is not None else "—"
@@ -139,11 +294,332 @@ def rating_text(entry: archive.Entry) -> str:
     return archive.read_rating(entry) or "—"
 
 
+def ms_text(asr_ms) -> str:
+    """The runs table's ASR column. An em dash rather than 0 for a decode with no timing:
+    every migrated historical decode has none, and that is "not recorded", not "fast"."""
+    return f"{asr_ms / 1000:.2f}s" if isinstance(asr_ms, (int, float)) else "—"
+
+
+def when_text(decode: dict) -> str:
+    """The runs table's When column. `at` is an ISO timestamp written by whoever produced
+    the decode; anything unparseable is shown as-is rather than hidden, because a decode
+    with a strange stamp is still a decode."""
+    raw = decode.get("at")
+    if not isinstance(raw, str):
+        return "—"
+    return raw[:19].replace("T", " ")
+
+
+def decode_label(index: int, decode: dict) -> str:
+    """One decode as a combo entry: `#3  2026-08-25 10:14  sweep pad600 [raw]`.
+
+    The leading `#` is load-bearing -- it is what keeps a decode label from ever colliding
+    with `MY_TEXT` or `REFERENCE`, which share the same combo. The number matches the `#`
+    column of the decodes table, so the two read as one list.
+
+    `[raw]` only appears for a decode explicitly recorded as having come from the raw
+    capture ring rather than the archived mp3 -- the common case (mp3, or unknown/not
+    applicable) adds nothing, the same "only the exception is worth a token" rule
+    `preset` already follows here.
+    """
+    parts = [f"#{index + 1}", when_text(decode), str(decode.get("source") or "?")]
+    preset = decode.get("preset")
+    if preset:
+        parts.append(str(preset))
+    if decode.get("capture_source") == "raw_capture":
+        parts.append("[raw]")
+    return "  ".join(parts)
+
+
+def capture_source_text(decode: dict) -> str:
+    """The runs table's Capture column: "raw" for a decode explicitly recorded as coming
+    from the raw-capture ring, "mp3" for one explicitly recorded as the archived mp3, an
+    em dash for anything that predates this or does not apply (a live dictation is never
+    read back from either file). Named "Capture" rather than "Audio" specifically to keep
+    it visually apart from the Settings column's own `audio_source` -- see
+    `_populate_runs`'s exclusion of that key and the static text above the runs table."""
+    value = decode.get("capture_source")
+    if value == "raw_capture":
+        return "raw"
+    if value == "archived_mp3":
+        return "mp3"
+    return "—"
+
+
+def pane_options(decodes: list[dict]) -> list[str]:
+    """Everything either pane can be pointed at, newest decode last.
+
+    `MY_TEXT` and `REFERENCE` come first because they are the fixed entries: their labels
+    do not move when a Run appends a decode, so the combo does not reshuffle underneath a
+    selection that is still valid.
+    """
+    return [MY_TEXT, REFERENCE,
+            *(decode_label(i, d) for i, d in enumerate(decodes))]
+
+
+def default_panes(decodes: list[dict]) -> tuple[str, str]:
+    """Left on the live decode, right on the newest attempt -- "what came out when I
+    dictated it" against "what I last tried", on screen without a click. With nothing
+    decoded at all both fall back to the editable box, which is still something to type
+    into rather than an empty window."""
+    if not decodes:
+        return MY_TEXT, MY_TEXT
+    options = pane_options(decodes)
+    live = next((i for i, d in enumerate(decodes) if d.get("source") == "live"), 0)
+    return decode_label(live, decodes[live]), options[-1]
+
+
+def progress_overlay(phase: str, elapsed: float, fraction: float | None) -> str:
+    """The text drawn inside the Run progress bar.
+
+    A percentage only when there is a real estimate behind it; otherwise the elapsed
+    seconds, which is honest about knowing nothing and still visibly moving. Same
+    distinction `app.py`'s OSD ticker makes for the same reason.
+    """
+    if fraction is None:
+        return f"{phase} ... {elapsed:.1f}s"
+    return f"{phase} ... {fraction * 100:.0f}%"
+
+
+def indeterminate(elapsed: float, period: float = 1.5) -> float:
+    """A bar position for when there is nothing to estimate from: a sawtooth, so the bar
+    is visibly alive during a model load rather than sitting at zero looking hung."""
+    return (elapsed % period) / period
+
+
+def varying_keys(settings_list: list) -> list[str]:
+    """The setting names that are not the same across every one of `settings_list`.
+
+    The runs table has one column for "what was different about this decode", and
+    printing all fourteen effective options in it would be unreadable and, worse, mostly
+    identical between rows. So only the ones that actually vary *within this recording*
+    are shown -- which is exactly the question being asked when two rows are compared.
+
+    Entries that are None (a migrated historical decode, settings genuinely unknown) take
+    no part: they cannot make a key vary, and treating them as one more distinct value
+    would mark every key as varying the moment a single legacy decode is on file.
+    """
+    known = [s for s in settings_list if isinstance(s, dict)]
+    if len(known) < 2:
+        return []
+    missing = "\x00missing"
+    out = []
+    for key in sorted({k for s in known for k in s}):
+        values = {json.dumps(s.get(key, missing), sort_keys=True, default=str)
+                  for s in known}
+        if len(values) > 1:
+            out.append(key)
+    return out
+
+
+def _short_value(value) -> str:
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(f"{v:g}" if isinstance(v, (int, float)) else str(v)
+                              for v in value) + "]"
+    if isinstance(value, str):
+        return '"' + (value if len(value) <= 20 else value[:17] + "...") + '"'
+    return str(value)
+
+
+def settings_summary(settings_dict, keys: list[str]) -> str:
+    """The runs table's Settings cell: one `key=value` per varying key.
+
+    "unknown" rather than an em dash when the decode has no settings at all -- the two
+    mean different things, and the distinction is the reason the record stores settings
+    in the first place (CLAUDE.md, "Archiving": a migrated entry's settings are genuinely
+    unknown and must not be guessed).
+    """
+    if not isinstance(settings_dict, dict):
+        return "unknown"
+    if not keys:
+        return "—"
+    return "  ".join(f"{key}={_short_value(settings_dict.get(key))}" for key in keys)
+
+
+def format_temperature(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        value = [value]
+    return ", ".join(f"{float(v):g}" for v in value)
+
+
+def parse_temperature(raw: str) -> list[float]:
+    """faster-whisper's temperature fallback ladder, as typed into one text box.
+
+    A list rather than a single number because that is what the option *is*: the values a
+    failed segment is retried at, and shortening that ladder is one of the two mechanisms
+    implicated in the tail-degeneration bugs (see `presets.py`'s `temp0`).
+    """
+    parts = [p for p in re.split(r"[,\s]+", (raw or "").strip()) if p]
+    if not parts:
+        raise ValueError("temperature must not be empty -- try 0 for no fallback")
+    try:
+        return [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"temperature: {raw!r} is not a list of numbers") from None
+
+
+def default_field_values() -> dict:
+    """What the settings panel shows before anything is chosen: the options that would be
+    in force for a real dictation right now, so pressing Run with nothing touched
+    reproduces the live pipeline rather than some other baseline."""
+    hotwords, _ = settings.effective_hotwords()
+    speech_pad_ms, _ = settings.effective_speech_pad_ms()
+    batch_mode, _ = settings.effective_batch_mode()
+    batch_above_sec, _ = settings.effective_batch_above_sec()
+    batch_size, _ = settings.effective_batch_size()
+    return {
+        "language": cfg.LANGUAGE,
+        "multilingual": True,
+        "vad_filter": True,
+        "speech_pad_ms": int(speech_pad_ms),
+        "condition_on_previous_text": asr.LIBRARY_DEFAULTS["condition_on_previous_text"],
+        "temperature": format_temperature(asr.LIBRARY_DEFAULTS["temperature"]),
+        "batch_mode": batch_mode,
+        "batch_above_sec": int(batch_above_sec),
+        "batch_size": int(batch_size),
+        "hotwords": hotwords,
+        "initial_prompt": "",
+    }
+
+
+def preset_field_values(name: str) -> dict:
+    """The panel as a named preset would set it: the live defaults, then that preset's
+    overrides on top.
+
+    Reset-then-apply, not apply-on-top-of-whatever-is-there: `baseline` states no
+    `initial_prompt`, so selecting it after `prompt` has to *clear* the prompt box, or the
+    arm being run is neither of the two.
+    """
+    values = default_field_values()
+    for key, value in presets.preset_overrides(name).items():
+        values[key] = format_temperature(value) if key == "temperature" else value
+    return values
+
+
+def overrides_from_fields(values: dict) -> dict:
+    """The panel's contents as an `asr.Engine.transcribe(overrides=...)` dict.
+
+    Raises ValueError with a message meant for the status line -- every one of these is a
+    typo in a text box, not a bug, and refusing with a reason beats decoding for a minute
+    under a silently coerced value.
+
+    An empty `initial_prompt` box is *not* an override: left alone, the prompt is derived
+    from whatever hotwords are in the box above it, which is the mechanism CLAUDE.md calls
+    the single most valuable setting ("initial_prompt built from HOTWORDS"). Overriding it
+    with "" would switch that off without saying so.
+    """
+    def whole(key: str, minimum: int) -> int:
+        try:
+            number = int(values.get(key))
+        except (TypeError, ValueError):
+            raise ValueError(f"{key}: {values.get(key)!r} is not a whole number") from None
+        if number < minimum:
+            raise ValueError(f"{key} must be at least {minimum}")
+        return number
+
+    batch_mode = values.get("batch_mode")
+    if batch_mode not in settings.VALID_BATCH_MODES:
+        raise ValueError("batch_mode must be one of "
+                         + ", ".join(settings.VALID_BATCH_MODES))
+    language = (values.get("language") or "").strip()
+    if not language:
+        raise ValueError("language must not be empty")
+
+    overrides = {
+        "language": language,
+        "multilingual": bool(values.get("multilingual")),
+        "vad_filter": bool(values.get("vad_filter")),
+        "speech_pad_ms": whole("speech_pad_ms", 0),
+        "condition_on_previous_text": bool(values.get("condition_on_previous_text")),
+        "temperature": parse_temperature(values.get("temperature")),
+        "batch_mode": batch_mode,
+        "batch_above_sec": whole("batch_above_sec", 0),
+        "batch_size": whole("batch_size", 1),
+        "hotwords": values.get("hotwords") or "",
+        # Forced, not read from the panel: `self._selected_audio` (what Run decodes) is
+        # already `archive.decode_mp3()` of the archived recording -- i.e. already
+        # once-lossy -- so taking the new "mp3" default (config.py's AUDIO_SOURCE, BACKLOG
+        # item 21) here would silently apply a second, redundant mp3 pass on top of
+        # already-degraded audio on every Run. "raw" means "decode exactly the bytes this
+        # window is handing you, don't re-encode them."
+        "audio_source": "raw",
+    }
+    prompt = values.get("initial_prompt") or ""
+    if prompt.strip():
+        overrides["initial_prompt"] = prompt
+    return overrides
+
+
 def _load_rows(data_dir: Path) -> list[tuple[archive.Entry, str]]:
     """Every archived recording with its transcript. The transcript comes from
     `archive.entry_text`, not from `entry.txt`: a recording archived after the two-file
     change has no `.txt` at all, and a migrated one may have both."""
     return [(entry, archive.entry_text(entry)) for entry in archive.list_entries(data_dir)]
+
+
+@dataclass
+class _Run:
+    """One in-flight decode, shared between the render thread and the worker.
+
+    Deliberately plain fields rather than a queue or an event: the worker only ever
+    *writes* progress and results, the render thread only ever reads them, and a
+    half-written float shown for one frame of a progress bar is not a problem worth a lock
+    over -- unlike `done`, which is written last and is the one field ordering matters
+    for.
+
+    `on_start`/`on_progress` are handed to `Engine.transcribe`, which calls them from the
+    worker thread too. `on_start` narrows the estimate's denominator from the recording's
+    raw length down to what VAD says is actually speech, and `on_progress` replaces the
+    estimate with a real fraction once one exists -- both exactly as `app.py`'s OSD ticker
+    uses them, for the reasons in its docstring.
+    """
+
+    stem: str
+    overrides: dict
+    preset: str | None
+    audio: "np.ndarray"
+    speech_seconds: float
+    rtf: float | None
+    # Which file on disk `audio` came from -- one of archive.VALID_CAPTURE_SOURCES, or
+    # None if that is not being recorded for this run (kept optional rather than required
+    # so a future caller of _Run does not have to know about the raw-capture ring at all).
+    capture_source: str | None = None
+    phase: str = "Starting"
+    started: float = field(default_factory=time.monotonic)
+    # False until the decode itself begins. The estimate below is calibrated against
+    # decode time and says nothing at all about how long loading a 3 GB model takes -- it
+    # was seen walking to 99% during a cold load, which is exactly the lie a progress bar
+    # must not tell. The load gets the elapsed-time overlay and the sawtooth instead.
+    decoding: bool = False
+    segment_fraction: float | None = None
+    done: bool = False
+    error: BaseException | None = None
+    text: str | None = None
+    asr_ms: float | None = None
+
+    # Short of 100% so the bar never claims to finish before the decode does -- the same
+    # number and the same reasoning as `app.py._ProgressTicker._ESTIMATE_CAP`.
+    _CAP = 0.99
+
+    def on_start(self, _duration: float, duration_after_vad: float) -> None:
+        if duration_after_vad > 0:
+            self.speech_seconds = duration_after_vad
+
+    def on_progress(self, fraction: float) -> None:
+        self.segment_fraction = fraction
+
+    def fraction(self, elapsed: float) -> float | None:
+        """Best available completion, or None when there is nothing to go on and the bar
+        should fall back to showing elapsed time."""
+        if not self.decoding:
+            return None
+        estimate = None
+        if self.rtf and self.rtf > 0 and self.speech_seconds > 0:
+            estimate = min(elapsed / (self.speech_seconds * self.rtf), self._CAP)
+        candidates = [f for f in (self.segment_fraction, estimate) if f is not None]
+        return max(candidates) if candidates else None
 
 
 # ------------------------------------------------------------------ lifecycle
@@ -169,10 +645,31 @@ class _Review:
         self._query = ""
         self._selected: archive.Entry | None = None
         self._selected_audio: np.ndarray | None = None
-        self._engine = None  # asr.Engine, constructed lazily on first "Re-run"
+        # Whether the selected recording still has a file in the raw-capture ring -- see
+        # _refresh_raw_capture_option. Most stems have none (raw_capture_keep defaults to
+        # a small ring), so this is False far more often than True.
+        self._raw_capture_available = False
+        # The selected recording's decodes, flattened out of its record (see
+        # archive.iter_decodes) -- the rows of the runs table, and what A/B index into.
+        self._decodes: list[dict] = []
+        # What the two panes are pointed at (a `pane_options` label each), and the live
+        # editable buffer `MY_TEXT` shows. `_my_text` is state rather than "whatever is in
+        # the widget" because the same text is shown by two widgets, one per pane, and
+        # only ever one of them at a time.
+        self._left = MY_TEXT
+        self._right = MY_TEXT
+        self._my_text = ""
+        self._engine = None  # asr.Engine, constructed lazily on the first Run
+        # An in-flight Run. The decode happens off the render thread so the window keeps
+        # painting a progress bar; `_run` is the only thing the two threads share, and the
+        # worker never touches Dear PyGui. See `_run_worker`/`_poll_run`.
+        self._run: _Run | None = None
+        self._run_thread: threading.Thread | None = None
+        self._rtf_samples: list[float] | None = None
         # Filled in by run(), after the process is DPI aware -- see micui.py for why.
         self._scale = 1.0
         self._dpg = None
+        self._tight = None  # theme: zero item spacing, for the diff's coloured runs
 
     # ------------------------------------------------------------------ lifecycle
     def run(self) -> None:
@@ -186,70 +683,13 @@ class _Review:
             self._reload()
             self._build()
             while dpg.is_dearpygui_running() and not _close_requested.is_set():
+                self._poll_run()
                 dpg.render_dearpygui_frame()
         finally:
             sd.stop()
             dpg.destroy_context()
             self._dpg = None
             log.info("review window closed")
-
-    def _build(self) -> None:
-        dpg = self._dpg
-        icon = cfg.ICON_IDLE if Path(cfg.ICON_IDLE).is_file() else ""
-        dpg.create_viewport(
-            title="PushToTalk - review",
-            # Widened from 1000 when the table grew from one label per row to eight
-            # columns (Date/Preview/Verdict/Rating/Chars/Duration/ASR/Flag) -- at 1000 the
-            # new columns ran past the right edge of the window on first open.
-            width=int(1280 * self._scale), height=int(760 * self._scale),
-            min_width=900, min_height=520, small_icon=icon, large_icon=icon,
-        )
-        dpg.setup_dearpygui()
-        self._load_font()
-        with dpg.window(tag="review_main"):
-            with dpg.group(horizontal=True):
-                dpg.add_text("Search")
-                dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
-                                   callback=self._on_search_changed)
-                dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
-                dpg.add_button(label="Close", callback=self._on_close_clicked)
-            dpg.add_spacer(height=6)
-            with dpg.child_window(tag=_TABLE_HOST, height=int(260 * self._scale)):
-                pass
-            dpg.add_spacer(height=8)
-            dpg.add_separator()
-            dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
-            dpg.add_input_text(tag=_TEXT_FIELD, multiline=True, width=-1,
-                               height=int(120 * self._scale))
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Save correction",
-                               callback=self._on_save_correction_clicked)
-                dpg.add_button(label="Mark correct as-is",
-                               callback=self._on_mark_correct_clicked)
-                dpg.add_button(label="Play", callback=self._on_play_clicked)
-                dpg.add_button(label="Stop", callback=self._on_stop_clicked)
-            dpg.add_spacer(height=8)
-            dpg.add_separator()
-            dpg.add_text(
-                "HOTWORDS (this machine) -- edit and re-run to compare against the "
-                "archived text above",
-                color=(150, 150, 150), wrap=int(900 * self._scale),
-            )
-            dpg.add_input_text(tag=_HOTWORDS_FIELD, width=-1)
-            dpg.add_button(label="Re-run with these hotwords",
-                           callback=self._on_rerun_clicked)
-            dpg.add_text("", tag=_RERUN_OUTPUT, wrap=int(900 * self._scale))
-            dpg.add_text("", tag=_STATUS, color=(150, 150, 150),
-                         wrap=int(900 * self._scale))
-
-        with dpg.handler_registry():
-            dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_close_clicked)
-
-        dpg.set_primary_window("review_main", True)
-        dpg.show_viewport()
-        hotwords, _source = settings.effective_hotwords()
-        dpg.set_value(_HOTWORDS_FIELD, hotwords)
-        self._populate_table()
 
     def _load_font(self) -> None:
         """Segoe UI, or the built-in ASCII-only font and a note in the log -- same trap
@@ -263,6 +703,178 @@ class _Review:
         with dpg.font_registry():
             font = dpg.add_font(str(path), int(16 * self._scale))
         dpg.bind_font(font)
+
+    def _build(self) -> None:
+        dpg = self._dpg
+        icon = cfg.ICON_IDLE if Path(cfg.ICON_IDLE).is_file() else ""
+        dpg.create_viewport(
+            title=WINDOW_TITLE,
+            # Taller than the 760 the table-only window needed: the runs table, the diff
+            # pane and the settings panel all sit below the recordings list now. The
+            # primary window scrolls, so a shorter display loses nothing but the scroll.
+            width=int(1380 * self._scale), height=int(940 * self._scale),
+            min_width=900, min_height=520, small_icon=icon, large_icon=icon,
+        )
+        dpg.setup_dearpygui()
+        self._load_font()
+        with dpg.theme() as self._tight:
+            with dpg.theme_component(dpg.mvAll):
+                # The diff draws one add_text per coloured run, and the spacing between
+                # them has to be zero or every colour change opens a gap in the middle of
+                # a sentence. The gap between *tokens* is a real space inside the string
+                # (see textdiff.tokenize), not layout.
+                dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 0, 0)
+
+        with dpg.window(tag="review_main"):
+            with dpg.group(horizontal=True):
+                dpg.add_text("Search")
+                dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
+                                   callback=self._on_search_changed)
+                dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
+                dpg.add_button(label="Close", callback=self._on_close_clicked)
+            dpg.add_spacer(height=6)
+            with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
+                pass
+
+            dpg.add_spacer(height=6)
+            dpg.add_separator()
+            with dpg.group(horizontal=True):
+                dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
+                dpg.add_button(label="Play", callback=self._on_play_clicked)
+                dpg.add_button(label="Stop", callback=self._on_stop_clicked)
+            dpg.add_text("Decodes -- tick A and B to compare any two",
+                         color=(150, 150, 150))
+            dpg.add_text(
+                "Capture = which file this decode read (archived mp3 vs the raw-capture "
+                "ring) -- separate from the Settings column's audio_source, which review "
+                "always forces to \"raw\" preprocessing and so never appears there.",
+                color=(150, 150, 150), wrap=int(1100 * self._scale))
+            with dpg.child_window(tag=_RUNS_HOST, height=int(150 * self._scale)):
+                pass
+
+            dpg.add_spacer(height=4)
+            dpg.add_text("", tag=_DIFF_SUMMARY, color=(150, 150, 150))
+            self._build_panes()
+            with dpg.group(horizontal=True):
+                dpg.add_button(label="Save as Reference",
+                               callback=self._on_save_reference_clicked)
+                dpg.add_button(label="Mark correct as-is",
+                               callback=self._on_mark_correct_clicked)
+
+            dpg.add_spacer(height=4)
+            dpg.add_separator()
+            self._build_settings_panel()
+            dpg.add_text("", tag=_STATUS, color=(150, 150, 150),
+                         wrap=int(1100 * self._scale))
+
+        with dpg.handler_registry():
+            dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_close_clicked)
+
+        dpg.set_primary_window("review_main", True)
+        dpg.show_viewport()
+        self._set_fields(default_field_values())
+        self._populate_table()
+
+    def _build_panes(self) -> None:
+        """The two comparison panes, side by side, each with its own source combo.
+
+        A `dpg.table` rather than two child windows in a horizontal group: the table gives
+        each pane exactly half the window and keeps them that way when it is resized,
+        which a fixed pixel width would not, and lets the divider be dragged.
+
+        Both the coloured-diff group and the editable input are created here, once, and
+        shown one at a time -- see the tag block at the top of this file for why the input
+        is never recreated per render.
+        """
+        dpg = self._dpg
+        height = int(220 * self._scale)
+        with dpg.table(header_row=False, resizable=True,
+                       policy=dpg.mvTable_SizingStretchProp):
+            # An explicit, equal weight on both columns -- without one, DPG only settles
+            # on real proportional widths after the table's first layout pass, and the
+            # editable add_input_text(width=-1) inside can resolve to an oversized width
+            # on the very first frame: all the text on one long line with a horizontal
+            # scrollbar, which reads as "word-wrap is broken" when it is really a layout-
+            # timing gap.
+            dpg.add_table_column(init_width_or_weight=1)
+            dpg.add_table_column(init_width_or_weight=1)
+            with dpg.table_row():
+                for source_tag, host_tag, diff_tag, mine_tag, side in (
+                    (_L_SOURCE, _L_HOST, _L_DIFF, _L_MINE, "left"),
+                    (_R_SOURCE, _R_HOST, _R_DIFF, _R_MINE, "right"),
+                ):
+                    with dpg.group():
+                        with dpg.group(horizontal=True):
+                            dpg.add_combo(tag=source_tag, items=[MY_TEXT, REFERENCE],
+                                          default_value=MY_TEXT,
+                                          width=int(300 * self._scale),
+                                          callback=self._on_pane_source_changed,
+                                          user_data=side)
+                            dpg.add_button(label="Copy", callback=self._on_copy_clicked,
+                                           user_data=side)
+                            dpg.add_button(label="-> mine",
+                                           callback=self._on_use_as_mine_clicked,
+                                           user_data=side)
+                        with dpg.child_window(tag=host_tag, height=height):
+                            dpg.add_input_text(tag=mine_tag, multiline=True, width=-1,
+                                               height=height - int(16 * self._scale),
+                                               show=False,
+                                               callback=self._on_my_text_changed,
+                                               user_data=side)
+                            dpg.add_group(tag=diff_tag)
+
+    def _build_settings_panel(self) -> None:
+        """Every `asr.OVERRIDABLE` option, laid out in four rows.
+
+        Deliberately the whole set rather than the two or three that have been
+        interesting so far: the point of the window is to find out which one fixes a
+        given recording, and a knob that is not on screen cannot be tried.
+        """
+        dpg = self._dpg
+        scale = self._scale
+        with dpg.group(horizontal=True):
+            dpg.add_text("Preset")
+            dpg.add_combo(tag=_F_PRESET, items=[CUSTOM, *presets.NAMES],
+                          default_value=CUSTOM, width=int(160 * scale),
+                          callback=self._on_preset_changed)
+            dpg.add_button(label="Run", callback=self._on_run_clicked)
+            dpg.add_progress_bar(tag=_PROGRESS, width=int(260 * scale), overlay="",
+                                 show=False)
+            dpg.add_text("(decodes the selected recording and appends the result)",
+                         color=(150, 150, 150))
+        with dpg.group(horizontal=True):
+            dpg.add_checkbox(tag=_RUN_USE_SHARED,
+                             label="use the running PushToTalk's model when available",
+                             default_value=True)
+        with dpg.group(horizontal=True):
+            # Which file supplies the bytes Run hands to Engine.transcribe() -- the
+            # archived mp3 (default, always available) or this stem's raw-capture-ring
+            # file (lossless, only there when raw_capture_keep hasn't pruned it away yet).
+            # Hidden entirely rather than shown-disabled when there is none: see
+            # _select/_refresh_raw_capture_option and the module comment on _RUN_USE_RAW.
+            dpg.add_checkbox(tag=_RUN_USE_RAW, label="decode from the raw capture instead",
+                             show=False)
+            dpg.add_text("", tag=_RUN_RAW_HINT, color=(150, 150, 150), show=False)
+        with dpg.group(horizontal=True):
+            dpg.add_input_text(tag=_F_LANGUAGE, label="language", width=int(60 * scale))
+            dpg.add_checkbox(tag=_F_MULTILINGUAL, label="multilingual")
+            dpg.add_checkbox(tag=_F_VAD, label="vad_filter")
+            dpg.add_input_int(tag=_F_PAD, label="speech_pad_ms", step=50,
+                              width=int(120 * scale))
+        with dpg.group(horizontal=True):
+            dpg.add_checkbox(tag=_F_CONDITION, label="condition_on_previous_text")
+            dpg.add_input_text(tag=_F_TEMPERATURE, label="temperature",
+                               width=int(200 * scale))
+        with dpg.group(horizontal=True):
+            dpg.add_combo(tag=_F_BATCH_MODE, label="batch_mode",
+                          items=list(settings.VALID_BATCH_MODES), width=int(120 * scale))
+            dpg.add_input_int(tag=_F_BATCH_ABOVE, label="batch_above_sec", step=1,
+                              width=int(110 * scale))
+            dpg.add_input_int(tag=_F_BATCH_SIZE, label="batch_size", step=1,
+                              width=int(110 * scale))
+        dpg.add_input_text(tag=_F_HOTWORDS, label="hotwords", width=int(700 * scale))
+        dpg.add_input_text(tag=_F_PROMPT, label="initial_prompt", width=int(700 * scale),
+                           hint="empty = derived from hotwords")
 
     # ------------------------------------------------------------------ data
     def _reload(self) -> None:
@@ -283,18 +895,18 @@ class _Review:
                 self._select(index)
                 return
 
-    # ------------------------------------------------------------------ table
+    # ------------------------------------------------------------------ recordings table
     def _populate_table(self) -> None:
         """A real `dpg.table` (same shape as `micui.py`'s device table), not one
-        `add_selectable` per row -- Date/Preview/Verdict/Rating/Chars/Duration/ASR/Flag
-        is more than fits in one hand-formatted label string. The first column's
+        `add_selectable` per row -- Date/Preview/Verdict/Rating/Runs/Chars/Duration/ASR/
+        Flag is more than fits in one hand-formatted label string. The first column's
         selectable spans the whole row (`span_columns=True`, same as the device table),
         so clicking anywhere in a row still selects it."""
         dpg = self._dpg
         dpg.delete_item(_TABLE_HOST, children_only=True)
         if not self._visible:
             message = ("No recordings match." if self._rows
-                      else f"No recordings in {self._data_dir}.")
+                       else f"No recordings in {self._data_dir}.")
             dpg.add_text(message, parent=_TABLE_HOST, color=(150, 150, 150))
             return
         with dpg.table(parent=_TABLE_HOST, header_row=True, row_background=True,
@@ -306,6 +918,8 @@ class _Review:
                                  init_width_or_weight=int(90 * self._scale))
             dpg.add_table_column(label="Rating", width_fixed=True,
                                  init_width_or_weight=int(70 * self._scale))
+            dpg.add_table_column(label="Runs", width_fixed=True,
+                                 init_width_or_weight=int(50 * self._scale))
             dpg.add_table_column(label="Chars", width_fixed=True,
                                  init_width_or_weight=int(60 * self._scale))
             dpg.add_table_column(label="Duration", width_fixed=True,
@@ -324,6 +938,7 @@ class _Review:
                     dpg.add_text(preview_text(text))
                     dpg.add_text(archive.verdict(entry))
                     dpg.add_text(rating_text(entry))
+                    dpg.add_text(str(len(archive.iter_decodes(archive.entry_record(entry)))))
                     dpg.add_text(str(len(text)))
                     dpg.add_text(duration_text(entry))
                     dpg.add_text(asr_text(entry))
@@ -337,26 +952,240 @@ class _Review:
         dpg = self._dpg
         entry, text = self._visible[index]
         self._selected = entry
-        self._selected_audio = None  # decoded lazily by Play / Re-run
+        self._selected_audio = None  # decoded lazily by Play / Run
         dpg.set_value(_SELECTED_LABEL, f"{entry.stem}   ({archive.verdict(entry)})")
-        dpg.set_value(_TEXT_FIELD, text)
-        dpg.set_value(_RERUN_OUTPUT, "")
+        # The editable box starts from the recorded correction, or from the transcript if
+        # there is none: the common case is "this is nearly right, fix a word", not "type
+        # it out again".
+        self._my_text = archive.entry_correction(entry) or text
         dpg.set_value(_STATUS, "")
+        self._refresh_raw_capture_option()
+        self._load_decodes(reset_panes=True)
 
-    def _audio_for_selected(self) -> np.ndarray | None:
+    def _refresh_raw_capture_option(self) -> None:
+        """Show or hide the "decode from the raw capture instead" checkbox for whichever
+        recording is now selected, and reset it to unchecked -- a new selection must not
+        silently inherit "use the raw capture" from whatever the previous one had, since
+        most recordings do not have one at all and the checkbox would then be hidden while
+        still ticked underneath."""
+        dpg = self._dpg
+        self._raw_capture_available = self._selected is not None and (
+            archive.raw_capture_path_if_exists(
+                Path(cfg.RAW_CAPTURE_DIR), self._selected.stem) is not None
+        )
+        dpg.configure_item(_RUN_USE_RAW, show=self._raw_capture_available)
+        dpg.set_value(_RUN_USE_RAW, False)
+        dpg.configure_item(
+            _RUN_RAW_HINT, show=self._raw_capture_available,
+        )
+        dpg.set_value(
+            _RUN_RAW_HINT,
+            "still in the raw-capture ring for this recording" if self._raw_capture_available
+            else "",
+        )
+
+    # ------------------------------------------------------------------ runs table + diff
+    def _load_decodes(self, *, reset_panes: bool = False) -> None:
+        """Re-read the selected recording's decodes and repaint everything that depends
+        on them: the decodes table, both pane combos, and the comparison itself.
+
+        `reset_panes` on a new selection only. A Run must *not* reset them -- it points
+        the right pane at the decode it just produced and leaves the left one wherever the
+        comparison was being made from, which is the whole loop: keep the reference on the
+        left, keep trying on the right.
+        """
         if self._selected is None:
-            return None
-        if self._selected_audio is None:
-            try:
-                self._selected_audio = archive.decode_mp3(self._selected.mp3, cfg.SAMPLE_RATE)
-            except Exception as exc:  # noqa: BLE001 -- PyAV raises its own types
-                log.exception("decoding %s failed", self._selected.mp3)
-                self._status(f"could not decode {self._selected.mp3.name}: {exc}")
-                return None
-        return self._selected_audio
+            self._decodes = []
+        else:
+            # `legacy_record` for an entry that has never been migrated: it rebuilds the
+            # one live decode from the sidecars, read-only, so an un-migrated recording
+            # shows a row and can be compared against a fresh Run instead of appearing to
+            # have no decodes at all.
+            record = (archive.read_record(self._data_dir, self._selected.stem)
+                      or archive.legacy_record(self._data_dir, self._selected.stem))
+            self._decodes = archive.iter_decodes(record)
+        options = pane_options(self._decodes)
+        if reset_panes:
+            self._left, self._right = default_panes(self._decodes)
+        else:
+            # A decode label carries its index, so appending never invalidates an existing
+            # one -- but a pane pointed at a decode that is somehow gone must not be left
+            # naming a row that is not there.
+            self._left = self._left if self._left in options else MY_TEXT
+            self._right = self._right if self._right in options else MY_TEXT
+        self._populate_runs()
+        self._sync_pane_combos(options)
+        self._render_panes()
 
-    def _status(self, message: str) -> None:
-        self._dpg.set_value(_STATUS, message)
+    def _sync_pane_combos(self, options: list[str]) -> None:
+        for tag, value in ((_L_SOURCE, self._left), (_R_SOURCE, self._right)):
+            self._dpg.configure_item(tag, items=options)
+            self._dpg.set_value(tag, value)
+
+    def _populate_runs(self) -> None:
+        dpg = self._dpg
+        dpg.delete_item(_RUNS_HOST, children_only=True)
+        if not self._decodes:
+            dpg.add_text("No decodes recorded for this recording.",
+                         parent=_RUNS_HOST, color=(150, 150, 150))
+            return
+        # audio_source excluded on purpose: review.py's overrides_from_fields() always
+        # forces it to "raw" (it is not an editable field at all here), so its only way
+        # of "varying" is against the live decode's "mp3" -- noise in this column, and
+        # exactly the same word ("raw"/"mp3") the Capture column below uses for the
+        # unrelated question of which *file* supplied the bytes. See the static text
+        # above the runs table.
+        keys = [k for k in varying_keys([d.get("settings") for d in self._decodes])
+               if k != "audio_source"]
+        with dpg.table(parent=_RUNS_HOST, header_row=True, row_background=True,
+                       policy=dpg.mvTable_SizingStretchProp, resizable=True):
+            dpg.add_table_column(label="#", width_fixed=True,
+                                 init_width_or_weight=int(30 * self._scale))
+            dpg.add_table_column(label="When", width_fixed=True,
+                                 init_width_or_weight=int(145 * self._scale))
+            dpg.add_table_column(label="Source", width_fixed=True,
+                                 init_width_or_weight=int(60 * self._scale))
+            dpg.add_table_column(label="Preset", width_fixed=True,
+                                 init_width_or_weight=int(95 * self._scale))
+            dpg.add_table_column(label="Capture", width_fixed=True,
+                                 init_width_or_weight=int(60 * self._scale))
+            dpg.add_table_column(label="Settings that differ here")
+            dpg.add_table_column(label="ASR", width_fixed=True,
+                                 init_width_or_weight=int(60 * self._scale))
+            dpg.add_table_column(label="Chars", width_fixed=True,
+                                 init_width_or_weight=int(55 * self._scale))
+            for index, decode in enumerate(self._decodes):
+                with dpg.table_row():
+                    dpg.add_text(f"#{index + 1}")
+                    dpg.add_text(when_text(decode))
+                    dpg.add_text(str(decode.get("source") or "—"))
+                    dpg.add_text(str(decode.get("preset") or "—"))
+                    dpg.add_text(capture_source_text(decode))
+                    dpg.add_text(settings_summary(decode.get("settings"), keys))
+                    dpg.add_text(ms_text(decode.get("asr_ms")))
+                    dpg.add_text(str(len(decode.get("text") or "")))
+
+    # ------------------------------------------------------------------ the two panes
+    def _decode_index(self, label: str) -> int | None:
+        for index, decode in enumerate(self._decodes):
+            if decode_label(index, decode) == label:
+                return index
+        return None
+
+    def _pane_text(self, label: str) -> str:
+        """Whatever the pane pointed at `label` is showing, as plain text."""
+        if label == MY_TEXT:
+            return self._my_text.strip()
+        if label == REFERENCE:
+            if self._selected is None:
+                return ""
+            return (archive.entry_correction(self._selected) or "").strip()
+        index = self._decode_index(label)
+        return "" if index is None else (self._decodes[index].get("text") or "").strip()
+
+    @staticmethod
+    def _pane_tags(side: str) -> tuple[str, str, str]:
+        """(source combo, coloured-diff group, editable input) for one side."""
+        if side == "left":
+            return _L_SOURCE, _L_DIFF, _L_MINE
+        return _R_SOURCE, _R_DIFF, _R_MINE
+
+    def _pane_label(self, side: str) -> str:
+        return self._left if side == "left" else self._right
+
+    def _pane_width_chars(self, side: str) -> int:
+        """How many characters fit on one line of that pane.
+
+        Measured from the pane itself when Dear PyGui can answer, because the split is
+        resizable and a fixed column would either waste half the width or overflow it.
+        """
+        host = _L_HOST if side == "left" else _R_HOST
+        try:
+            width = self._dpg.get_item_rect_size(host)[0]
+        except Exception:  # noqa: BLE001 -- no layout yet, or the fake dpg in tests
+            return _DIFF_FALLBACK_CHARS
+        if not width:
+            return _DIFF_FALLBACK_CHARS
+        return max(20, int((width - 24 * self._scale) / (_DIFF_PX_PER_CHAR * self._scale)))
+
+    def _render_panes(self) -> None:
+        self._render_summary()
+        self._render_pane("left")
+        self._render_pane("right")
+
+    def _render_summary(self) -> None:
+        left, right = self._left, self._right
+        if left == right:
+            self._dpg.set_value(_DIFF_SUMMARY, f"{left}  --  both sides")
+            return
+        pieces = textdiff.word_diff(self._pane_text(left), self._pane_text(right))
+        self._dpg.set_value(
+            _DIFF_SUMMARY, f"{left}   ->   {right}      {textdiff.summary(pieces)}")
+
+    def _render_pane(self, side: str) -> None:
+        """Repaint one half of the split.
+
+        The editable source swaps the input in and the coloured group out; every other
+        source does the reverse. Which *half* of the diff a coloured pane draws depends on
+        what is opposite it: normally its own side (left keeps the deletions, right the
+        insertions), but when the other pane is the editable box -- which cannot be
+        coloured at all -- this one draws the whole inline diff, or the deletions would be
+        shown nowhere. See `textdiff.side`.
+        """
+        dpg = self._dpg
+        _source, diff_tag, mine_tag = self._pane_tags(side)
+        label = self._pane_label(side)
+        dpg.delete_item(diff_tag, children_only=True)
+        if label == MY_TEXT:
+            dpg.set_value(mine_tag, self._my_text)
+            dpg.show_item(mine_tag)
+            return
+        dpg.hide_item(mine_tag)
+        other = self._pane_label("right" if side == "left" else "left")
+        if other == label:
+            dpg.add_text(self._pane_text(label), parent=diff_tag,
+                         wrap=int(_DIFF_PX_PER_CHAR * self._pane_width_chars(side)))
+            return
+        pieces = textdiff.word_diff(self._pane_text(self._left),
+                                    self._pane_text(self._right))
+        half = "both" if other == MY_TEXT else side
+        width = self._pane_width_chars(side)
+        for line in textdiff.wrap(textdiff.side(pieces, half), width):
+            group = dpg.add_group(horizontal=True, parent=diff_tag)
+            if self._tight is not None:
+                dpg.bind_item_theme(group, self._tight)
+            for kind, chunk in line:
+                dpg.add_text(chunk, color=_DIFF_COLORS[kind], parent=group)
+
+    def _set_my_text(self, text: str) -> None:
+        """Point the editable buffer at `text` and get both copies of the widget and both
+        panes back in step -- the buffer is shown by one of two widgets and diffed against
+        by the other pane, so nothing may update just one of the three."""
+        self._my_text = text
+        for tag in (_L_MINE, _R_MINE):
+            self._dpg.set_value(tag, text)
+        self._render_panes()
+
+    # ------------------------------------------------------------------ settings panel
+    def _field_values(self) -> dict:
+        return {key: self._dpg.get_value(tag) for key, tag in FIELD_TAGS.items()}
+
+    def _set_fields(self, values: dict) -> None:
+        for key, tag in FIELD_TAGS.items():
+            self._dpg.set_value(tag, values[key])
+
+    def _preset_for_record(self) -> str | None:
+        """The preset name to record with this decode, or None.
+
+        Only when the fields still match that preset exactly. Selecting `pad600` and then
+        nudging `batch_size` produces something that is not `pad600`, and labelling it so
+        would poison every later comparison against a sweep arm of that name -- the exact
+        after-the-fact-reconstruction problem BACKLOG item 18 is about.
+        """
+        name = self._dpg.get_value(_F_PRESET)
+        if name not in presets.PRESETS:
+            return None
+        return name if self._field_values() == preset_field_values(name) else None
 
     # ------------------------------------------------------------------ callbacks
     def _on_search_changed(self, sender=None, app_data=None, user_data=None) -> None:
@@ -373,6 +1202,57 @@ class _Review:
     def _on_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._select(int(user_data))
 
+    def _on_preset_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        name = app_data or self._dpg.get_value(_F_PRESET)
+        if name in presets.PRESETS:
+            # The combo has already taken the new value when Dear PyGui calls this, but
+            # setting it again costs nothing and makes the callback correct when it is
+            # invoked directly (a test, or a future "apply this preset" button).
+            self._dpg.set_value(_F_PRESET, name)
+            self._set_fields(preset_field_values(name))
+            log.info("review: preset %r applied -- %s", name, preset_field_values(name))
+
+    def _on_pane_source_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        label = app_data if app_data is not None else self._dpg.get_value(
+            self._pane_tags(user_data)[0])
+        if user_data == "left":
+            self._left = label
+        else:
+            self._right = label
+        self._render_panes()
+
+    def _on_my_text_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Typing in the editable pane. Repaints the *other* pane only -- redrawing the
+        one being typed into would delete the widget mid-keystroke."""
+        self._my_text = app_data or ""
+        other = "right" if user_data == "left" else "left"
+        self._render_summary()
+        if self._pane_label(other) != MY_TEXT:
+            self._render_pane(other)
+
+    def _on_copy_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """That pane's text to the system clipboard. The coloured panes are `add_text`
+        items, which Dear PyGui does not let you select with the mouse, so without this
+        the only copyable pane would be the editable one."""
+        label = self._pane_label(user_data)
+        try:
+            self._dpg.set_clipboard_text(self._pane_text(label))
+        except Exception as exc:  # noqa: BLE001 -- surfaced in the window
+            self._status(f"could not copy: {exc}")
+            return
+        self._status(f"copied {label} to the clipboard")
+
+    def _on_use_as_mine_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Load that pane into the editable buffer -- the step between "attempt #4 is the
+        good one" and "save it": pull it in, fix the last word by hand, Save as
+        Reference."""
+        label = self._pane_label(user_data)
+        if label == MY_TEXT:
+            self._status("that pane already is my text")
+            return
+        self._set_my_text(self._pane_text(label))
+        self._status(f"copied {label} into my text")
+
     def _on_play_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         audio = self._audio_for_selected()
         if audio is None or audio.size == 0:
@@ -383,57 +1263,275 @@ class _Review:
     def _on_stop_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         sd.stop()
 
-    def _on_save_correction_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+    def _on_save_reference_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Record the editable buffer as this recording's reference text -- the record's
+        `correction`, the same field `ptt fix` and F2 write, which is what makes the
+        verdict "corrected" (or "confirmed", if it matches the transcript).
+
+        Saves `_my_text` rather than "whichever pane is on the right": a reference is
+        something a person decided on, and pointing a pane at a decode is not deciding.
+        Use "-> mine" to pull a decode in first.
+        """
         if self._selected is None:
             self._status("nothing selected")
             return
-        edited = self._dpg.get_value(_TEXT_FIELD)
-        fixed = archive.write_correction(self._selected, edited)
-        # _reload_keeping_selection() re-selects the row, and _select() clears the
-        # status text -- so the "saved" message has to be set *after* that, or it is
-        # overwritten before it is ever seen.
+        saved = archive.write_correction(self._selected, self._my_text)
+        # _reload_keeping_selection() re-selects the row, and _select() clears the status
+        # text -- so the "saved" message has to be set *after* that, or it is overwritten
+        # before it is ever seen.
         self._reload_keeping_selection()
-        self._status(f"saved {fixed.name}")
+        self._status(f"saved my text as the reference in {saved.name}")
 
     def _on_mark_correct_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         if self._selected is None:
             self._status("nothing selected")
             return
-        fixed = archive.confirm_correct(self._selected)
+        saved = archive.confirm_correct(self._selected)
         self._reload_keeping_selection()
-        self._status(f"saved {fixed.name}")
+        self._status(f"saved the transcript as the reference in {saved.name}")
 
-    def _on_rerun_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+    # ------------------------------------------------------------------ Run
+    def _on_run_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Start decoding the selected recording under whatever is in the settings panel.
+
+        Pressing Run twice with nothing changed is a *supported* thing to do, not a
+        mistake: it is the cheapest way to ask whether a difference came from the setting
+        or from the GPU. The second result is appended as another attempt under the same
+        settings, which the record stores without writing the settings out again (see
+        `archive.append_decode`).
+
+        Returns as soon as the worker is started -- the decode itself runs off the render
+        thread so the window keeps painting the progress bar. `_poll_run` picks the result
+        up; nothing here or in `_run_worker` touches Dear PyGui from the worker.
+        """
+        if self._run is not None:
+            self._status("a decode is already running")
+            return
         if self._selected is None:
             self._status("nothing selected")
             return
-        hotwords = (self._dpg.get_value(_HOTWORDS_FIELD) or "").strip()
-        if not hotwords:
-            self._status("hotwords must not be empty")
+        try:
+            overrides = overrides_from_fields(self._field_values())
+        except ValueError as exc:
+            self._status(str(exc))
             return
-        if not settings.set_asr_override(hotwords=hotwords):
-            self._status(f"could not save hotwords to {settings.path()}")
-            return
-        audio = self._audio_for_selected()
+        audio, capture_source = self._run_audio_source()
         if audio is None or audio.size == 0:
-            self._status("nothing to re-run")
+            self._status("nothing to decode")
             return
-        if self._engine is None:
-            self._status("loading the model (first re-run only) ...")
-            from . import asr
+        run = _Run(
+            stem=self._selected.stem,
+            overrides=overrides,
+            preset=self._preset_for_record(),
+            audio=audio,
+            speech_seconds=len(audio) / cfg.SAMPLE_RATE,
+            rtf=self._rtf(),
+            capture_source=capture_source,
+        )
+        self._run = run
+        self._run_thread = threading.Thread(target=self._run_worker, args=(run,),
+                                            daemon=True, name="review-run")
+        self._run_thread.start()
+        self._dpg.show_item(_PROGRESS)
+        self._status("")
+        self._poll_run()
 
-            self._engine = asr.Engine()
+    def _run_worker(self, run: "_Run") -> None:
+        """The decode, on its own thread. Never touches Dear PyGui -- every field it sets
+        is read back by `_poll_run` on the render thread.
+
+        Tries the running PushToTalk instance's already-loaded model first
+        (`reviewipc.py`, when the "use the running PushToTalk's model" checkbox is on)
+        -- skips loading a local `asr.Engine` entirely on success, which is the whole
+        point: no second copy of large-v3 in VRAM and no load wait every time this
+        window is reopened standalone. Falls back to the local engine, exactly as this
+        did before that existed, on any failure to reach or use a shared one: not
+        running, connection refused, timed out, or declined because its own model has
+        not finished loading yet.
+
+        Logged unconditionally, before the decode starts and again once it finishes --
+        the settings confusion this exists to end was previously only diagnosable by
+        re-reading the archive JSON by hand.
+        """
+        log.info("review: run for %s overrides=%s preset=%r capture_source=%r",
+                 run.stem, run.overrides, run.preset, run.capture_source)
+        try:
+            clean = raw = effective = asr_ms = None
+            if self._dpg.get_value(_RUN_USE_SHARED):
+                run.phase = "Transcribing (shared model)"
+                run.started = time.monotonic()
+                run.decoding = True
+                shared = reviewipc.try_transcribe(
+                    run.audio, run.overrides, host=cfg.REVIEW_IPC_HOST,
+                    port=cfg.REVIEW_IPC_PORT, timeout=cfg.REVIEW_IPC_TIMEOUT_SEC)
+                if shared is not None:
+                    log.info("review: decoded via the running instance's "
+                             "already-loaded model")
+                    clean, raw = shared["text"], shared.get("raw_text")
+                    effective, asr_ms = shared["effective_options"], shared["asr_ms"]
+                else:
+                    log.info("review: no running instance reachable, "
+                             "loading a local model instead")
+                    run.decoding = False
+            if effective is None:
+                if self._engine is None:
+                    run.phase = "Loading the model"
+                    run.decoding = False
+                    engine = asr.Engine()
+                    took = engine.load()
+                    log.info("review: model loaded in %.1f s", took)
+                    self._engine = engine
+                run.phase = "Transcribing"
+                run.started = time.monotonic()
+                run.decoding = True
+                effective = self._engine.effective_options(run.overrides)
+                began = time.perf_counter()
+                segments = self._engine.transcribe(
+                    run.audio, overrides=run.overrides,
+                    on_start=run.on_start, on_progress=run.on_progress)
+                asr_ms = (time.perf_counter() - began) * 1000
+                # app.py's own split, so a decode run here and a live one mean the same
+                # thing in the same field: `text` is what would have been pasted,
+                # `raw_text` only when the hallucination filter actually dropped
+                # something.
+                clean = texttools.clean(segments)
+                raw = texttools.join_segments(segments, drop_hallucinations=False)
+            record = archive.read_record(self._data_dir, run.stem)
+            repeat = archive.next_repeat(record, run.preset, effective)
+            archive.append_decode(
+                self._data_dir, run.stem,
+                archive.make_decode(clean, raw_text=raw, source="review",
+                                    preset=run.preset, repeat=repeat,
+                                    asr_ms=round(asr_ms, 1), settings=effective,
+                                    capture_source=run.capture_source),
+                duration_s=len(run.audio) / cfg.SAMPLE_RATE,
+            )
+            run.asr_ms = asr_ms
+            run.text = clean
+            log.info("review: run for %s finished -- %d chars in %.2fs (repeat %d)",
+                     run.stem, len(clean), asr_ms / 1000, repeat)
+        except Exception as exc:  # noqa: BLE001 -- reported in the window by _poll_run
+            log.exception("running %s failed", run.stem)
+            run.error = exc
+        finally:
+            run.done = True
+
+    def _poll_run(self) -> None:
+        """Once per rendered frame: move the progress bar, and apply the result when the
+        worker is finished. The only place a Run touches the window."""
+        run = self._run
+        if run is None:
+            return
+        dpg = self._dpg
+        if not run.done:
+            elapsed = time.monotonic() - run.started
+            fraction = run.fraction(elapsed)
+            dpg.configure_item(
+                _PROGRESS, overlay=progress_overlay(run.phase, elapsed, fraction))
+            dpg.set_value(_PROGRESS,
+                          indeterminate(elapsed) if fraction is None else fraction)
+            return
+        self._run = None
+        self._run_thread = None
+        dpg.hide_item(_PROGRESS)
+        if run.error is not None:
+            self._status(f"decode failed: {run.error}")
+            return
+        if run.asr_ms:
+            # This machine, this session, this GPU -- a fresher sample than the archive's
+            # and worth more than one of them, but only as one more sample.
+            self._note_rtf(run.asr_ms / 1000 / max(run.speech_seconds, 1e-6))
+        self._load_decodes()
+        # Point the right pane at the attempt that was just asked about and leave the left
+        # one where it was: keep the reference on the left, keep trying on the right.
+        if self._decodes:
+            self._right = decode_label(len(self._decodes) - 1, self._decodes[-1])
+            self._sync_pane_combos(pane_options(self._decodes))
+            self._render_panes()
+        self._status(f"decoded in {run.asr_ms / 1000:.2f}s as decode "
+                     f"#{len(self._decodes)} ({len(run.text or '')} chars) -- "
+                     "nothing was saved as a reference")
+
+    def _join_run(self, timeout: float = 120.0) -> bool:
+        """Wait for an in-flight decode and apply its result here and now -- what the
+        render loop does one frame at a time, in one call. For a caller that has no render
+        loop, which today means the tests."""
+        thread = self._run_thread
+        if thread is None:
+            return False
+        thread.join(timeout)
+        self._poll_run()
+        return True
+
+    # ------------------------------------------------------------------ progress estimate
+    def _rtf(self) -> float | None:
+        """Seconds of decode per second of recording, for turning elapsed time into a
+        percentage. None when the archive has nothing to learn from.
+
+        Calibrated against *recording* length, not speech seconds the way `app.py`'s OSD
+        ticker is, because that is what the archive actually holds: every decode records
+        `asr_ms` and every record a `duration_s`. Same median-of-samples choice for the
+        same measured reason (CLAUDE.md/BACKLOG item 15 -- an exponential average never
+        recovers from the occasional decode that runs several times slower than its length
+        predicts). The window starts with hundreds of samples rather than none, so unlike
+        a fresh dictation session the very first Run already gets a real bar.
+        """
+        if self._rtf_samples is None:
+            self._rtf_samples = self._collect_rtf_samples()
+        return statistics.median(self._rtf_samples) if self._rtf_samples else None
+
+    def _collect_rtf_samples(self) -> list[float]:
+        samples: list[float] = []
+        for entry, _text in self._rows:
+            record = archive.entry_record(entry)
+            duration = (record or {}).get("duration_s")
+            if not isinstance(duration, (int, float)) or duration <= 0:
+                continue
+            for decode in archive.iter_decodes(record):
+                asr_ms = decode.get("asr_ms")
+                if isinstance(asr_ms, (int, float)) and asr_ms > 0:
+                    samples.append(asr_ms / 1000 / duration)
+        return samples
+
+    def _note_rtf(self, sample: float) -> None:
+        if self._rtf_samples is None:
+            self._rtf_samples = self._collect_rtf_samples()
+        self._rtf_samples.append(sample)
+
+    def _audio_for_selected(self) -> np.ndarray | None:
+        """The archived mp3, decoded -- what Play always uses, and what Run uses unless
+        the raw-capture checkbox is both visible and ticked (see `_run_audio_source`)."""
+        if self._selected is None:
+            return None
+        if self._selected_audio is None:
             try:
-                took = self._engine.load()
-            except Exception as exc:  # noqa: BLE001 -- surfaced in the window
-                log.exception("loading the model for re-run failed")
-                self._status(f"could not load the model: {exc}")
-                self._engine = None
-                return
-            log.info("review: model loaded in %.1f s", took)
-        self._status("transcribing ...")
-        segments = self._engine.transcribe(audio)
-        new_text = texttools.clean(segments)
-        self._dpg.set_value(_RERUN_OUTPUT, f"Re-run result: {new_text}")
-        self._status("re-ran with the hotwords above; nothing was saved -- "
-                     "use Save correction / Mark correct as-is for that")
+                self._selected_audio = archive.decode_mp3(self._selected.mp3,
+                                                          cfg.SAMPLE_RATE)
+            except Exception as exc:  # noqa: BLE001 -- PyAV raises its own types
+                log.exception("decoding %s failed", self._selected.mp3)
+                self._status(f"could not decode {self._selected.mp3.name}: {exc}")
+                return None
+        return self._selected_audio
+
+    def _run_audio_source(self) -> tuple[np.ndarray | None, str | None]:
+        """(audio, capture_source) for the next Run.
+
+        The archived mp3 (`"archived_mp3"`) unless the "decode from the raw capture
+        instead" checkbox is both showing (a raw capture still exists for this stem --
+        see `_refresh_raw_capture_option`) and ticked, in which case the exact lossless
+        capture (`"raw_capture"`) is read instead and the mp3 is not touched at all. Play
+        is unaffected -- it always calls `_audio_for_selected` directly, because listening
+        back is not the experiment this checkbox is for.
+        """
+        if not (self._raw_capture_available and self._dpg.get_value(_RUN_USE_RAW)):
+            return self._audio_for_selected(), "archived_mp3"
+        try:
+            audio = archive.read_raw_capture(Path(cfg.RAW_CAPTURE_DIR), self._selected.stem)
+        except Exception as exc:  # noqa: BLE001 -- surfaced in the window, not raised
+            log.exception("reading the raw capture for %s failed", self._selected.stem)
+            self._status(f"could not read the raw capture: {exc}")
+            return None, None
+        return audio, "raw_capture"
+
+    def _status(self, message: str) -> None:
+        self._dpg.set_value(_STATUS, message)

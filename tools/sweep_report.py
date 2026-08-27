@@ -77,7 +77,7 @@ def collect(data_dir: Path, repeat: int) -> dict[str, dict[str, dict]]:
         record = archive.read_record(data_dir, path.stem)
         if not record:
             continue
-        for decode in record.get("decodes", []):
+        for decode in archive.iter_decodes(record):
             if decode.get("source") == "sweep" and decode.get("repeat") == repeat:
                 out[path.stem][decode["preset"]] = decode
     return out

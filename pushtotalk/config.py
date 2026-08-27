@@ -68,17 +68,30 @@ SETTINGS_FILE = str(_ROOT / "settings.json")
 KEEP_AUDIO = True
 DATA_DIR = str(_ROOT / "dataset")
 
-# A single, always-overwritten copy of the exact float32 samples handed to the model for
-# the *most recent* dictation only -- a debug aid, not a dataset entry, so it lives under
-# logs/, not dataset/: archive.list_entries()/`ptt review` glob DATA_DIR for `ptt_*`
-# stems, and a stray non-dictation file there would need filtering or could confuse that
-# tooling. Exists to tell apart two competing hypotheses behind decode bugs that would not
-# reproduce from the archived .mp3 (see CLAUDE.md's "Archiving" section): the mp3 is lossy
-# (float32 -> int16 -> libmp3lame -> float32), or the GPU decode itself is nondeterministic
-# near a knife-edge. This file is the bit-identical counterpart to compare against the
-# lossy .mp3 for the same recording -- but only until the *next* dictation overwrites it,
-# so it must be copied elsewhere first if it is ever needed for more than a quick check.
-LAST_CAPTURE_PATH = str(Path(LOG_DIR) / "last_capture.wav")
+# A ring of the exact float32 samples handed to `Engine.transcribe()`, most recent
+# `RAW_CAPTURE_KEEP` recordings only -- a debug aid, not a dataset entry, so it lives
+# under logs/, not dataset/: archive.list_entries()/`ptt review` glob DATA_DIR for
+# `ptt_*` stems, and a stray non-dictation file there would need filtering or could
+# confuse that tooling. One file per recording, `<stem>.raw.wav`, keyed by the same stem
+# as the eventual dataset/<stem>.json, so a raw capture can be matched back to its
+# permanent, independently mp3-encoded counterpart.
+#
+# CHANGED 2026-08-25 from a single always-overwritten file to this N-deep ring -- see
+# CLAUDE.md's "audio_source / raw_capture_keep" decision and BACKLOG item 21. The
+# original single-file version existed to tell apart two competing hypotheses behind
+# decode bugs that would not reproduce from the archived .mp3: the mp3 round-trip is
+# lossy (float32 -> int16 -> libmp3lame -> float32), or the GPU decode itself is
+# nondeterministic near a knife-edge. Repeated, controlled evidence (BACKLOG item 21)
+# now favours the first hypothesis strongly enough that the owner made mp3 round-tripping
+# the new default for what the model actually decodes (see AUDIO_SOURCE below) -- and a
+# single overwritten file could never accumulate the matched raw/mp3 pairs needed to keep
+# checking that. `RAW_CAPTURE_KEEP = 2` here is the conservative default for a machine
+# that does not care about this investigation ("one, two, three" -- the owner's own
+# framing for how little this should cost by default); the owner's own machine overrides
+# it to something large in settings.json to accumulate real data. 0 means "write nothing
+# at all" -- free of disk cost for anyone who wants out entirely.
+RAW_CAPTURE_KEEP = 2
+RAW_CAPTURE_DIR = str(Path(LOG_DIR) / "raw_captures")
 
 # ------------------------------- RECOGNITION --------------------------------
 # Default for this machine's config -- but "float16 always" is a fact about the
@@ -216,6 +229,47 @@ BATCH_SIZE = 8
 # "Model" tab) in the meantime, same shape and same live-reread-per-call behaviour as
 # BATCH_ABOVE_SEC/BATCH_SIZE above -- see settings.effective_speech_pad_ms().
 SPEECH_PAD_MS = 400
+
+# What Engine.transcribe() actually feeds the model: "mp3" round-trips the incoming
+# float32 samples through the exact same lossy encode+decode dataset/<stem>.mp3 itself
+# gets (see archive.mp3_roundtrip) before decoding; "raw" hands the model the untouched
+# capture, today's original behaviour.
+#
+# Default is "mp3" -- a deliberate, owner-made call, not a cautious "off until proven"
+# default the way speech_pad_ms=500 above still is. BACKLOG item 21's repeated, controlled
+# evidence (most recently 5/5 vs 5/5 repeat decodes of ptt_20260825_153105_2, both
+# directions fully deterministic, zero temperature fallbacks either way) found the raw
+# float32 capture consistently *more* prone to Whisper's decode-degeneration bug
+# (run-on/unpunctuated text, ALL-CAPS tails, foreign-script leakage) than the same audio
+# after an mp3 round-trip -- plausibly the lossy encode's psychoacoustic/quantisation step
+# acting as an implicit noise filter, though that mechanism is not proven, only the
+# effect. Overridable per machine via settings.json (chooser -> "Model" tab), read fresh
+# on every transcription like batch_mode/speech_pad_ms above -- see
+# settings.effective_audio_source().
+#
+# `archive.store()` never sees this value: the permanent dataset/<stem>.mp3 is always
+# encoded from the true, untouched raw samples app.py captured, independently of whatever
+# Engine.transcribe() did to its own copy for decoding -- see CLAUDE.md for why a second,
+# needless mp3 generation on top of the first must never happen.
+#
+# tools/sweep.py and the review window's Run button both force "raw" explicitly rather
+# than taking this default: their own input is already `archive.decode_mp3()` of the
+# permanent archive, i.e. already once-lossy, so taking "mp3" there would silently apply a
+# second, redundant round-trip on top of already-degraded audio.
+AUDIO_SOURCE = "mp3"
+
+# ------------------------------- REVIEW IPC ----------------------------------
+# The review window (`ptt review`) can borrow the *already-loaded* model from a running
+# PushToTalk instance instead of loading its own second copy of large-v3 into VRAM --
+# see reviewipc.py and CLAUDE.md's "review window" section. Loopback-only (127.0.0.1),
+# never 0.0.0.0, so this never reaches another machine and never triggers a Windows
+# Firewall inbound-connection prompt (those are for traffic that could come from outside
+# the box; a listener bound to 127.0.0.1 provably cannot receive any). Try-then-fall-back
+# on both sides: a missing/unreachable server is a normal, expected state (review.py's
+# own "no dependency on a running background instance" invariant), not an error.
+REVIEW_IPC_HOST = "127.0.0.1"
+REVIEW_IPC_PORT = 51873  # arbitrary high port, unregistered with IANA
+REVIEW_IPC_TIMEOUT_SEC = 120.0  # connect + one full decode; generous, decoding is slow
 
 # ------------------------------- HOTKEYS ------------------------------------
 # Held to dictate. Suppressed while the app runs, so it never reaches the focused app.

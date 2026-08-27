@@ -67,6 +67,8 @@ _ASR_BATCH_ABOVE_ROW = "asr_batch_above_row"
 _ASR_BATCH_ABOVE = "asr_batch_above_sec"
 _ASR_BATCH_SIZE = "asr_batch_size"
 _ASR_SPEECH_PAD = "asr_speech_pad_ms"
+_ASR_AUDIO_SOURCE = "asr_audio_source"
+_ASR_RAW_KEEP = "asr_raw_capture_keep"
 _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
 
@@ -84,15 +86,28 @@ _HOTKEY_FIELDS = (
     ("hotkey_mark", "Rate last dictation"),
 )
 
-# Which of the six ASR settings need a restart to take effect (the resident model is
+# Which of the seven ASR settings need a restart to take effect (the resident model is
 # built once at startup, and there is no reload path) versus which are read fresh on
 # every transcription -- see asr.py and the comments on these names in config.py.
 # speech_pad_ms joined the live-apply set on 2026-08-24, same as batch_mode and its
 # siblings: asr.py reads it fresh via settings.effective_speech_pad_ms() on every call.
+# audio_source joined the same way on 2026-08-25 (Engine.transcribe() reads it fresh via
+# settings.effective_audio_source()) -- see CLAUDE.md's "audio_source / raw_capture_keep".
 _ASR_RESTART_FIELDS = frozenset({"compute_type", "model_dir"})
-_ASR_LIVE_FIELDS = frozenset({"batch_mode", "batch_above_sec", "batch_size", "speech_pad_ms"})
+_ASR_LIVE_FIELDS = frozenset({"batch_mode", "batch_above_sec", "batch_size", "speech_pad_ms",
+                              "audio_source"})
 _ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
-              "speech_pad_ms")
+              "speech_pad_ms", "audio_source")
+
+# raw_capture_keep is its own field, not one of _ASR_FIELDS -- it is not an ASR decoding
+# option (it never reaches Engine.transcribe(), see settings.py's `_CAPTURE_KEYS`), so it
+# is validated and saved through settings.set_capture_override(), a separate call from
+# set_asr_override(). It shares the "Model" tab and its Save button purely as a matter of
+# screen layout (the owner's call, not a claim that the two groups are the same kind of
+# setting) -- see _apply_capture_values / _combine_save_hints below. Always live-apply:
+# app.py reads it fresh before every raw-capture write, so there is no restart tier here
+# at all, unlike the ASR fields above.
+_CAPTURE_FIELDS = ("raw_capture_keep",)
 
 
 def is_open() -> bool:
@@ -123,6 +138,16 @@ def _asr_save_hint(changed: set[str]) -> str:
     if live:
         parts.append(f"{', '.join(live)}: applies to the next dictation")
     return "; ".join(parts)
+
+
+def _combine_save_hints(asr_hint: str, capture_hint: str) -> str:
+    """Join the ASR half and the capture half of one Save click into the single line
+    shown under the button -- one panel, one button, but two independent
+    settings.set_*_override() calls underneath (see the _CAPTURE_FIELDS comment above for
+    why they stay separate calls). Without this, saving only a capture change while the
+    ASR fields were untouched would show two "Nothing changed."s glued together."""
+    parts = [hint for hint in (asr_hint, capture_hint) if hint and hint != "Nothing changed."]
+    return "; ".join(parts) if parts else "Nothing changed."
 
 
 def _batch_above_visible(mode: str) -> bool:
@@ -205,9 +230,12 @@ class _Chooser:
         self._hold_db = cfg.METER_FLOOR_DB
         self._hold_until = 0.0
         self._quiet_since = time.monotonic()
-        # Snapshot of the four ASR settings as last saved/loaded, so Save can tell which
+        # Snapshot of the ASR settings as last saved/loaded, so Save can tell which
         # fields actually changed -- see _refresh_asr_snapshot / _apply_asr_values.
         self._asr_snapshot: dict[str, tuple] = {}
+        # Same idea for raw_capture_keep, kept apart because it is not an ASR setting --
+        # see _refresh_capture_snapshot / _apply_capture_values.
+        self._capture_snapshot: dict[str, tuple] = {}
         # Same idea, for the two hotkeys -- see _refresh_hotkey_snapshot / _apply_hotkey_values.
         self._hotkey_snapshot: dict[str, tuple] = {}
         # Filled in by run(), *after* the process is DPI aware: GetDpiForSystem reports
@@ -496,7 +524,7 @@ class _Chooser:
 
     # ------------------------------------------------------------------ ASR settings
     def _refresh_asr_snapshot(self) -> None:
-        """(value, source) for each of the six ASR settings, right now. No dpg calls,
+        """(value, source) for each of the seven ASR settings, right now. No dpg calls,
         so it is what a test exercises directly rather than going through the widgets."""
         self._asr_snapshot = {
             "compute_type": settings.effective_compute_type(),
@@ -505,18 +533,32 @@ class _Chooser:
             "batch_above_sec": settings.effective_batch_above_sec(),
             "batch_size": settings.effective_batch_size(),
             "speech_pad_ms": settings.effective_speech_pad_ms(),
+            "audio_source": settings.effective_audio_source(),
+        }
+
+    def _refresh_capture_snapshot(self) -> None:
+        """Same idea as `_refresh_asr_snapshot`, for the one capture-ring setting --
+        kept as its own dict/function pair because it is not an ASR setting (see the
+        _CAPTURE_FIELDS comment) and is saved through a different settings.py call."""
+        self._capture_snapshot = {
+            "raw_capture_keep": settings.effective_raw_capture_keep(),
         }
 
     def _build_asr_section(self) -> None:
         dpg = self._dpg
         self._refresh_asr_snapshot()
+        self._refresh_capture_snapshot()
         dpg.add_spacer(height=10)
         dpg.add_separator()
         dpg.add_text("ASR (this machine)")
         dpg.add_text(
             "Overrides config.py the same way the microphone does. compute_type and "
-            "model_dir need a restart of PushToTalk; batch_mode, the batching pair and "
-            "speech_pad_ms apply to the next dictation.",
+            "model_dir need a restart of PushToTalk; batch_mode, the batching pair, "
+            "speech_pad_ms, audio_source and raw_capture_keep apply to the next "
+            "dictation. audio_source picks what the model actually decodes (the mp3 "
+            "round trip, or the untouched raw capture); raw_capture_keep is how many "
+            "recent raw captures to keep on disk for comparing the two -- not an ASR "
+            "option itself, see CLAUDE.md's \"audio_source / raw_capture_keep\".",
             color=(150, 150, 150), wrap=int(780 * self._scale),
         )
         with dpg.group(horizontal=True):
@@ -559,6 +601,18 @@ class _Chooser:
             _ASR_BATCH_ABOVE_ROW,
             show=_batch_above_visible(self._asr_snapshot["batch_mode"][0]),
         )
+        with dpg.group(horizontal=True):
+            dpg.add_text("audio_source  ", indent=int(4 * self._scale))
+            dpg.add_combo(list(settings.VALID_AUDIO_SOURCES), tag=_ASR_AUDIO_SOURCE,
+                         default_value=self._asr_snapshot["audio_source"][0],
+                         width=int(160 * self._scale))
+        with dpg.group(horizontal=True):
+            dpg.add_text("raw_capture_keep", indent=int(4 * self._scale))
+            dpg.add_input_int(
+                tag=_ASR_RAW_KEEP,
+                default_value=int(self._capture_snapshot["raw_capture_keep"][0]),
+                width=int(100 * self._scale), min_value=0, min_clamped=True,
+            )
         dpg.add_text("", tag=_ASR_SOURCES, color=(150, 150, 150),
                      wrap=int(780 * self._scale))
         dpg.add_button(label="Save ASR settings", callback=self._on_asr_save_clicked)
@@ -566,20 +620,23 @@ class _Chooser:
         self._show_asr_sources()
 
     def _show_asr_sources(self) -> None:
+        sources = list(self._asr_snapshot.items()) + list(self._capture_snapshot.items())
         self._dpg.set_value(
             _ASR_SOURCES,
-            "sources: " + ", ".join(
-                f"{key}={source}" for key, (_value, source) in self._asr_snapshot.items()
-            ),
+            "sources: " + ", ".join(f"{key}={source}" for key, (_value, source) in sources),
         )
 
     def _apply_asr_values(
         self, compute_type: str, model_dir: str, batch_mode: str,
-        batch_above_sec: int, batch_size: int, speech_pad_ms: int,
+        batch_above_sec: int, batch_size: int, speech_pad_ms: int, audio_source: str,
     ) -> str:
-        """Diff the six fields against the last-known snapshot, save only what
+        """Diff the seven ASR fields against the last-known snapshot, save only what
         changed, and return the hint text to show. Deliberately takes plain values
-        rather than reading dpg itself, so it is testable without a context."""
+        rather than reading dpg itself, so it is testable without a context.
+
+        raw_capture_keep is deliberately not one of these seven -- it is not an ASR
+        setting (see _CAPTURE_FIELDS) and is saved through _apply_capture_values instead,
+        even though both share the same Save button on screen."""
         current = {
             "compute_type": compute_type,
             "model_dir": model_dir,
@@ -587,6 +644,7 @@ class _Chooser:
             "batch_above_sec": batch_above_sec,
             "batch_size": batch_size,
             "speech_pad_ms": speech_pad_ms,
+            "audio_source": audio_source,
         }
         changed = {key for key in _ASR_FIELDS if current[key] != self._asr_snapshot[key][0]}
         if changed:
@@ -597,17 +655,42 @@ class _Chooser:
             self._refresh_asr_snapshot()
         return _asr_save_hint(changed)
 
+    def _apply_capture_values(self, raw_capture_keep: int) -> str:
+        """`_apply_asr_values`'s mirror for the one capture-ring field: diff against the
+        last-known snapshot, save through settings.set_capture_override() (not
+        set_asr_override() -- see _CAPTURE_FIELDS), return the hint text for this half of
+        the Save button. Always "applies to the next dictation": app.py reads
+        raw_capture_keep fresh before every raw-capture write, so there is no restart
+        tier to report here."""
+        current = {"raw_capture_keep": raw_capture_keep}
+        changed = {key for key in _CAPTURE_FIELDS
+                  if current[key] != self._capture_snapshot[key][0]}
+        if not changed:
+            return "Nothing changed."
+        try:
+            settings.set_capture_override(**{key: current[key] for key in changed})
+        except ValueError as exc:
+            return f"Could not save: {exc}"
+        self._refresh_capture_snapshot()
+        return f"{', '.join(sorted(changed))}: applies to the next dictation"
+
     def _on_asr_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """One Save button for the whole "Model" tab -- the ASR fields go through
+        set_asr_override(), raw_capture_keep through set_capture_override(), and the two
+        hint halves are joined into the one line the button shows underneath (see
+        _combine_save_hints). They stay two settings.py calls, one button."""
         dpg = self._dpg
-        hint = self._apply_asr_values(
+        asr_hint = self._apply_asr_values(
             dpg.get_value(_ASR_COMPUTE),
             dpg.get_value(_ASR_MODEL_DIR),
             dpg.get_value(_ASR_BATCH_MODE),
             dpg.get_value(_ASR_BATCH_ABOVE),
             dpg.get_value(_ASR_BATCH_SIZE),
             dpg.get_value(_ASR_SPEECH_PAD),
+            dpg.get_value(_ASR_AUDIO_SOURCE),
         )
-        dpg.set_value(_ASR_HINT, hint)
+        capture_hint = self._apply_capture_values(dpg.get_value(_ASR_RAW_KEEP))
+        dpg.set_value(_ASR_HINT, _combine_save_hints(asr_hint, capture_hint))
         self._show_asr_sources()
 
     def _on_batch_mode_changed(self, sender=None, app_data=None, user_data=None) -> None:

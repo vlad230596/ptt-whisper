@@ -234,9 +234,9 @@ def _fix(args: argparse.Namespace) -> int:
 
 
 def _migrate_archive(args: argparse.Namespace) -> int:
-    """Give every legacy entry in `dataset/` the `<stem>.json` record the rest of the
-    program now reads, built from whatever sidecars it has. Idempotent, and it deletes
-    and modifies nothing -- see `archive.migrate`."""
+    """Bring `dataset/` up to the current record format: give every legacy entry the
+    `<stem>.json` the rest of the program reads, and regroup any record still written in
+    an older schema. Idempotent, and it deletes no sidecar -- see `archive.migrate`."""
     from . import archive, config as cfg
 
     data_dir = Path(args.data_dir) if args.data_dir else Path(cfg.DATA_DIR)
@@ -245,10 +245,15 @@ def _migrate_archive(args: argparse.Namespace) -> int:
         return 1
     report = archive.migrate(data_dir, dry_run=args.dry_run)
     verb = "would create" if args.dry_run else "created"
+    upgrade_verb = "would upgrade" if args.dry_run else "upgraded"
     print(f"{data_dir}: {report.scanned} recordings scanned, {verb} "
-          f"{report.created} records, {report.already} already had one")
-    print(f"  of those, {report.corrections} carried a correction, {report.ratings} a "
-          f"rating, {report.with_meta} timing metadata")
+          f"{report.created} records, {upgrade_verb} {report.upgraded} to schema "
+          f"{archive.SCHEMA}, {report.already} were already current")
+    if report.created:
+        # About the records built from sidecars only -- an upgrade moves fields around
+        # and cannot change any of these counts, so reporting them for one would be noise.
+        print(f"  of those, {report.corrections} carried a correction, {report.ratings} a "
+              f"rating, {report.with_meta} timing metadata")
     for stem in report.mp3_without_text:
         print(f"  no transcript for {stem} -- left alone")
     for stem in report.text_without_mp3:

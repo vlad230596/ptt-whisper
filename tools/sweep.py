@@ -37,76 +37,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pushtotalk import archive, asr, text  # noqa: E402
+from pushtotalk import archive, asr, presets, text  # noqa: E402
 from pushtotalk import config as cfg  # noqa: E402
 
 log = logging.getLogger("sweep")
 
 
-# Every preset states every knob it cares about, rather than letting unspecified ones
-# fall through to settings.json. That is not tidiness: settings.json on this machine
-# currently holds speech_pad_ms=500, so a "baseline" arm that inherited ambient settings
-# would silently be the pad500 arm -- exactly the confound BACKLOG item 18 is about.
-#
-# One factor at a time from `baseline`. With combinations an effect is not attributable
-# to anything; combinations are worth running once the single factors have shown which
-# ones move the needle at all.
-_BASELINE = {
-    "speech_pad_ms": 400,        # config.py's SPEECH_PAD_MS, not settings.json's 500
-    "multilingual": True,        # what asr.py hardcodes today
-    "batch_mode": "sequential",  # config.py's BATCH_MODE default (BACKLOG item 10)
-    "condition_on_previous_text": True,
-    "temperature": asr.LIBRARY_DEFAULTS["temperature"],
-}
-
-PRESETS: dict[str, dict] = {
-    # The control. Production defaults as config.py states them.
-    "baseline": {},
-    # BACKLOG items 16/17/18: the value currently live in settings.json, which failed
-    # repeat-testing on both files it was tried against.
-    "pad500": {"speech_pad_ms": 500},
-    # BACKLOG item 18: 5/5 clean on both files repeat-tested there, on 2-3 files total.
-    # The best-supported candidate so far and the reason this sweep exists.
-    "pad600": {"speech_pad_ms": 600},
-    # BACKLOG item 17: multilingual=True is what lets degeneration leak into foreign
-    # scripts (German, Spanish, Hangul in an all-Russian transcript).
-    "mono": {"multilingual": False},
-    # BACKLOG items 14/16/17 all name temperature-fallback context collapse as the
-    # most-implicated mechanism, and this is the channel it propagates through. Measured
-    # 2026-08-24 on ptt_20260824_152550_2: changes the transcript (3162 vs 3373 chars)
-    # and is 17% faster. Whether shorter is *better* is what this sweep is for.
-    "no_condition": {"condition_on_previous_text": False},
-    # The other half of that mechanism: no fallback at all. On a decode where nothing
-    # fell back this is identical to baseline by construction -- which makes the files
-    # where it *differs* precisely the interesting ones.
-    "temp0": {"temperature": [0.0]},
-    # BACKLOG item 10: batching is 1.71x faster overall on this GPU but lost more than
-    # half the punctuation density on 8.4% of files. Included so the trade is measured
-    # on the same footing as everything else rather than quoted from one 2026-08-20 run.
-    "batched": {"batch_mode": "batched"},
-    # HOTWORDS is "" on this machine, so CLAUDE.md's "initial_prompt built from HOTWORDS
-    # -- the single most valuable setting" describes a mechanism that is currently
-    # switched off, and its measured effects (casing, punctuation, hallucination
-    # suppression) have never been checked on this corpus with the list empty.
-    #
-    # Measured before adding this arm, on ptt_20260819_162829_31, 3 repeats each: a
-    # prompt does NOT suppress the subtitle hallucination there -- it changes which one
-    # appears ("Субтитры сделал DimaTorzok" -> "Продолжение следует..."), deterministically,
-    # and the blocklist catches both. So this arm is here because a prompt demonstrably
-    # changes the output and the corpus-wide effect is unknown, NOT because it is
-    # expected to fix anything. A generic Russian sentence rather than invented project
-    # terms: the owner's vocabulary is not mine to guess, and this isolates "any prompt
-    # at all" from "these particular words".
-    "prompt": {"initial_prompt": (
-        "Это техническая диктовка на русском языке. "
-        "Предложения записаны с заглавной буквы и со знаками препинания."
-    )},
-}
-
-
-def preset_overrides(name: str) -> dict:
-    """The full override set for `name` -- baseline with that preset's one change."""
-    return {**_BASELINE, **PRESETS[name]}
+# The arms themselves live in `pushtotalk/presets.py`, not here: `ptt review`'s "Run"
+# button offers the same named sets against a single recording, and two definitions of
+# `pad600` would make the two sets of results incomparable. Re-exported under the names
+# this module has always used so the rest of it (and its tests) read unchanged.
+PRESETS = presets.PRESETS
+preset_overrides = presets.preset_overrides
 
 
 def recordings(data_dir: Path, limit: int | None = None) -> list[Path]:
@@ -122,17 +64,23 @@ def recordings(data_dir: Path, limit: int | None = None) -> list[Path]:
 
 
 def already_done(data_dir: Path, stem: str) -> set[tuple[str, int]]:
-    """The (preset, repeat) pairs already recorded for `stem`.
+    """The (preset, repeat) pairs already recorded for `stem` **by a sweep**.
 
     This is the whole resume mechanism: what is on disk is the state, so there is no
     progress file to get out of step with it, and a sweep interrupted by a power cut
     resumes as cleanly as one stopped with Ctrl+C.
+
+    `source == "sweep"` is what keeps it that way now that the review window can also run
+    a named preset against one recording (`pushtotalk/review.py`): a hand-run experiment
+    must not make a sweep believe it has already covered that arm.
     """
     record = archive.read_record(data_dir, stem)
     if not record:
         return set()
     done = set()
-    for decode in record.get("decodes", []):
+    for decode in archive.iter_decodes(record):
+        if decode.get("source") != "sweep":
+            continue
         preset, repeat = decode.get("preset"), decode.get("repeat")
         if preset is not None and repeat is not None:
             done.add((preset, int(repeat)))
@@ -234,7 +182,13 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     for repeat in range(1, args.repeats + 1):
         for preset in presets:
-            overrides = preset_overrides(preset)
+            # audio_source forced to "raw" regardless of the preset: every file here is
+            # already `archive.decode_mp3(path, ...)` below, i.e. already once-lossy, so
+            # taking the new "mp3" default (config.py's AUDIO_SOURCE, BACKLOG item 21)
+            # would silently apply a second, redundant mp3 pass on top of already-degraded
+            # audio -- wasteful, and there is no "raw" left to protect by that point
+            # anyway. "raw" here just means "decode exactly the bytes I'm handing you".
+            overrides = {**preset_overrides(preset), "audio_source": "raw"}
             # Resolved once per preset, not per file: it is the same for all of them,
             # and it is what gets written next to every result.
             effective = engine.effective_options(overrides)
@@ -273,6 +227,13 @@ def main(argv: list[str] | None = None) -> int:
                     "raw_text": raw if raw != clean else None,
                     "asr_ms": round(asr_ms, 1),
                     "settings": effective,
+                    # Always the archived mp3 -- decode_mp3(entry.mp3, ...) is this
+                    # sweep's only input (see the audio_source override above), same as
+                    # the review window's default. Recorded explicitly rather than left
+                    # absent so the two front ends stay directly comparable in the runs
+                    # table -- see archive.VALID_CAPTURE_SOURCES / review.py's
+                    # capture_source_text.
+                    "capture_source": "archived_mp3",
                 }, duration_s=duration_s)
                 ran += 1
                 elapsed = time.monotonic() - started

@@ -29,7 +29,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import archive, asr, config as cfg, media, micui, paste, rating, recorder, service, settings, text
+from . import archive, asr, config as cfg, media, micui, paste, rating, recorder, review
+from . import reviewipc, service, settings, text
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
 from .osd import LiveFrame, StatusWindow
@@ -43,6 +44,9 @@ _ACTION_QUIT = "quit"
 _ACTION_REVIEW = "review"
 _ACTION_MARK = "mark"
 _ACTION_RATING_RESULT = "rating_result"
+# The review window asking, over reviewipc.py's loopback socket, to decode through this
+# process's already-loaded model -- see App._handle_review_decode/_run_review_decode.
+_ACTION_REVIEW_DECODE = "review_decode"
 
 
 class _ProgressTicker:
@@ -280,6 +284,20 @@ class App:
         # writing the rating/correction is real file I/O, and this file's own rule is that
         # slow work stays off the hook's thread, so the click handler only ever queues it.
         self._pending_rating: tuple[archive.Entry, str | None, str] | None = None
+        # The `ptt review` process this App itself spawned, so a second "Review dataset"
+        # click while it is still running can bring the existing window forward instead
+        # of spawning a duplicate -- see _open_review. Only tracks what this App started;
+        # a `ptt review` run by hand from a console is a different process this has no
+        # handle to, same looseness claim_single_instance() already accepts for the main
+        # app.
+        self._review_proc: subprocess.Popen | None = None
+        # The review-IPC server (reviewipc.py), started in run() once the model is
+        # loaded -- None if binding failed, which is non-fatal, live dictation must not
+        # depend on it. Handed from the accept thread to the worker thread via
+        # _pending_review_decode, the same stash-then-queue-a-marker pattern
+        # _pending_rating already uses below.
+        self._review_ipc: reviewipc.Server | None = None
+        self._pending_review_decode: tuple | None = None
 
         self._recording = False
         # Runs only while a recording does; see _TrayTicker for why it is not folded
@@ -421,6 +439,7 @@ class App:
         worker = threading.Thread(target=self._worker, name="worker", daemon=True)
         worker.start()
         threading.Thread(target=self._load_model, name="loader", daemon=True).start()
+        self._start_review_ipc()
 
         listener = HookListener(
             ptt_key=self._hotkey_rec,
@@ -439,6 +458,8 @@ class App:
 
     def _shutdown(self) -> None:
         log.info("shutting down")
+        if self._review_ipc is not None:
+            self._review_ipc.close()
         micui.request_close()  # its thread is a daemon, but its audio stream is not
         self._stop_tray_ticker()  # before the Tray it writes to is destroyed below
         if self._recording:
@@ -470,6 +491,26 @@ class App:
             self._status(f"Model failed to load: {exc}", 0, error=True)
             self._tray_state("model failed to load")
 
+    def _start_review_ipc(self) -> None:
+        """Start listening for the review window's "use the already-loaded model"
+        requests (reviewipc.py). Safe to start before the model itself has finished
+        loading -- `_handle_review_decode` checks `self._engine.ready` per request and
+        declines (so the caller falls back to its own local model) rather than blocking
+        the accept thread on `_model_ready`.
+
+        Non-fatal if the port can't be bound (already in use, an odd permissions setup):
+        live dictation must not depend on this existing at all, so this only logs and
+        moves on, the same way a failed review-window spawn is only ever reported, never
+        raised.
+        """
+        try:
+            self._review_ipc = reviewipc.serve(
+                self._handle_review_decode, cfg.REVIEW_IPC_HOST, cfg.REVIEW_IPC_PORT)
+        except OSError as exc:
+            log.warning("review-ipc: could not start on %s:%d (%s) -- the review window "
+                       "will load its own model instead", cfg.REVIEW_IPC_HOST,
+                       cfg.REVIEW_IPC_PORT, exc)
+
     # ------------------------------------------------------------------ worker
     def _enqueue(self, action: str) -> None:
         """Hand an action to the worker. Runs inside the hook callback: never blocks.
@@ -494,6 +535,7 @@ class App:
             _ACTION_REVIEW: self._open_review,
             _ACTION_MARK: self._mark_last,
             _ACTION_RATING_RESULT: self._apply_rating,
+            _ACTION_REVIEW_DECODE: self._run_review_decode,
         }
         while True:
             action = self._actions.get()
@@ -588,10 +630,22 @@ class App:
         self._status("Transcribing ...", 0)
         self._tray_state("transcribing")
         duration = len(audio) / cfg.SAMPLE_RATE
-        # Unconditional, unlike archive.store() below: a rolling, always-overwritten,
-        # bit-identical copy of exactly what is about to be fed to the model -- see
-        # config.py's LAST_CAPTURE_PATH. Never raises (wrapped inside the function).
-        archive.write_last_capture(Path(cfg.LAST_CAPTURE_PATH), audio, cfg.SAMPLE_RATE)
+        # Computed once, unconditionally, before transcription even runs -- and reused
+        # below for archive.store() too, rather than recomputed after a non-empty
+        # transcript is confirmed. That is deliberate: it lets the raw-capture ring below
+        # key its file to the same stem the eventual dataset/<stem>.json will use (when
+        # there is one), and it means _next_seq() advances even on a take that turns out
+        # silent, which matches its own docstring ("keeps two recordings inside the same
+        # second from sharing an archive name") -- a silent take and a real one must not
+        # collide on the same stem either.
+        stem = f"ptt_{datetime.now():%Y%m%d_%H%M%S}_{self._next_seq()}"
+        # Unconditional, unlike archive.store() below: a bit-identical copy of exactly
+        # what is about to be fed to the model, keyed by `stem` and kept as the newest
+        # `raw_capture_keep` recordings -- see config.py's RAW_CAPTURE_DIR/
+        # RAW_CAPTURE_KEEP. Never raises (wrapped inside the function).
+        raw_capture_keep, _raw_capture_keep_source = settings.effective_raw_capture_keep()
+        archive.write_raw_capture(Path(cfg.RAW_CAPTURE_DIR), stem, audio, cfg.SAMPLE_RATE,
+                                  raw_capture_keep)
         started = time.monotonic()
         ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
         try:
@@ -612,9 +666,14 @@ class App:
             self._status("Silence — nothing recognised", 1800)
             return
 
-        stem = f"ptt_{datetime.now():%Y%m%d_%H%M%S}_{self._next_seq()}"
         if cfg.KEEP_AUDIO:
             data_dir = Path(cfg.DATA_DIR)
+            # The untouched capture, never the audio_source="mp3" round-tripped copy
+            # Engine.transcribe() may have decoded from instead -- see CLAUDE.md's
+            # "audio_source / raw_capture_keep" decision. archive.store() encodes `audio`
+            # itself (this variable), independently of whatever Engine.transcribe() did to
+            # its own local copy; a second, needless mp3 generation on top of the first
+            # must never happen here.
             archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE, clean, raw,
                           duration_s=elapsed_ms / 1000, asr_ms=asr_ms,
                           asr_settings=self._engine.effective_options())
@@ -689,7 +748,8 @@ class App:
 
     # ------------------------------------------------------------------ dataset review
     def _open_review(self) -> None:
-        """Launch `ptt review` as its own detached process.
+        """Launch `ptt review` as its own detached process, or bring an already-open one
+        forward instead of spawning a second.
 
         Not in-process: Dear PyGui allows exactly one live context per process (see
         micui.py's own docstring), and the settings window's chooser may already have one
@@ -700,9 +760,21 @@ class App:
         launches the main app: `service.pythonw()` for the windowed interpreter, detached
         and with no console, `-m pushtotalk review` so it goes through the same CLI
         argparse entry a console would use.
+
+        `self._review_proc` is what this App itself last spawned. A second click while
+        it is still alive (`poll() is None`) does not spawn a duplicate process -- and,
+        as a direct consequence, does not discard the `asr.Engine` that process may
+        already have loaded either, which is what repeated "Review dataset" clicks used
+        to look like: a full model reload every time the window was reopened.
         """
+        if self._review_proc is not None and self._review_proc.poll() is None:
+            if self._foreground_review_window():
+                return
+            # The process is alive but its window is gone (still shutting down) or
+            # Windows' foreground-lock rules silently blocked SetForegroundWindow --
+            # fall through and spawn a fresh one rather than doing nothing at all.
         try:
-            subprocess.Popen(
+            self._review_proc = subprocess.Popen(
                 [str(service.pythonw()), "-m", "pushtotalk", "review"],
                 cwd=str(service.PROJECT_ROOT),
                 creationflags=service.DETACHED_PROCESS | service.CREATE_NO_WINDOW,
@@ -712,6 +784,66 @@ class App:
         except Exception as exc:
             log.exception("could not launch the review window")
             self._status(f"Could not open the review window: {exc}", 5000, error=True)
+
+    @staticmethod
+    def _foreground_review_window() -> bool:
+        """Find the review window by its fixed viewport title and bring it forward.
+
+        True only means a window was found -- Windows' foreground-lock rules can still
+        silently refuse to let a background process steal focus, and there is no
+        reliable way from here to tell that apart from success, so the caller does not
+        try to; a still-hidden window after this returns True is a known Windows
+        limitation, not a bug to chase further.
+        """
+        hwnd = W.FindWindowW(None, review.WINDOW_TITLE)
+        if not hwnd:
+            return False
+        if W.IsIconic(hwnd):
+            W.ShowWindow(hwnd, W.SW_RESTORE)
+        W.SetForegroundWindow(hwnd)
+        return True
+
+    def _handle_review_decode(self, audio, overrides: dict) -> dict:
+        """Called from the review-IPC accept thread (reviewipc.py) when the review
+        window asks to decode through this process's already-loaded model instead of
+        loading its own. Hops onto the worker thread so every `Engine.transcribe()`
+        call -- live dictation or a review Run -- is serialised through the one thread
+        that already owns the resident model; see the module docstring's thread list.
+        """
+        if not self._engine.ready:
+            return {"ok": False, "error": "model not loaded yet"}
+        result: dict = {}
+        done = threading.Event()
+        self._pending_review_decode = (audio, overrides, result, done)
+        self._actions.put_nowait(_ACTION_REVIEW_DECODE)
+        if not done.wait(cfg.REVIEW_IPC_TIMEOUT_SEC):
+            return {"ok": False, "error": "timed out waiting for the worker thread"}
+        return result
+
+    def _run_review_decode(self) -> None:
+        """The worker-thread half of `_handle_review_decode` -- never called any other
+        way, so `self._pending_review_decode` is always set here."""
+        audio, overrides, result, done = self._pending_review_decode
+        self._pending_review_decode = None
+        try:
+            effective = self._engine.effective_options(overrides)
+            began = time.perf_counter()
+            segments = self._engine.transcribe(audio, overrides=overrides)
+            asr_ms = (time.perf_counter() - began) * 1000
+            clean = text.clean(segments)
+            raw = text.join_segments(segments, drop_hallucinations=False)
+            result.update(
+                ok=True, text=clean,
+                raw_text=raw if raw.strip() != clean.strip() else None,
+                asr_ms=round(asr_ms, 1), effective_options=effective,
+            )
+            log.info("review-ipc: decoded %d chars in %.2fs for the review window",
+                     len(clean), asr_ms / 1000)
+        except Exception as exc:  # noqa: BLE001 -- reported back over the socket
+            log.exception("review-ipc: decode failed")
+            result.update(ok=False, error=str(exc))
+        finally:
+            done.set()
 
     # ------------------------------------------------------------------ rating (F2)
     def _mark_last(self) -> None:

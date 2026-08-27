@@ -58,7 +58,7 @@ def test_store_writes_exactly_two_files_and_no_raw_when_unchanged(tmp_path) -> N
     archive.store(tmp_path, "ptt_test_1", audio, 16000, "текст", "текст")
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ptt_test_1.json",
                                                           "ptt_test_1.mp3"]
-    decode = archive.read_record(tmp_path, "ptt_test_1")["decodes"][0]
+    decode = archive.iter_decodes(archive.read_record(tmp_path, "ptt_test_1"))[0]
     assert decode["text"] == "текст"
     assert decode["raw_text"] is None
 
@@ -67,7 +67,7 @@ def test_store_keeps_raw_text_when_filtering_changed_the_text(tmp_path) -> None:
     audio = _tone(0.5, 16000)
     archive.store(tmp_path, "ptt_test_2", audio, 16000,
                   "текст", "текст\nПродолжение следует...")
-    decode = archive.read_record(tmp_path, "ptt_test_2")["decodes"][0]
+    decode = archive.iter_decodes(archive.read_record(tmp_path, "ptt_test_2"))[0]
     assert decode["raw_text"] == "текст\nПродолжение следует..."
 
 

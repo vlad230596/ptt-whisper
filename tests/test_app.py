@@ -191,6 +191,148 @@ def test_review_action_reports_a_spawn_failure_instead_of_raising(
     assert messages[0][1].get("error") is True
 
 
+def test_review_action_brings_an_already_running_window_forward(
+    app: App, monkeypatch,
+) -> None:
+    """A second click while the process this App spawned is still running must not
+    start a duplicate -- it finds the window by its fixed title and fronts it."""
+    import pushtotalk.app as app_module
+
+    proc = MagicMock()
+    proc.poll.return_value = None  # still running
+    app._review_proc = proc
+    popen = MagicMock()
+    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 4242)
+    monkeypatch.setattr(app_module.W, "IsIconic", lambda hwnd: False)
+    shown = []
+    monkeypatch.setattr(app_module.W, "ShowWindow",
+                        lambda hwnd, cmd: shown.append((hwnd, cmd)))
+    fronted = []
+    monkeypatch.setattr(app_module.W, "SetForegroundWindow", fronted.append)
+
+    app._open_review()
+
+    popen.assert_not_called()
+    assert fronted == [4242]
+    assert shown == []  # not iconic -- no need to restore it first
+
+
+def test_review_action_restores_a_minimized_window_before_foregrounding(
+    app: App, monkeypatch,
+) -> None:
+    import pushtotalk.app as app_module
+
+    proc = MagicMock()
+    proc.poll.return_value = None
+    app._review_proc = proc
+    monkeypatch.setattr(app_module.subprocess, "Popen", MagicMock())
+    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 4242)
+    monkeypatch.setattr(app_module.W, "IsIconic", lambda hwnd: True)
+    shown = []
+    monkeypatch.setattr(app_module.W, "ShowWindow",
+                        lambda hwnd, cmd: shown.append((hwnd, cmd)))
+    monkeypatch.setattr(app_module.W, "SetForegroundWindow", lambda hwnd: None)
+
+    app._open_review()
+
+    assert shown == [(4242, app_module.W.SW_RESTORE)]
+
+
+def test_review_action_spawns_again_if_the_tracked_process_already_exited(
+    app: App, monkeypatch,
+) -> None:
+    import pushtotalk.app as app_module
+
+    proc = MagicMock()
+    proc.poll.return_value = 0  # already exited
+    app._review_proc = proc
+    popen = MagicMock()
+    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
+
+    app._open_review()
+
+    popen.assert_called_once()
+
+
+def test_review_action_spawns_again_if_the_running_process_has_no_window(
+    app: App, monkeypatch,
+) -> None:
+    """The process is alive (e.g. still shutting down) but its window is already gone --
+    must fall through to spawning a fresh one rather than silently doing nothing."""
+    import pushtotalk.app as app_module
+
+    proc = MagicMock()
+    proc.poll.return_value = None
+    app._review_proc = proc
+    popen = MagicMock()
+    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 0)
+
+    app._open_review()
+
+    popen.assert_called_once()
+
+
+# ------------------------------------------------------------------ review-IPC (shared engine)
+def test_review_decode_declines_immediately_when_the_model_is_not_ready(app: App) -> None:
+    result = app._handle_review_decode(np.zeros(10, dtype=np.float32), {})
+    assert result == {"ok": False, "error": "model not loaded yet"}
+    assert app._actions.empty()  # never even queued -- nothing to wait for
+
+
+class _FakeReviewEngine:
+    ready = True
+
+    def effective_options(self, overrides=None, *, vad=True) -> dict:
+        return {"compute_type": "float16", **(overrides or {})}
+
+    def transcribe(self, audio, *, overrides=None, **kwargs):
+        return ["hello", "world"]
+
+
+def test_review_decode_is_served_from_the_worker_thread(app: App) -> None:
+    """The safety property this all exists for: the socket-accept thread (simulated
+    here by running _handle_review_decode on its own thread) never calls
+    Engine.transcribe() itself -- it only stashes the request and waits. The actual
+    decode happens wherever _run_review_decode is invoked from, exactly like every
+    other queued action app.py already has."""
+    app._engine = _FakeReviewEngine()
+    audio = np.zeros(10, dtype=np.float32)
+    outcome = {}
+
+    def call_from_accept_thread():
+        outcome["result"] = app._handle_review_decode(audio, {"speech_pad_ms": 600})
+
+    caller = threading.Thread(target=call_from_accept_thread)
+    caller.start()
+    action = app._actions.get(timeout=5.0)
+    assert action == app_module._ACTION_REVIEW_DECODE
+    app._run_review_decode()  # the worker thread's side, run here synchronously
+    caller.join(timeout=5.0)
+
+    assert outcome["result"]["ok"] is True
+    assert outcome["result"]["text"] == "hello world"
+    assert outcome["result"]["effective_options"]["speech_pad_ms"] == 600
+
+
+def test_review_decode_reports_a_transcribe_failure_without_raising(app: App) -> None:
+    class _Boom(_FakeReviewEngine):
+        def transcribe(self, audio, *, overrides=None, **kwargs):
+            raise RuntimeError("cuda went away")
+
+    app._engine = _Boom()
+    app._pending_review_decode = (np.zeros(10, dtype=np.float32), {}, {}, threading.Event())
+    result_holder = app._pending_review_decode[2]
+    done = app._pending_review_decode[3]
+
+    app._run_review_decode()  # must not raise
+
+    assert done.is_set()
+    assert result_holder["ok"] is False
+    assert "cuda went away" in result_holder["error"]
+
+
 # ------------------------------------------------------------------ rating (F2)
 class _FakeEngine:
     """Just enough of asr.Engine's surface for _transcribe() to run without CUDA."""
@@ -211,6 +353,9 @@ def test_last_entry_is_set_after_a_successful_transcribe(tmp_path, monkeypatch) 
     """What F2 rates/corrects -- set at the end of _transcribe(), right after
     archive.store() succeeds, not by re-globbing dataset/ for the newest file."""
     monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    # Must not touch the real logs/raw_captures ring on this machine -- see
+    # config.py's RAW_CAPTURE_DIR.
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
     monkeypatch.setattr(paste, "deliver", lambda text, target: paste.Outcome.OK)
     app = App()
     app._osd = None
@@ -228,9 +373,9 @@ def test_last_entry_is_set_after_a_successful_transcribe(tmp_path, monkeypatch) 
     # "Archiving"); the settings that produced this decode are in the record.
     assert not (tmp_path / f"{app._last_entry.stem}.txt").exists()
     record = archive.read_record(tmp_path, app._last_entry.stem)
-    assert record["decodes"][0]["source"] == "live"
-    assert record["decodes"][0]["settings"]["compute_type"]
-    assert record["decodes"][0]["asr_ms"] is not None
+    assert archive.iter_decodes(record)[0]["source"] == "live"
+    assert archive.iter_decodes(record)[0]["settings"]["compute_type"]
+    assert archive.iter_decodes(record)[0]["asr_ms"] is not None
     assert record["duration_s"] == 1.0
 
 

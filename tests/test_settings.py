@@ -372,6 +372,91 @@ def test_clear_asr_override_with_no_keys_clears_speech_pad_ms_too(settings_file)
     assert settings.effective_speech_pad_ms() == (cfg.SPEECH_PAD_MS, settings.CONFIG_SOURCE)
 
 
+# ------------------------------------------------------------------ audio_source
+def test_audio_source_defaults_to_config(settings_file) -> None:
+    assert settings.effective_audio_source() == (cfg.AUDIO_SOURCE, settings.CONFIG_SOURCE)
+    assert cfg.AUDIO_SOURCE == "mp3"  # the owner's deliberate default -- BACKLOG item 21
+
+
+def test_audio_source_override_wins(settings_file) -> None:
+    assert settings.set_asr_override(audio_source="raw")
+    assert settings.effective_audio_source() == ("raw", settings.SETTINGS_SOURCE)
+
+
+def test_an_invalid_audio_source_in_the_file_is_ignored(settings_file) -> None:
+    settings_file.write_text(json.dumps({"audio_source": "wav"}), encoding="utf-8")
+    assert settings.effective_audio_source() == (cfg.AUDIO_SOURCE, settings.CONFIG_SOURCE)
+
+
+def test_set_asr_override_rejects_an_invalid_audio_source(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_asr_override(audio_source="wav")
+
+
+def test_clear_asr_override_with_no_keys_clears_audio_source_too(settings_file) -> None:
+    settings.set_asr_override(audio_source="raw")
+    assert settings.clear_asr_override()
+    assert settings.effective_audio_source() == (cfg.AUDIO_SOURCE, settings.CONFIG_SOURCE)
+
+
+# ------------------------------------------------------------------ raw_capture_keep
+def test_raw_capture_keep_defaults_to_config(settings_file) -> None:
+    assert settings.effective_raw_capture_keep() == (cfg.RAW_CAPTURE_KEEP,
+                                                      settings.CONFIG_SOURCE)
+
+
+def test_raw_capture_keep_override_wins(settings_file) -> None:
+    assert settings.set_capture_override(raw_capture_keep=500)
+    assert settings.effective_raw_capture_keep() == (500, settings.SETTINGS_SOURCE)
+
+
+def test_raw_capture_keep_zero_is_a_legitimate_value(settings_file) -> None:
+    """0 means "write nothing at all" -- a real, meaningful value, not "unset"."""
+    assert settings.set_capture_override(raw_capture_keep=0)
+    assert settings.effective_raw_capture_keep() == (0, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "2", None, True])
+def test_a_bad_raw_capture_keep_in_the_file_is_ignored(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"raw_capture_keep": value}), encoding="utf-8")
+    assert settings.effective_raw_capture_keep() == (cfg.RAW_CAPTURE_KEEP,
+                                                      settings.CONFIG_SOURCE)
+
+
+def test_set_capture_override_rejects_a_negative_raw_capture_keep(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_capture_override(raw_capture_keep=-1)
+
+
+def test_set_capture_override_rejects_a_non_integer_raw_capture_keep(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_capture_override(raw_capture_keep=2.5)
+
+
+def test_set_capture_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_capture_override(hotwords="x")
+
+
+def test_clear_capture_override_goes_back_to_config(settings_file) -> None:
+    settings.set_capture_override(raw_capture_keep=500)
+    assert settings.clear_capture_override()
+    assert settings.effective_raw_capture_keep() == (cfg.RAW_CAPTURE_KEEP,
+                                                      settings.CONFIG_SOURCE)
+
+
+def test_clear_capture_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.clear_capture_override("hotwords")
+
+
+def test_raw_capture_keep_accepts_an_arbitrarily_large_value(settings_file) -> None:
+    """The owner's own machine overrides this to hundreds/thousands to accumulate real
+    investigation data -- there must be no hardcoded small cap."""
+    assert settings.set_capture_override(raw_capture_keep=10_000)
+    assert settings.effective_raw_capture_keep() == (10_000, settings.SETTINGS_SOURCE)
+
+
 # ------------------------------------------------------------------ hotkeys
 def test_hotkey_rec_defaults_to_config(settings_file) -> None:
     assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)

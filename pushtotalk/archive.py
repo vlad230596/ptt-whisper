@@ -14,8 +14,8 @@ Until 2026-08-24 an utterance grew up to five more files beside the mp3 (`.txt`,
 `.raw.txt`, `.meta.json`, `.fixed.txt`, `.rating.txt`), one per thing anybody wanted to
 record about it, and adding the ASR settings that produced a decode (BACKLOG item 18)
 would have made it six -- while still answering "which settings produced *this* text?"
-only for the single most recent decode. The record replaces all of them with one
-append-only list of decodes, each carrying its own `settings` snapshot.
+only for the single most recent decode. The record replaces all of them, and keeps every
+decode ever run against the recording, grouped by the settings that produced it.
 
 **The legacy sidecars are still read, and are never written or deleted.** 160 entries
 predate the record; `legacy_record()` reconstructs one from whatever of their files are
@@ -103,51 +103,39 @@ def decode_mp3(path: Path, target_rate: int) -> np.ndarray:
     return np.concatenate(chunks).astype(np.float32, copy=False)
 
 
-def write_last_capture(path: Path, samples: np.ndarray, sample_rate: int) -> None:
-    """Overwrite the single rolling debug capture at `path` with the *exact* float32
-    samples that were just handed to `Engine.transcribe()` -- see config.py's
-    `LAST_CAPTURE_PATH` for why this exists and why there is only ever one file.
-
-    WAV with a `pcm_f32le` stream, not `encode_mp3`'s int16-then-mp3 path: the entire
-    point is a lossless counterpart to the archived (lossy) mp3, so quantising it the
-    same way would defeat the purpose. PyAV supports `pcm_f32le` in a WAV container
-    directly (checked on this machine's PyAV before writing this), which also makes the
-    result directly listenable/inspectable, unlike a bare `.npy` dump. Verified
-    bit-identical round-trip: writing random float32 samples and decoding them back
-    (no resampler needed -- same rate in, same rate out) returns the exact same array.
-
-    Never raises, same reasoning as `store()` below: a debug convenience must not be able
-    to break a live dictation.
+def _write_wav_f32(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    """WAV with a `pcm_f32le` stream, not `encode_mp3`'s int16-then-mp3 path: the whole
+    point of every caller of this is a lossless counterpart to the archived (lossy) mp3,
+    so quantising it the same way would defeat the purpose. PyAV supports `pcm_f32le` in a
+    WAV container directly (checked on this machine's PyAV before this was written), which
+    also makes the result directly listenable/inspectable, unlike a bare `.npy` dump.
+    Verified bit-identical round-trip: writing random float32 samples and decoding them
+    back (no resampler needed -- same rate in, same rate out) returns the exact same
+    array. Raises on failure; callers that must never raise (see `write_raw_capture`)
+    wrap this themselves.
     """
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with av.open(str(path), mode="w", format="wav") as container:
-            stream = container.add_stream("pcm_f32le", rate=sample_rate)
-            stream.layout = "mono"
-            frame = av.AudioFrame.from_ndarray(
-                np.ascontiguousarray(samples, dtype=np.float32).reshape(1, -1),
-                format="flt", layout="mono",
-            )
-            frame.sample_rate = sample_rate
-            frame.pts = 0
-            for packet in stream.encode(frame):
-                container.mux(packet)
-            for packet in stream.encode(None):
-                container.mux(packet)
-        log.info("last-capture debug file refreshed: %s", path)
-    except Exception:
-        log.exception("writing last-capture debug file %s failed", path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with av.open(str(path), mode="w", format="wav") as container:
+        stream = container.add_stream("pcm_f32le", rate=sample_rate)
+        stream.layout = "mono"
+        frame = av.AudioFrame.from_ndarray(
+            np.ascontiguousarray(samples, dtype=np.float32).reshape(1, -1),
+            format="flt", layout="mono",
+        )
+        frame.sample_rate = sample_rate
+        frame.pts = 0
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
 
 
-def read_last_capture(path: Path) -> np.ndarray:
-    """The inverse of `write_last_capture`: `path` decoded back to float32 mono, with no
-    resampling (the file is always written at the rate it is later read at, so there is
-    nothing for a resampler to do -- and skipping it is what keeps the round-trip exact).
-    Used by tests and by manual comparison against the archived `.mp3` for the same
-    recording; raises like any ordinary file read, unlike the tolerant `read_*` helpers
-    below, because this is a deliberate debug lookup, not a sidecar that may legitimately
-    not exist yet.
-    """
+def _read_wav_f32(path: Path) -> np.ndarray:
+    """The inverse of `_write_wav_f32`, with no resampling (the file is always written
+    at the rate it is later read at, so there is nothing for a resampler to do -- and
+    skipping it is what keeps the round-trip exact). Raises like any ordinary file read:
+    every caller of this is a deliberate debug lookup, not a sidecar that may legitimately
+    not exist yet."""
     chunks: list[np.ndarray] = []
     with av.open(str(path)) as container:
         stream = container.streams.audio[0]
@@ -156,6 +144,129 @@ def read_last_capture(path: Path) -> np.ndarray:
     if not chunks:
         return np.zeros(0, dtype=np.float32)
     return np.concatenate(chunks).astype(np.float32, copy=False)
+
+
+# ------------------------------------------------------------------ raw capture ring
+# `<dir>/<stem>.raw.wav` -- the exact float32 samples handed to `Engine.transcribe()` for
+# `stem`, most recent `keep` recordings only. See config.py's `RAW_CAPTURE_DIR`/
+# `RAW_CAPTURE_KEEP` and CLAUDE.md's "audio_source / raw_capture_keep" decision for why
+# this exists (BACKLOG item 21): telling apart a lossy mp3 round-trip from a genuinely
+# nondeterministic GPU decode needs the *exact* bytes the model saw, and keyed by `stem`
+# it can be matched back to that same recording's independently mp3-encoded
+# dataset/<stem>.json entry -- a real matched raw/mp3 pair, for free, on every dictation
+# with `keep > 0`.
+_RAW_CAPTURE_SUFFIX = ".raw.wav"
+
+
+def _raw_capture_path(dir_path: Path, stem: str) -> Path:
+    return Path(dir_path) / f"{stem}{_RAW_CAPTURE_SUFFIX}"
+
+
+def _prune_raw_captures(dir_path: Path, keep: int) -> None:
+    """Keep only the newest `keep` files in the ring, oldest deleted first.
+
+    Sorted by the stem's own embedded timestamp (`_parse_timestamp`, the same regex
+    `list_entries` sorts the dataset by) rather than file mtime, so pruning agrees with
+    the rest of this module's idea of "newest" even if a file's mtime were ever touched by
+    something else (a backup, a copy). A name that does not match the expected shape sorts
+    last, by mtime, rather than crashing the prune.
+    """
+    def sort_key(path: Path) -> tuple[float, float]:
+        stem = path.name[: -len(_RAW_CAPTURE_SUFFIX)]
+        timestamp = _parse_timestamp(stem)
+        if timestamp is not None:
+            return (1.0, timestamp.timestamp())
+        return (0.0, _mtime(path))
+
+    files = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=sort_key, reverse=True)
+    for stale in files[keep:]:
+        with contextlib.suppress(OSError):
+            stale.unlink()
+
+
+def write_raw_capture(
+    dir_path: Path, stem: str, samples: np.ndarray, sample_rate: int, keep: int,
+) -> Path | None:
+    """Write `stem`'s exact float32 capture into the raw-capture ring at `dir_path`, then
+    prune the ring down to the newest `keep` files. Returns the path written, or None if
+    `keep <= 0` (nothing is written at all -- opting out of this costs nothing on disk)
+    or the write failed.
+
+    Called unconditionally, before transcription -- see app.py's `_transcribe()` -- so a
+    raw capture exists even for a dictation that ultimately looks like silence and gets no
+    dataset entry at all. Never raises, same reasoning as `store()` below: a debug
+    convenience must not be able to break a live dictation.
+    """
+    if keep <= 0:
+        return None
+    dir_path = Path(dir_path)
+    path = _raw_capture_path(dir_path, stem)
+    try:
+        _write_wav_f32(path, samples, sample_rate)
+        _prune_raw_captures(dir_path, keep)
+        log.info("raw capture written: %s (keep=%d)", path, keep)
+        return path
+    except Exception:
+        log.exception("writing raw capture %s failed", path)
+        return None
+
+
+def raw_capture_path_if_exists(dir_path: Path, stem: str) -> Path | None:
+    """`stem`'s file in the raw-capture ring at `dir_path`, or None if there is not one.
+
+    The non-raising counterpart to `read_raw_capture`'s "deliberate lookup" contract
+    (that one raises on a miss, the same way `_read_wav_f32` does) -- this one exists for
+    a caller that has to *decide whether to offer the option at all* before ever trying to
+    read it, which is a legitimate "maybe it's there" question rather than a bug if it
+    isn't. `read_raw_capture(dir_path, stem)` is still the way to actually read the bytes;
+    this only answers whether that call would succeed.
+    """
+    path = _raw_capture_path(Path(dir_path), stem)
+    return path if path.is_file() else None
+
+
+def read_raw_capture(dir_path: Path, stem: str | None = None) -> np.ndarray:
+    """The inverse of `write_raw_capture`: `stem`'s file in the ring at `dir_path`, or --
+    when `stem` is None -- the newest file currently in the ring. Raises like any ordinary
+    file read (including when the ring is empty), the same deliberate-lookup contract
+    `_read_wav_f32` documents.
+    """
+    dir_path = Path(dir_path)
+    if stem is None:
+        def sort_key(path: Path) -> datetime:
+            return _parse_timestamp(path.name[: -len(_RAW_CAPTURE_SUFFIX)]) or datetime.min
+
+        candidates = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=sort_key,
+                            reverse=True)
+        if not candidates:
+            raise FileNotFoundError(f"no raw captures in {dir_path}")
+        path = candidates[0]
+    else:
+        path = _raw_capture_path(dir_path, stem)
+    return _read_wav_f32(path)
+
+
+def mp3_roundtrip(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    """`samples` after an mp3 encode+decode -- what `audio_source="mp3"` (the new default,
+    see config.py's `AUDIO_SOURCE`) feeds the model instead of the untouched capture.
+
+    Reuses `encode_mp3`/`decode_mp3` back-to-back through a temp file rather than
+    reimplementing the codec path: those two are already the tested, trusted way this
+    project round-trips audio through mp3 (it is exactly what `dataset/<stem>.mp3` itself
+    goes through), and a temp file is the simplest way to chain them -- both are
+    path-based today, and an in-memory buffer would be new, unverified ground for
+    something that would then run on every single dictation. Cleans up the temp file
+    unconditionally.
+    """
+    handle, temp_name = tempfile.mkstemp(suffix=".mp3")
+    os.close(handle)
+    temp_path = Path(temp_name)
+    try:
+        encode_mp3(temp_path, samples, sample_rate)
+        return decode_mp3(temp_path, sample_rate)
+    finally:
+        with contextlib.suppress(OSError):
+            temp_path.unlink()
 
 
 # ------------------------------------------------------------------ the per-utterance record
@@ -167,24 +278,52 @@ def read_last_capture(path: Path) -> np.ndarray:
 # them any more except `ptt fix`'s editor scratch file, which is a deliberate exception
 # documented in cli.py.
 #
-# Shape, schema 1:
+# Shape, schema 2:
 #
-#     {"schema": 1, "stem": ..., "recorded_at": ..., "duration_s": ...,
+#     {"schema": 2, "stem": ..., "recorded_at": ..., "duration_s": ...,
 #      "rating": null, "correction": null,
-#      "decodes": [{"at": ..., "source": "live"|"sweep"|"review", "preset": ...,
-#                   "repeat": 0, "text": ..., "raw_text": ..., "asr_ms": ...,
-#                   "settings": {...} | null}]}
+#      "runs": [{"preset": ... | null,
+#                "settings": {...} | null,
+#                "attempts": [{"at": ..., "source": "live"|"sweep"|"review",
+#                              "repeat": 0, "text": ..., "raw_text": ...,
+#                              "asr_ms": ...}]}]}
 #
-# `decodes` is an append-only list, and that is the point of the whole format: a sweep
-# decodes the same recording under many settings for hours and appends every result here,
-# so a later decode never overwrites an earlier one, and `settings` records what was
+# The record is append-only, and that is the point of the whole format: a sweep decodes
+# the same recording under many settings for hours and appends every result here, so a
+# later decode never overwrites an earlier one, and `settings` records what was
 # *actually* in effect for that particular decode rather than what was requested. A null
 # `settings` means genuinely unknown -- only migrated historical entries have one, and it
 # stays visibly null rather than being back-filled from today's settings.json, which is
 # the exact guesswork BACKLOG item 18 asked to end.
-SCHEMA = 1
+#
+# **Schema 2 groups; schema 1 repeated.** Until 2026-08-25 the record held one flat
+# `decodes` list and every element carried its own full `settings` block -- so decoding
+# one recording eight times under the same preset wrote that same ~14-key dict eight
+# times, and the interesting part of the file (which repeat produced which text) was
+# buried in it. Schema 2 keeps exactly the same information and writes the settings once:
+# a *run* is one (preset, settings) pair, and its `attempts` are the individual decodes
+# under it. Repeating a decode with settings that are already on file therefore adds one
+# `attempts` row and nothing else.
+#
+# The grouping is storage only. A *decode* is still the unit every caller works in --
+# `make_decode()` builds one flat dict and `append_decode()` folds it into the right run;
+# `iter_decodes()` unfolds them back, each with its run's `preset`/`settings` merged in,
+# so a reader never has to know which schema the file on disk was written in.
+SCHEMA = 2
 
 VALID_SOURCES: tuple[str, ...] = ("live", "sweep", "review")
+
+# What bytes a `source="review"` decode was actually handed: the archived (once-lossy)
+# mp3, or the true lossless raw-capture-ring file for the same stem, when one still exists
+# (see `raw_capture_path_if_exists` / config.py's `RAW_CAPTURE_KEEP` -- most stems have no
+# raw capture left, since the ring keeps only a few). Deliberately not named
+# "audio_source": that word is already `asr.OVERRIDABLE`'s own mp3/raw *preprocessing*
+# knob (whether Engine.transcribe() round-trips whatever audio it is given through mp3 one
+# more time) -- a completely different question from "which file supplied the audio in the
+# first place." None means "not recorded" -- every decode before this existed, and every
+# non-review decode (a live dictation is never read back from either file; a sweep always
+# reads the archived mp3), leaves this unset rather than guessing "archived_mp3".
+VALID_CAPTURE_SOURCES: tuple[str, ...] = ("archived_mp3", "raw_capture")
 
 # Descriptive, not enforced: the keys `app.py` puts in a live decode's `settings`, so a
 # sweep and any later reader agree on the spelling. A record with more keys (a future
@@ -193,7 +332,7 @@ VALID_SOURCES: tuple[str, ...] = ("live", "sweep", "review")
 DECODE_SETTINGS_KEYS: tuple[str, ...] = (
     "compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
     "speech_pad_ms", "hotwords", "multilingual", "condition_on_previous_text",
-    "temperature", "language", "vad_filter",
+    "temperature", "language", "vad_filter", "audio_source",
 )
 
 # Cross-process serialisation. A sweep may run for hours in its own process while the app
@@ -328,7 +467,7 @@ def read_record(data_dir: Path, stem: str) -> dict | None:
     treats corruption differently -- see `_quarantine_corrupt`.
     """
     value = _read_json(record_path(data_dir, stem))
-    return value if isinstance(value, dict) else None
+    return upgrade(value) if isinstance(value, dict) else None
 
 
 def new_record(stem: str, *, duration_s: float | None = None) -> dict:
@@ -343,7 +482,7 @@ def new_record(stem: str, *, duration_s: float | None = None) -> dict:
         "duration_s": duration_s,
         "rating": None,
         "correction": None,
-        "decodes": [],
+        "runs": [],
     }
 
 
@@ -357,6 +496,7 @@ def make_decode(
     asr_ms: float | None = None,
     settings: dict | None = None,
     at: str | None = None,
+    capture_source: str | None = None,
 ) -> dict:
     """One element of `decodes`. `raw_text` only means anything when the hallucination
     filter actually changed something, so passing the unfiltered text is fine: it is
@@ -365,10 +505,27 @@ def make_decode(
 
     `settings` must be what was *in effect* for this decode, never what was requested;
     None means genuinely unknown (a migrated historical entry).
+
+    `capture_source` is one of `VALID_CAPTURE_SOURCES` or None -- see that constant for
+    why it exists and why it is not folded into `settings`. Deliberately an attempt-level
+    field, like `raw_text`, not part of what makes two decodes the same *run* (`settings`,
+    `preset`): the review window's Run button only ever varies it as a one-off toggle
+    alongside a settings change, not as a systematic sweep axis, so folding it into run
+    identity was judged not worth the complexity it would add to `_run_key`/`next_repeat`.
+    The accepted cost, named rather than hidden: repeating a Run under identical settings
+    but a different capture source lands in the same run's `attempts` and shares its
+    `repeat` numbering with the other capture source, so "attempt 2 of this run" does not
+    by itself say which bytes it decoded -- `capture_source` on the attempt itself is what
+    answers that.
     """
     if source not in VALID_SOURCES:
         raise ValueError(
             f"source must be one of {', '.join(VALID_SOURCES)}, not {source!r}")
+    if capture_source is not None and capture_source not in VALID_CAPTURE_SOURCES:
+        raise ValueError(
+            f"capture_source must be one of {', '.join(VALID_CAPTURE_SOURCES)}, "
+            f"not {capture_source!r}"
+        )
     if raw_text is not None and raw_text.strip() == text.strip():
         raw_text = None
     return {
@@ -380,7 +537,119 @@ def make_decode(
         "raw_text": raw_text,
         "asr_ms": asr_ms,
         "settings": settings,
+        "capture_source": capture_source,
     }
+
+
+# ------------------------------------------------------------------ runs: fold and unfold
+# The one place that knows schema 2's grouping. Everything above and below works in flat
+# decode dicts (`make_decode`'s shape); these three functions are the only translation.
+
+# Keys of a flat decode that belong to the *run* rather than to the attempt. Two decodes
+# agreeing on both are the same run and share one stored `settings` block; anything else
+# about them (when, by what, how long it took, what it produced) stays per attempt.
+_RUN_KEYS = ("preset", "settings")
+
+
+def _run_key(preset: Any, settings: Any) -> str:
+    """A comparable, order-insensitive identity for one run.
+
+    JSON rather than the dicts themselves because `settings` is nested and holds a
+    sequence (`temperature`): `sort_keys` makes key order irrelevant, and the dump turns
+    the tuple `effective_options()` reports into the list the file will hold, so a decode
+    recorded from a tuple and one re-read from disk fold into the same run instead of
+    silently starting a second identical block.
+    """
+    return json.dumps([preset, settings], sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _fold_decode(record: dict, decode: dict) -> None:
+    """Append one flat decode to `record`, into the run it belongs to.
+
+    Creates the run when its (preset, settings) pair is new. Never reorders or rewrites
+    an existing attempt -- `append_decode`'s whole contract -- and never rewrites an
+    existing run's `settings`, because by construction they are equal to the incoming
+    ones or this would be a different run.
+    """
+    attempt = {k: v for k, v in decode.items() if k not in _RUN_KEYS}
+    key = _run_key(decode.get("preset"), decode.get("settings"))
+    for run in record["runs"]:
+        if _run_key(run.get("preset"), run.get("settings")) == key:
+            run.setdefault("attempts", []).append(attempt)
+            return
+    record["runs"].append({
+        "preset": decode.get("preset"),
+        "settings": decode.get("settings"),
+        "attempts": [attempt],
+    })
+
+
+def iter_decodes(record: dict | None) -> list[dict]:
+    """Every decode in `record` as a flat dict -- `make_decode`'s shape, with the run's
+    `preset`/`settings` merged back into each one.
+
+    This is what every reader outside this section uses, so nothing else has to know that
+    the file groups. Order is run order, then attempt order within a run: append order for
+    anything written under one set of settings, which is what a repeat comparison wants.
+    Sort on `at` if chronological order across runs is what matters.
+    """
+    if not isinstance(record, dict):
+        return []
+    out: list[dict] = []
+    for run in record.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        for attempt in run.get("attempts") or []:
+            if isinstance(attempt, dict):
+                out.append({**attempt, "preset": run.get("preset"),
+                            "settings": run.get("settings")})
+    return out
+
+
+def next_repeat(record: dict | None, preset: Any, settings: Any) -> int:
+    """How many decodes `record` already has under exactly this (preset, settings) --
+    i.e. the `repeat` number the next one should carry.
+
+    The review window's Run button numbers its attempts with this, so pressing Run twice
+    without touching anything gives repeat 0 and 1 rather than two identical rows. It
+    reads the same run identity `append_decode` folds on, so the answer and the placement
+    cannot disagree.
+    """
+    if not isinstance(record, dict):
+        return 0
+    key = _run_key(preset, settings)
+    for run in record.get("runs") or []:
+        if isinstance(run, dict) and _run_key(run.get("preset"), run.get("settings")) == key:
+            return len(run.get("attempts") or [])
+    return 0
+
+
+def upgrade(record: dict) -> dict:
+    """`record` in the current schema. Schema 1's flat `decodes` list is folded into
+    schema 2's runs, preserving order; anything already current is returned unchanged.
+
+    In memory only -- `read_record` upgrades what it hands out so no reader ever sees a
+    schema 1 record, and `_load_for_update` upgrades before every write so an entry
+    rewrites itself into the current shape the first time anything touches it. `ptt
+    migrate-archive` does the whole archive in one go.
+    """
+    if not isinstance(record, dict):
+        return record
+    if "decodes" not in record:
+        record.setdefault("runs", [])
+        record["schema"] = SCHEMA
+        return record
+    decodes = record.pop("decodes")
+    # Not `= []`: a record can legitimately hold both, if an instance still running
+    # pre-schema-2 code appended to a record this one had already grouped. Its flat
+    # decodes are folded in on top of the runs rather than replacing them.
+    if not isinstance(record.get("runs"), list):
+        record["runs"] = []
+    for decode in decodes if isinstance(decodes, list) else []:
+        if isinstance(decode, dict):
+            _fold_decode(record, decode)
+    record["schema"] = SCHEMA
+    return record
 
 
 def _quarantine_corrupt(path: Path) -> None:
@@ -409,9 +678,9 @@ def _load_for_update(data_dir: Path, stem: str) -> dict:
     if path.exists():
         value = _read_json(path)
         if isinstance(value, dict):
-            decodes = value.get("decodes")
-            if not isinstance(decodes, list):
-                value["decodes"] = []
+            value = upgrade(value)
+            if not isinstance(value.get("runs"), list):
+                value["runs"] = []
             return value
         _quarantine_corrupt(path)
     legacy = legacy_record(data_dir, stem)
@@ -423,8 +692,13 @@ def append_decode(
 ) -> None:
     """Append one decode to `stem`'s record, creating the record if it does not exist.
 
-    Never rewrites or reorders what is already in `decodes` -- a sweep's whole contract is
-    that a pass which finished is a pass that is on disk. Durable per call: the whole
+    `decode` is a flat dict (`make_decode`'s shape); where it lands is `_fold_decode`'s
+    business -- a decode whose (preset, settings) pair is already on file adds one row to
+    that run instead of writing the settings out a second time.
+
+    Never rewrites or reorders an attempt that is already there -- a sweep's whole
+    contract is that a pass which finished is a pass that is on disk. Durable per call:
+    the whole
     record is written to a temp file, fsynced and renamed into place before this returns,
     so stopping a sweep after six passes leaves six passes in the file. Raises on a write
     failure rather than swallowing it (unlike `store()`), because a sweep that silently
@@ -438,7 +712,7 @@ def append_decode(
         record = _load_for_update(data_dir, stem)
         if duration_s is not None and record.get("duration_s") is None:
             record["duration_s"] = duration_s
-        record["decodes"].append(decode)
+        _fold_decode(record, decode)
         _write_record(path, record)
 
 
@@ -472,9 +746,7 @@ def primary_decode(record: dict | None) -> dict | None:
     """The decode a human means by "the transcription of this recording": the first live
     one, or failing that the first of any kind. Sweep and review decodes are appended
     alongside it and must never displace it in the review table."""
-    if not isinstance(record, dict):
-        return None
-    decodes = [d for d in record.get("decodes") or [] if isinstance(d, dict)]
+    decodes = iter_decodes(record)
     if not decodes:
         return None
     for decode in decodes:
@@ -496,7 +768,7 @@ def _read_text_file(path: Path | None) -> str | None:
 def legacy_record(data_dir: Path, stem: str) -> dict | None:
     """Build a record for `stem` out of whatever legacy sidecars are on disk, or None if
     there is not even a `.txt`. This is the migration, per entry: `.txt` becomes the one
-    `decodes` element (source "live", `settings` null -- what was in effect back then is
+    decode (source "live", `settings` null -- what was in effect back then is
     genuinely unknown and must not be guessed), `.raw.txt` its `raw_text`, `.meta.json`
     the `duration_s`/`asr_ms`, `.fixed.txt` the `correction`, `.rating.txt` the `rating`.
 
@@ -511,7 +783,7 @@ def legacy_record(data_dir: Path, stem: str) -> dict | None:
         meta = {}
     record = new_record(stem, duration_s=meta.get("duration_s"))
     raw = _read_text_file(data_dir / f"{stem}.raw.txt")
-    record["decodes"].append(make_decode(
+    _fold_decode(record, make_decode(
         text.strip(),
         raw_text=None if raw is None else raw.strip(),
         source="live",
@@ -540,6 +812,7 @@ class MigrationReport:
     scanned: int = 0
     created: int = 0
     already: int = 0
+    upgraded: int = 0
     corrections: int = 0
     ratings: int = 0
     with_meta: int = 0
@@ -559,10 +832,17 @@ def legacy_text_stems(data_dir: Path) -> list[str]:
 
 
 def migrate(data_dir: Path, *, dry_run: bool = False) -> MigrationReport:
-    """Write one `<stem>.json` per legacy entry in `data_dir`. Idempotent: a stem that
-    already has a record is counted and left completely alone, so running this twice
-    cannot duplicate a decode. Nothing is deleted or modified -- the sidecars stay as the
-    safety net, and removing them is a separate, deliberate decision.
+    """Bring every entry in `data_dir` up to the current record format.
+
+    Two jobs, both idempotent. A stem with no `<stem>.json` gets one built from whatever
+    legacy sidecars it has. A stem whose record is an older schema is rewritten in the
+    current one -- schema 1's flat `decodes` folded into schema 2's runs (`upgrade`),
+    which is a pure regrouping: the same decodes, the same order, the same texts, with
+    each distinct (preset, settings) pair stored once instead of once per repeat.
+
+    A record already in the current schema is counted and left completely alone, so
+    running this twice cannot duplicate anything. No sidecar is deleted or modified --
+    they stay as the safety net, and removing them is a separate, deliberate decision.
     """
     data_dir = Path(data_dir)
     report = MigrationReport()
@@ -573,7 +853,27 @@ def migrate(data_dir: Path, *, dry_run: bool = False) -> MigrationReport:
         report.scanned += 1
         path = record_path(data_dir, stem)
         if path.exists():
-            report.already += 1
+            existing = _read_json(path)
+            if not isinstance(existing, dict) or "decodes" not in existing:
+                report.already += 1
+                continue
+            # An older schema on disk: regroup it in place. `upgrade` never invents or
+            # drops a decode, so this is safe to run over the whole archive repeatedly.
+            if dry_run:
+                report.upgraded += 1
+                continue
+            try:
+                with _record_lock(path):
+                    current = _read_json(path)
+                    if not isinstance(current, dict) or "decodes" not in current:
+                        report.already += 1
+                        continue
+                    _write_record(path, upgrade(current))
+            except OSError:
+                log.exception("upgrading %s failed", stem)
+                report.failed.append(stem)
+                continue
+            report.upgraded += 1
             continue
         record = legacy_record(data_dir, stem)
         if record is None:
@@ -583,7 +883,7 @@ def migrate(data_dir: Path, *, dry_run: bool = False) -> MigrationReport:
             report.corrections += 1
         if record.get("rating") is not None:
             report.ratings += 1
-        first = record["decodes"][0]
+        first = iter_decodes(record)[0]
         if record.get("duration_s") is not None or first.get("asr_ms") is not None:
             report.with_meta += 1
         if dry_run:

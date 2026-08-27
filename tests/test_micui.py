@@ -116,6 +116,7 @@ def test_asr_snapshot_reflects_the_effective_settings(chooser, settings_file) ->
     assert chooser._asr_snapshot["batch_size"] == (cfg.BATCH_SIZE, settings.CONFIG_SOURCE)
     assert chooser._asr_snapshot["speech_pad_ms"] == (cfg.SPEECH_PAD_MS,
                                                        settings.CONFIG_SOURCE)
+    assert chooser._asr_snapshot["audio_source"] == (cfg.AUDIO_SOURCE, settings.CONFIG_SOURCE)
 
 
 def test_asr_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
@@ -130,13 +131,31 @@ def test_asr_snapshot_picks_up_a_batch_mode_override(chooser, settings_file) -> 
     assert chooser._asr_snapshot["batch_mode"] == ("sequential", settings.SETTINGS_SOURCE)
 
 
+def test_asr_snapshot_picks_up_an_audio_source_override(chooser, settings_file) -> None:
+    settings.set_asr_override(audio_source="raw")
+    chooser._refresh_asr_snapshot()
+    assert chooser._asr_snapshot["audio_source"] == ("raw", settings.SETTINGS_SOURCE)
+
+
+def test_capture_snapshot_reflects_the_effective_settings(chooser, settings_file) -> None:
+    chooser._refresh_capture_snapshot()
+    assert chooser._capture_snapshot["raw_capture_keep"] == (cfg.RAW_CAPTURE_KEEP,
+                                                              settings.CONFIG_SOURCE)
+
+
+def test_capture_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
+    settings.set_capture_override(raw_capture_keep=10)
+    chooser._refresh_capture_snapshot()
+    assert chooser._capture_snapshot["raw_capture_keep"] == (10, settings.SETTINGS_SOURCE)
+
+
 def test_saving_unchanged_asr_values_reports_nothing_changed(chooser, settings_file) -> None:
     chooser._refresh_asr_snapshot()
     snapshot = chooser._asr_snapshot
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
-        snapshot["speech_pad_ms"][0],
+        snapshot["speech_pad_ms"][0], snapshot["audio_source"][0],
     )
     assert hint == "Nothing changed."
 
@@ -147,7 +166,7 @@ def test_saving_a_restart_field_says_restart(chooser, settings_file) -> None:
     hint = chooser._apply_asr_values(
         "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
-        snapshot["speech_pad_ms"][0],
+        snapshot["speech_pad_ms"][0], snapshot["audio_source"][0],
     )
     assert "restart PushToTalk to apply" in hint
     assert "next dictation" not in hint
@@ -160,6 +179,7 @@ def test_saving_a_live_field_says_next_dictation(chooser, settings_file) -> None
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], 4, snapshot["speech_pad_ms"][0],
+        snapshot["audio_source"][0],
     )
     assert "applies to the next dictation" in hint
     assert "restart" not in hint
@@ -175,11 +195,24 @@ def test_saving_batch_mode_says_next_dictation(chooser, settings_file) -> None:
     hint = chooser._apply_asr_values(
         snapshot["compute_type"][0], snapshot["model_dir"][0], "batched",
         snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
-        snapshot["speech_pad_ms"][0],
+        snapshot["speech_pad_ms"][0], snapshot["audio_source"][0],
     )
     assert "applies to the next dictation" in hint
     assert "restart" not in hint
     assert settings.effective_batch_mode() == ("batched", settings.SETTINGS_SOURCE)
+
+
+def test_saving_an_audio_source_change_says_next_dictation(chooser, settings_file) -> None:
+    chooser._refresh_asr_snapshot()
+    snapshot = chooser._asr_snapshot
+    hint = chooser._apply_asr_values(
+        snapshot["compute_type"][0], snapshot["model_dir"][0], snapshot["batch_mode"][0],
+        snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
+        snapshot["speech_pad_ms"][0], "raw",
+    )
+    assert "applies to the next dictation" in hint
+    assert "restart" not in hint
+    assert settings.effective_audio_source() == ("raw", settings.SETTINGS_SOURCE)
 
 
 def test_saving_a_mix_mentions_both(chooser, settings_file) -> None:
@@ -188,6 +221,7 @@ def test_saving_a_mix_mentions_both(chooser, settings_file) -> None:
     hint = chooser._apply_asr_values(
         "int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
         snapshot["batch_above_sec"][0], 4, snapshot["speech_pad_ms"][0],
+        snapshot["audio_source"][0],
     )
     assert "restart PushToTalk to apply" in hint
     assert "applies to the next dictation" in hint
@@ -200,13 +234,57 @@ def test_saving_updates_the_snapshot_so_a_second_save_is_a_no_op(
     snapshot = chooser._asr_snapshot
     chooser._apply_asr_values("int8", snapshot["model_dir"][0], snapshot["batch_mode"][0],
                               snapshot["batch_above_sec"][0], snapshot["batch_size"][0],
-                              snapshot["speech_pad_ms"][0])
+                              snapshot["speech_pad_ms"][0], snapshot["audio_source"][0])
     hint = chooser._apply_asr_values("int8", snapshot["model_dir"][0],
                                      snapshot["batch_mode"][0],
                                      snapshot["batch_above_sec"][0],
                                      snapshot["batch_size"][0],
-                                     snapshot["speech_pad_ms"][0])
+                                     snapshot["speech_pad_ms"][0],
+                                     snapshot["audio_source"][0])
     assert hint == "Nothing changed."
+
+
+# ------------------------------------------------------------------ raw_capture_keep
+def test_saving_unchanged_raw_capture_keep_reports_nothing_changed(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_capture_snapshot()
+    hint = chooser._apply_capture_values(chooser._capture_snapshot["raw_capture_keep"][0])
+    assert hint == "Nothing changed."
+
+
+def test_saving_a_changed_raw_capture_keep_says_next_dictation(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_capture_snapshot()
+    hint = chooser._apply_capture_values(10)
+    assert "applies to the next dictation" in hint
+    assert "restart" not in hint
+    assert settings.effective_raw_capture_keep() == (10, settings.SETTINGS_SOURCE)
+
+
+def test_saving_updates_the_capture_snapshot_so_a_second_save_is_a_no_op(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_capture_snapshot()
+    chooser._apply_capture_values(10)
+    hint = chooser._apply_capture_values(10)
+    assert hint == "Nothing changed."
+
+
+@pytest.mark.parametrize("asr_hint,capture_hint,expected", [
+    ("Nothing changed.", "Nothing changed.", "Nothing changed."),
+    ("compute_type: restart PushToTalk to apply", "Nothing changed.",
+     "compute_type: restart PushToTalk to apply"),
+    ("Nothing changed.", "raw_capture_keep: applies to the next dictation",
+     "raw_capture_keep: applies to the next dictation"),
+    ("compute_type: restart PushToTalk to apply",
+     "raw_capture_keep: applies to the next dictation",
+     "compute_type: restart PushToTalk to apply; "
+     "raw_capture_keep: applies to the next dictation"),
+])
+def test_combine_save_hints(asr_hint, capture_hint, expected) -> None:
+    assert micui._combine_save_hints(asr_hint, capture_hint) == expected
 
 
 # ------------------------------------------------------------------ batch_mode combo
@@ -246,6 +324,7 @@ def test_on_batch_mode_changed_hides_and_shows_the_batch_above_row(chooser) -> N
 
 def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file) -> None:
     chooser._refresh_asr_snapshot()
+    chooser._refresh_capture_snapshot()
     snapshot = chooser._asr_snapshot
     chooser._dpg = _FakeDpg({
         micui._ASR_COMPUTE: "int8",
@@ -254,10 +333,35 @@ def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file)
         micui._ASR_BATCH_ABOVE: snapshot["batch_above_sec"][0],
         micui._ASR_BATCH_SIZE: snapshot["batch_size"][0],
         micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
+        micui._ASR_AUDIO_SOURCE: snapshot["audio_source"][0],
+        micui._ASR_RAW_KEEP: chooser._capture_snapshot["raw_capture_keep"][0],
     })
     chooser._on_asr_save_clicked()
     assert "restart PushToTalk to apply" in chooser._dpg.values[micui._ASR_HINT]
     assert settings.effective_compute_type() == ("int8", settings.SETTINGS_SOURCE)
+
+
+def test_on_asr_save_clicked_also_saves_raw_capture_keep(chooser, settings_file) -> None:
+    """One Save button, two settings.py calls -- both the ASR field and the capture-only
+    field must land when both are touched in the same click."""
+    chooser._refresh_asr_snapshot()
+    chooser._refresh_capture_snapshot()
+    snapshot = chooser._asr_snapshot
+    chooser._dpg = _FakeDpg({
+        micui._ASR_COMPUTE: snapshot["compute_type"][0],
+        micui._ASR_MODEL_DIR: snapshot["model_dir"][0],
+        micui._ASR_BATCH_MODE: snapshot["batch_mode"][0],
+        micui._ASR_BATCH_ABOVE: snapshot["batch_above_sec"][0],
+        micui._ASR_BATCH_SIZE: snapshot["batch_size"][0],
+        micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
+        micui._ASR_AUDIO_SOURCE: snapshot["audio_source"][0],
+        micui._ASR_RAW_KEEP: 10,
+    })
+    chooser._on_asr_save_clicked()
+    hint = chooser._dpg.values[micui._ASR_HINT]
+    assert "applies to the next dictation" in hint
+    assert "restart" not in hint
+    assert settings.effective_raw_capture_keep() == (10, settings.SETTINGS_SOURCE)
 
 
 # ------------------------------------------------------------------ mic reset
@@ -458,6 +562,7 @@ def test_model_widgets_live_under_the_model_tab(chooser, monkeypatch) -> None:
     dpg = _run_build(chooser, monkeypatch)
     for tag in (micui._ASR_COMPUTE, micui._ASR_MODEL_DIR, micui._ASR_BATCH_MODE,
                micui._ASR_BATCH_ABOVE_ROW, micui._ASR_BATCH_ABOVE, micui._ASR_BATCH_SIZE,
+               micui._ASR_AUDIO_SOURCE, micui._ASR_RAW_KEEP,
                micui._ASR_SOURCES, micui._ASR_HINT):
         assert dpg.tag_tab[tag] == "Model"
 

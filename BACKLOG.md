@@ -272,16 +272,30 @@ both the status display and the control surface:
 
 ## 6. Corrections in the archive, and regression tests built on them
 
-**Update — the interactive half is done.** `ptt review` (a standalone window,
-`pushtotalk/review.py`) and `ptt fix` (`pushtotalk/cli.py`) both exist now: browsing,
-searching, replaying, correcting/confirming a verdict, editing `HOTWORDS` and
-re-transcribing a recording immediately to compare against the archived text, all
-through the `.fixed.txt` scheme described below (`archive.list_entries`/`archive.verdict`
-classify, `archive.confirm_correct`/`archive.write_correction` write). **What is still
-open is the automated regression run** described under "The regression run" further
-down: a CER sweep across every `.fixed.txt` pair, run as a deliberate check before and
-after a change to `HOTWORDS`, the prompt, VAD or the model, rather than something clicked
-through by hand one recording at a time. That part has not been built.
+**Update — the interactive half is done, and grew past what this item asked for.** `ptt
+review` (a standalone window, `pushtotalk/review.py`) and `ptt fix` (`pushtotalk/cli.py`)
+both exist: browsing, searching, replaying, correcting/confirming a verdict, all through
+the scheme described below — which now lives in the record's `correction` field rather
+than in a `.fixed.txt` (`archive.list_entries`/`archive.verdict` classify,
+`archive.confirm_correct`/`archive.write_correction` write).
+
+On 2026-08-25 the window became a **repair bench**, on the owner's framing that the mode
+is wanted "не столько для review, сколько для исправления кривого текста": all eleven
+`asr.OVERRIDABLE` options plus the named presets from `pushtotalk/presets.py` are editable
+on the spot, **Run** decodes the selected recording under them and appends the result, and
+any two attempts are diffed word by word (`pushtotalk/textdiff.py` — red removed, green
+added, grey common, punctuation as its own token). Run is idempotent-friendly by design:
+pressing it twice unchanged records a second attempt, which is the cheapest possible answer
+to "was that the setting or the GPU?". See CLAUDE.md's "The review window is a repair
+bench" for the reasoning.
+
+**What is still open is the automated regression run** described under "The regression run"
+further down: a CER sweep across every recorded correction, run as a deliberate check
+before and after a change to `HOTWORDS`, the prompt, VAD or the model, rather than
+something clicked through by hand one recording at a time. That part has not been built —
+though the archive it would read is now much richer than when this was written, since every
+recording carries every decode ever run against it together with the settings that
+produced it.
 
 **What:** every utterance is already kept as `dataset\ptt_<stamp>.mp3` + `.txt` (plus
 `.raw.txt` when the hallucination filter changed something). What is missing is a
@@ -1613,227 +1627,24 @@ evidence" — not an action taken here: **`settings.json` was not touched by thi
 
 ---
 
-## 19. A second local model as a post-ASR cleanup layer (fillers, false starts, abandoned thoughts) — desk research only, nothing measured on this machine
+## 19. A second local model as a post-ASR cleanup layer (fillers, false starts, abandoned thoughts)
 
-The owner asked for this after seeing it in a comparable dictation app: a small local LLM
-that takes the ASR text and removes speech disfluencies — «ну», «э-э», «как бы», repeated
-words, false starts, and self-abandoned thoughts ("сделай красным, нет, синим") — before
-the paste. Everything below is **desk research plus arithmetic**. The only numbers taken
-on this machine are `nvidia-smi`'s and the dataset length stats; **no model was
-downloaded, converted, or timed here.** Treat every latency figure as an estimate with a
-named derivation, not a measurement.
+**Moved out.** The desk research, four measurement passes, ten models, the golden-reference
+methodology and every negative result now live in [LOCAL_LLM.md](LOCAL_LLM.md); the harness
+is [`tools/llmclean/`](tools/llmclean/README.md). This entry stays for the item number,
+which other entries cross-reference.
 
-### First: this machine is not the machine CLAUDE.md describes
-
-`nvidia-smi`, 2026-08-24: **NVIDIA GeForce RTX 4060 Ti, 16380 MiB, compute capability
-8.9** (Ada, sm_89) — not the RTX 5080 / sm_120 that CLAUDE.md's "Goals and hard
-constraints" and the whole float16-vs-int8 decision are written against, and not the
-GTX 1650 Ti the second-machine notes describe. This matters twice over for this item:
-
-- **The `CUBLAS_STATUS_NOT_SUPPORTED` int8 breakage does not apply here.** That is a
-  cuBLAS-on-sm_120 kernel gap (see CLAUDE.md's first decision and item 9); sm_89 has real
-  DP4A/int8 tensor-core support, the same reason `int8_float16` worked on the sm_75 card.
-  So int8 is on the table on this GPU for *both* layers.
-- **It changes the VRAM budget in the owner's favour, and is the cheapest thing to try
-  first.** CLAUDE.md's own second-machine measurement: `int8_float16` decoded the real
-  dataset clips to byte-identical transcripts, 4.2x-4.8x faster, at roughly half the VRAM
-  (3827 MiB -> 1939 MiB). If that reproduces here, one line in `settings.json`
-  (`"compute_type": "int8_float16"`) frees ~1.9 GB for the second layer *and* cuts ASR
-  time. **Worth measuring on its own, before any of the rest of this item** — it is a
-  settings change with an existing, tested override mechanism behind it, and it is useful
-  whether or not the LLM layer ever ships.
-
-### The real VRAM budget is smaller than "16 GB minus Whisper"
-
-Measured with PushToTalk **not** running, an ordinary desktop up (browsers, VS Code,
-Discord, Electron apps): **6406 MiB already in use, 9704 MiB free.** Windows desktop
-compositing and every Chromium process take their cut and it grows with the session.
-
-| | fp16 Whisper | int8_float16 Whisper |
-|---|---:|---:|
-| desktop, measured | 6.4 GB | 6.4 GB |
-| `large-v3` resident | ~3.8 GB | ~1.9 GB |
-| left for the second layer | **~5.9 GB** | **~7.8 GB** |
-
-So the honest ceiling to design against is **4-5 GB of weights**, not 12. That rules out
-the 27B/32B class outright (Qwen3.8-27B, RuadaptQwen3-32B, T-pro: 17 GB+ at Q4) and makes
-a 9B the upper bound rather than the comfortable middle.
-
-### What the utterances actually look like — the latency problem is the tail, not the median
-
-`dataset/` on this machine, 155 transcripts (excluding `.raw`/`.fixed`/`.rating`):
-
-| | words | chars |
-|---|---:|---:|
-| median | 22 | 143 |
-| mean | 46 | 292 |
-| p90 | 85 | 535 |
-| max | 811 | 5232 |
-
-A cleanup pass has to *emit* the whole utterance, so generation length is about input
-length, and decode time is bandwidth-bound. The RTX 4060 Ti 16 GB has **288 GB/s** — low
-for its VRAM size; a published llama.cpp figure for this exact card is **48 tok/s on an 8B
-Q4_K_M**, which scales to roughly **90-100 tok/s for a 4B Q4** and **~150 tok/s for a 2B
-Q4**. Russian on a stock Qwen tokenizer runs about 2.5 chars/token, so:
-
-| model | median utterance | p90 | worst archived |
-|---|---:|---:|---:|
-| 4B Q4, stock tokenizer | ~0.6 s | ~2.3 s | ~22 s |
-| 4B Q4, Russian-extended tokenizer | ~0.3 s | ~1.2 s | ~11 s |
-| 2B Q4, stock tokenizer | ~0.4 s | ~1.4 s | ~14 s |
-
-Prefill of a fixed system prompt is cheap (~1500-3000 tok/s on this card for a 4B) and is
-a constant prefix, so it is cacheable across dictations and can be treated as ~0 after the
-first call.
-
-Read against the 0.3-0.7 s of ASR the log actually shows, **the median case is
-acceptable and the tail is not**: a long dictation would more than double an already-slow
-path, and it is the *same* long, fluent, pause-free utterances that items 14/16/17/18 are
-about — the ones that already go wrong. Two consequences for any design here: the layer
-must be length-gated or segmented, and it must never be on the critical path in a way
-that can make a dictation *fail* rather than merely arrive unpolished.
-
-### Candidate models, ranked for this specific job
-
-- **`RefalMachine/RuadaptQwen3-4B-Instruct` (GGUF available) — try this first.**
-  `Qwen3-4B-Instruct-2507` with the tokenizer replaced by extended `cl100k` + 48k Russian
-  tokens, continued Russian pretraining, then LEP. The model card claims **up to 2x
-  faster Russian generation** at equal text, which is the one number that matters for a
-  layer on the paste path. Apache-2.0. Quant sizes from the GGUF repo: Q4_K_M 2.49 GB,
-  Q5_K_M 2.88 GB, Q6_K 3.3 GB, Q8_0 4.27 GB — **Q5_K_M or Q6_K fits either Whisper
-  budget above.** Recommended sampling on the card is temperature 0.0-0.3, which suits a
-  deterministic edit task. Caveat: the card publishes **no** benchmark comparison against
-  base Qwen3-4B, and LEP-adapted models can lose instruction-following polish — so the
-  base model below is the control it must be measured against, not a formality.
-- **`Qwen/Qwen3.5-4B` (non-thinking mode) — the control, and the fallback.** Released
-  Feb/Mar 2026, Apache-2.0, 201 languages incl. Russian, hybrid Gated DeltaNet + sparse
-  MoE, 256K context. Unsloth publishes llama.cpp-compatible GGUFs (~5.5 GB at 4-bit by
-  their table, which includes context overhead). Newest *small* family: Qwen3.6 (Apr
-  2026) shipped only 27B/35B-A3B, and Qwen3.8-27B (Aug 2026) is out of budget — so 3.5's
-  small series is still the current generation at this size. Two frictions: the stock
-  tokenizer doubles the Russian token count (table above), and the multimodal/hybrid
-  architecture needs a recent llama.cpp, unlike a plain dense Qwen3.
-- **`Qwen3.5-2B` / `Qwen3.5-0.8B` — only if 4B latency proves unacceptable.** See the
-  DRES numbers below before reaching for these.
-- **`Qwen3.5-9B` Q4/Q5 (~6-7 GB) — the quality ceiling that still fits**, and only with
-  Whisper on `int8_float16`. DRES has Qwen3-8B as the best open sub-10B on this exact
-  task.
-- **Not recommended: Vikhr.** Russian-specific and well-documented, but the family is
-  built on Mistral-7B / Llama-3.2 bases from 2024; RuadaptQwen3 is the same idea (vocab
-  adaptation + Russian continued pretraining) on a two-generation-newer base.
-
-### How good will it actually be? DRES says: useful, not clean
-
-`arXiv:2509.20321` (DRES) is the only controlled benchmark found for this task —
-human-annotated Switchboard, text-level, disfluency removal isolated from ASR error.
-Findings that bear directly on this item:
-
-- **Sub-10B open models land at F1 67-71** (Qwen3-8B 70.9, Llama-3B 67.5) against
-  GPT-4o-mini at 82.4. Scale barely helps in the open family: Llama-70B scored 68.9,
-  ~1 point over Llama-3B.
-- **Very small models fall off a cliff**: Qwen3-0.6B F1 52.0. This is the argument against
-  the 0.8B/2B tier being the default.
-- **Segmenting the input helps a lot** — GPT-4o went 76.1 -> 82.4 on segmented input.
-  That is free advice worth taking: split on sentence boundaries and clean each segment.
-- **Few-shot is not reliably better than zero-shot**; some families over-edit when given
-  exemplars.
-- **Reasoning-mode models systematically over-delete fluent content.** So: non-thinking
-  mode, always, for this task.
-- It is **English/Switchboard**. No Russian benchmark for disfluency removal was found.
-  Whatever the number is here has to be measured locally.
-
-Set expectations accordingly: a local 4B will reliably strip «ну»/«э-э»/repetitions and
-will *sometimes* over-delete real content. That is the whole reason the design below is
-built around making over-deletion impossible to reach the clipboard silently.
-
-### Design constraints this project's existing rules already impose
-
-- **The dictation must never be lost.** Same rule as `archive.store()` and the paste
-  target: if the cleanup fails, times out, or fails validation, paste the raw ASR text and
-  say nothing. The layer is an improvement, never a dependency.
-- **Deletion-only, verified structurally.** DRES treats this as token-level deletion, and
-  that is exploitable: after generation, check the output's words are a **subsequence** of
-  the input's words (comparing case-folded, punctuation-stripped). If they are not, reject
-  and paste raw. That makes an invented word or a paraphrase structurally unable to reach
-  the clipboard, rather than something a prompt is trusted to prevent — the same shape of
-  guarantee `looks_unpunctuated()` and the hallucination blocklist go for.
-- **Greedy / temperature 0**, so the same input gives the same output and a bad case can be
-  reproduced from the archive — the single biggest problem items 14/16/17 kept hitting.
-- **Both texts get archived.** The raw ASR text stays the `.txt`; the cleaned text needs
-  its own sidecar (the `.raw.txt`/`.fixed.txt` scheme already establishes the convention
-  and `archive.verdict()` already reads it). Without that, there is no way to evaluate the
-  layer after the fact, and the F2 rating flow is exactly the instrument for judging it.
-- **Off by default, opt-in per machine through `settings.json`** — one more key, not a
-  second override mechanism, per CLAUDE.md's rule. Sensible shape: `"llm_polish": "off" |
-  "light"`, with `"light"` meaning fillers + false starts and nothing else. There is no
-  case for a "rewrite for concision" level here; that is a different feature and a much
-  worse failure mode.
-- **In-process, no external process at run time**, per the stack rules. That rules out
-  Ollama and LM Studio as the runtime (fine as a *bench* tool for the eval below).
-
-### Runtime: two viable options, and the second one is less obvious
-
-- **`llama-cpp-python` with CUDA.** GGUF, Q4-Q6, in-process, prompt-prefix KV reuse,
-  batched decode of several segments at once (which on a bandwidth-bound card is close to
-  free and is what makes the segmentation advice above also a *speed* fix for the p90/max
-  rows). sm_89 is an ordinary build target — the Blackwell/`compute_120` wheel problems
-  that fill the issue trackers are the *other* machine's problem, not this card's. Cost:
-  a new native dependency, and its own CUDA runtime alongside the one `cudalibs.preload()`
-  already manages.
-- **CTranslate2 — already pinned at 4.8.1, and its 4.8 docs list Qwen 3 (text) and
-  Gemma 3/4 (text) among supported decoder-only models.** That would mean **no new native
-  dependency at all**: same library, same `cudalibs.preload()`, same "GPU inference,
-  in-process" story, and on sm_89 its int8 path is usable (a 4B is ~4.3 GB int8, ~8 GB
-  float16 — so int8 or nothing, on this budget). Costs: a conversion step per model, no
-  Q4/Q5-grade quantisation, no chat-template handling, and RuadaptQwen3's replaced
-  tokenizer is an unknown through the converter. Genuinely worth an hour before committing
-  to a second inference stack — the dependency discipline in this project is one of the
-  reasons it still works.
-- **Not viable:** vLLM (Windows), Ollama/LM Studio (external process).
-
-### The thing that has to be built before any of this can be judged: an eval set
-
-`dataset/` here has **155 transcripts, 4 `.fixed.txt`, 1 `.rating.txt`.** There is no
-ground truth to score against, and DRES's numbers are English. So the first real work item
-is not a model download:
-
-1. Pick ~40 archived transcripts, weighted toward the long and disfluent ones (the `Flag`
-   column in `ptt review` and `looks_unpunctuated()` already surface candidates), and
-   hand-write the intended cleaned output for each. This doubles as the regression corpus
-   item 6 asks for.
-2. Score candidates on it: deletion precision/recall against the hand-written target, plus
-   wall-clock per utterance, plus how often the subsequence check rejects the output.
-3. Only then decide between RuadaptQwen3-4B and Qwen3.5-4B, and between llama.cpp and
-   CTranslate2.
-
-### One alternative worth keeping in view
-
-Disfluency removal is natively a **token-tagging** problem, not a generation problem. A
-fine-tuned encoder (ruBERT-class, ~0.5 GB) would run in tens of milliseconds instead of
-seconds, is deletion-only *by construction* rather than by post-hoc verification, and
-would sidestep the entire tail-latency table above. It needs labelled training data — which
-is exactly what the eval set in step 1 starts to accumulate, and what `dataset/` will keep
-producing for free. Not a first step, but the right end state if the LLM layer proves
-useful and its latency proves annoying.
-
-### Sources
-
-- Qwen3.5 small series (0.8B/2B/4B/9B): <https://huggingface.co/Qwen/Qwen3.5-4B>,
-  <https://unsloth.ai/docs/models/qwen3.5>
-- RuadaptQwen3-4B-Instruct + GGUF quant sizes:
-  <https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct>,
-  <https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF>; method paper
-  <https://link.springer.com/article/10.1134/S1064562425700322>
-- DRES disfluency-removal benchmark: <https://arxiv.org/abs/2509.20321>
-- CTranslate2 4.8 supported models:
-  <https://opennmt.net/CTranslate2/guides/transformers.html>
-- RTX 4060 Ti 16 GB llama.cpp throughput: <https://www.localscore.ai/accelerator/7>
-- Vikhr family: <https://arxiv.org/abs/2405.13929>
+Where it stands, in four lines: llama.cpp with a Q4_K_M GGUF, not CTranslate2 (which works
+in-process with no new dependency but is 4x slower); prompt v2 of the six in
+`tools/llmclean/common.py`; `Qwen3-4B-Instruct-2507` at 554 ms median or
+`YandexGPT5-Lite-8B` at 612 ms for slightly better edits. Not good enough to paste
+unattended — best deletion precision measured is 42.2% — so it would ship as a suggestion
+the owner confirms, if it ships. Not built.
 
 
 ---
 
-## 20. The first full sweep: one repeat over 163 recordings x 8 presets, and what it did and did not settle
+## 20. The settings sweep: 8 presets over the whole archive, and the finding that the decodes are deterministic
 
 **Run 2026-08-25, `tools/sweep.py --repeats 1`**: 1304 decodes, 0 failures, ~1.1 h wall
 clock on the reference RTX 5080 (float16). Every result is in `dataset/<stem>.json` with
@@ -1898,13 +1709,40 @@ matching / no longer matching `archive.looks_unpunctuated`.
 comment` are not in `HALLUCINATIONS`, so that entire English tail survived filtering. The
 raw material is in the record.
 
-**What is not settled, and why the next step is repeats rather than more presets.** This is
-**one** repeat. Item 18's whole lesson -- and the reason `pad600` was a candidate at all --
-is that single runs do not survive repeat testing. Everything above has exactly the
-evidential weight of the claims that collapsed today.
+**Answered 2026-08-26 by five complete repeats: the decodes are deterministic, so the
+numbers above stand.** The caution this section originally carried -- "this is one repeat,
+and item 18's lesson is that single runs do not survive repeat testing" -- turned out to be
+the wrong worry. `--repeats 8` was started and stopped after repeats 1-5 finished (7715
+sweep decodes, 0 failures, ~24 h). Across all 1418 (recording, arm) pairs with five
+complete repeats, **13 differ between repeats: 0.9%**. The 4-repeat and 5-repeat numbers
+are identical -- the same 13 pairs, the same 8 recordings -- so the fifth repeat found
+nothing the fourth had not.
+
+That reframes what repeat-testing is for here. Variation lives **between settings, not
+between runs**, which is also why item 18 kept getting clean 0/5 and 5/5 splits rather than
+anything in between: within one setting the result is stable. So the single-repeat table
+above is reproducible, and `pad600` really does fix 6 recordings and break 4.
+
+**Where the non-determinism does live is worth more than the rest of the sweep.** All 13
+unstable pairs are concentrated in 8 recordings, and 7 of the 8 are long: 589, 145, 116,
+115, 92, 87 and 53 seconds (the eighth is a 4 s clip with no intelligible speech, where
+every arm hallucinates something different). Length is necessary but not sufficient --
+only 6 of the 18 recordings over 60 s are unstable in any arm. Where a pair is unstable it
+is *fully* unstable: 3-4 distinct texts out of 4-5 runs, not an occasional wobble. The
+spread is large enough to matter -- `prompt` on `ptt_20260819_193118_51` ranges 1023 to
+1729 characters, which means the "Bye bye." x30 degeneration recorded above is
+**intermittent**, present in some runs of that arm and absent in others.
+
+**So the useful next run is not more repeats of everything.** It is many repeats of the
+handful of recordings that actually vary, which is where every degeneration bug in items
+14/16/17 lives. 18 recordings over 60 s is 43 minutes of audio; 8 arms x 20 repeats over
+just those costs 13-17 h -- the same GPU time as finishing repeats 6-8 over the whole
+corpus, for 20 observations per unstable case instead of the 20th byte-identical copy of a
+short phrase. `tools/sweep.py` has no `--min-duration` flag yet; that is the one-line gap
+between this note and that run.
 
 ```
-uv run python tools/sweep.py --repeats 8     # repeat 1 is on disk; this continues at 2
+uv run python tools/sweep.py --repeats 8     # repeats 1-5 on disk, 6 partial; resumes
 uv run python tools/sweep_report.py --repeat N
 ```
 
@@ -1914,3 +1752,286 @@ repeated-word and length-growth checks promoted out of `sweep_report.py` into so
 `archive.py` exposes, since they catch a class the existing heuristic cannot; and
 combination arms (`prompt` + `no_condition` is the interesting one) once the single factors
 have been repeat-tested.
+
+---
+
+## 22. Loose ends left by the repair bench (2026-08-25)
+
+Small, concrete, and all of them noticed while building the review window's Run/diff pass
+rather than guessed at. None blocks the workflow.
+
+- **`hotwords` has no persistent editor any more.** The old "Re-run with these hotwords"
+  button wrote `settings.json`; the new hotwords box is one of eleven per-call override
+  fields and deliberately does not save (an experiment must not repoint the live dictation
+  a background instance is doing at that moment). The key still exists and is still read
+  fresh on every `transcribe()`; it is just set by hand now. A field in the chooser's
+  "Model" tab, next to the other five ASR settings, is the obvious home for it — that tab
+  is where a *preference* is made, which is exactly the distinction the review window is
+  now on the other side of.
+
+- **A whole-archive "apply these settings to everything" is one loop away.** The Run
+  button decodes one recording under an arbitrary override set; `tools/sweep.py` decodes
+  the whole archive under named presets. What is missing is the third: take whatever is in
+  the panel right now and run it over every recording (or every one flagged `!`), so a
+  candidate found on one bad dictation can be checked corpus-wide without dropping to the
+  console and editing a preset. The pieces all exist.
+
+- **Grouping is currently 6% *larger* on disk, and will stay that way until repeats
+  happen.** Schema 2 stores each (preset, settings) pair once, but every decode on file
+  today is a unique pair — one attempt per run, so only the nesting overhead is paid
+  (1.93 MB → 2.04 MB over 171 records). This is not a problem, it is a note against
+  quoting the format as a size win: it becomes one from the second repeat of any arm, and
+  `tools/sweep.py --repeats 8` would make it dramatic.
+
+- **The legacy sidecar readers are dead weight now.** `entry_text`, `entry_correction`,
+  `read_rating`, `read_meta` and `legacy_record` all still fall back to `.txt`/`.raw.txt`/
+  `.fixed.txt`/`.meta.json`/`.rating.txt`, which were deleted from `dataset/` on
+  2026-08-25. They were kept because an instance running pre-change code would still write
+  them until restarted. Once that is certainly no longer true anywhere, the fallbacks are
+  deletable — cheap to regret, cheap to keep, so this is a note rather than a task.
+
+- **Run no longer blocks the window -- done, 2026-08-25.** The decode runs on a worker
+  thread and `_poll_run` picks the result up once per rendered frame, which is what let the
+  Run button grow a real progress bar. The estimate behind it is the median real-time
+  factor of the archive's *own* decodes, so the very first Run of a session already gets a
+  percentage rather than waiting to calibrate. What is still single-threaded: the model
+  load blocks the worker, not the window, and shows elapsed seconds instead of a
+  percentage, because nothing here knows how long a 3 GB load takes.
+
+- **An empty transcript is still recorded as a decode.** `app.py` refuses to archive a
+  dictation that decodes to nothing; Run records it, because "these settings produce
+  nothing on this recording" is a real and useful result (it happened immediately on
+  `ptt_20260819_162829_31`, which is pure hallucination and comes back empty after the
+  blocklist). Deliberate, but worth stating so it does not look like a bug.
+
+**Added by the split-view pass (2026-08-25):**
+
+- **A pane cannot show a coloured diff *and* be editable.** `My text (editable)` is a Dear
+  PyGui input, which has no per-token colouring, so the pane opposite it draws the whole
+  inline diff instead of its own half (`textdiff.side(..., "both")`). It works and nothing
+  is hidden, but the editable side is the one place in the window where a change is not
+  colour-coded. A read/edit toggle per pane would fix it and is not built.
+
+- **Neither pane scrolls in step with the other.** Two long transcripts side by side wrap
+  differently, so line 40 on the left is not line 40 on the right, and each child window
+  scrolls on its own. Synchronised scrolling needs the diff laid out on a shared line grid
+  (blank filler lines opposite an insertion), which is a different renderer from the one
+  that is there.
+
+- **`Save as Reference` saves `_my_text`, never a pane.** Deliberate -- a reference is
+  something a person decided on -- but it means "the right pane is the good one, save it"
+  is two clicks (`-> mine`, then save) rather than one. If that turns out to be the common
+  path, a `Save this pane as Reference` button is the obvious addition.
+
+---
+
+## 21. IN PROGRESS, started 2026-08-25 -- an explicit audio filter before ASR, to reproduce (without lossy audio) whatever the mp3 round-trip is doing to suppress decode degeneration
+
+**Why this is here, and why now.** Items 14, 16 and 17 each independently found the same
+direction on a knife-edge decode: the exact raw audio degenerates (run-on/unpunctuated, or
+ALL-CAPS, or foreign-script leakage), and the *lossy* archived `.mp3` of the same recording
+(`float32 -> int16 -> libmp3lame -> float32`) decodes clean or does not reproduce the bug.
+2026-08-25 added a fourth, deliberately-controlled data point on `ptt_20260825_153105_2`
+(18.2 s): 5 repeat decodes from the raw capture (`archive.read_last_capture`, lossless) came
+back **byte-identical to each other, every time, and always the bad run-on transcript**; 5
+repeat decodes of the same recording from the archived mp3 came back **byte-identical to
+each other, every time, and always the good, correctly-punctuated transcript.** Both sets
+are recorded in `dataset/ptt_20260825_153105_2.json` under `preset="stability_raw"` /
+`preset="stability_mp3"`. No temperature fallback fired in any of the 10 decodes
+(`temperature_fallbacks=0` throughout), which weakens items 14/16/17's leading
+temperature-fallback-context-collapse hypothesis as *the* mechanism, at least for this
+stamp -- something about the raw sample values themselves, not sampling, decided the branch
+deterministically both ways.
+
+Four stamps, one consistent direction, is a real pattern, not proof. The owner's read of it
+(not yet independently re-derived here): this is unlikely to be "mp3-ness" as such -- more
+likely the lossy encode's psychoacoustic/quantisation step is incidentally acting as a noise
+filter, and an explicit, lossless noise/denoise filter applied to the raw samples before
+`Engine.transcribe()` might reproduce the same stabilising effect without throwing away
+audio quality. That is the thing to build and test here, following this project's own
+established rule for exactly this kind of claim (items 10/14/16/17/18/20): a single-run or
+few-stamp finding does not get to become a default until it survives repeat-decode
+determinism checks and a corpus-wide sweep.
+
+**The owner wants this actively investigated now, not queued.** This entry is the working
+log for that investigation -- expect it to grow "Update, ..." sections the same way items
+10/14/16/17/18/20 did, rather than staying static like the rest of this file.
+
+**Structural constraint that shapes the whole plan: raw audio is not kept historically.**
+`dataset/` holds exactly two files per recording, mp3 + json, on purpose (CLAUDE.md's
+"Archiving" decision, and item 22's own note above about the format staying that way). The
+*only* lossless raw audio that has ever existed past the moment of decode is whatever is
+currently sitting in the one rolling `logs/last_capture.wav` (overwritten every dictation --
+see CLAUDE.md's "A rolling, lossless, single-file capture" decision) plus the handful of
+one-off renamed copies an investigation happened to save in time (`logs/last_captureBug.wav`
+from item 17; `logs/last_capture_ptt_20260825_153105_2_raw.wav` from this entry). So:
+
+- A corpus-wide "raw vs mp3" comparison **cannot** be reconstructed retroactively over the
+  full archive -- there is no raw audio left for the other ~190 recordings.
+- What **can** be mined for free, right now, with no GPU time at all: every record already
+  distinguishes `source="live"` (decoded from raw, at the moment of capture) from every other
+  decode (`"review"`/`"sweep"`, always decoded from the archived mp3 via
+  `archive.decode_mp3`). That is the exact same comparison items 14/16/17/18 kept
+  re-deriving one stamp at a time, sitting unmined across every record that happens to carry
+  both kinds of decode. **Step 1**, first because it costs nothing: walk `dataset/*.json`,
+  for every record with a `source="live"` decode *and* at least one non-live decode, compare
+  `archive.looks_unpunctuated()` (and the repeated-word-run check item 20 says lives in
+  `tools/sweep_report.py` and should be promoted into something reusable) on the live decode
+  against the non-live ones. This turns "4 anecdotal stamps" into a real sample size before
+  anything else is built.
+- **Step 2, a genuine decision, not a default to slide into:** going forward, should more
+  raw audio be kept than the single rolling file, purely so this class of investigation has
+  real data instead of one-off manual saves? Options in increasing cost: widen the rolling
+  capture to a small ring (last N, not last 1); or persist raw audio permanently alongside
+  the mp3 for recordings that get F2-rated "bad" only (the cases actually worth re-examining,
+  not the whole archive); or leave it exactly as-is and accept that this class of
+  investigation only ever gets to use whatever was rescued in time, as happened here.
+  Whichever is chosen, say so explicitly here -- the two-files-only rule was a deliberate
+  decision (CLAUDE.md), and quietly growing a third file for some recordings is exactly the
+  kind of scope creep that rule exists to prevent.
+
+**Step 3: the filter itself, once step 1's mining says whether this is worth building
+at all.** Two candidates, cheapest first:
+
+- **Literal mp3 round-trip as an explicit preprocessing step.** `archive.encode_mp3` +
+  `archive.decode_mp3` already exist and are already proven to produce the stabilising
+  effect on the one controlled test run so far -- reusing them as a filter (`audio_filter =
+  "mp3_roundtrip"`, applied to `audio` right before `Engine.transcribe()`) is close to free
+  to prototype and gives a second, deliberately-designed data point on the very same
+  mechanism items 14/16/17 and this entry stumbled into by accident. Costs real audio
+  fidelity (it *is* lossy), which is exactly what the owner wants to avoid if a real filter
+  can get the same effect more cheaply.
+- **An actual denoise/noise-gate filter on the raw samples** -- a spectral gate, a simple
+  noise gate, or a lowpass -- as the owner's actual hypothesis: not mp3-ness, some kind of
+  noise-floor suppression. Nothing in this project's dependency set does this today (PyAV
+  covers container/codec work, not DSP); would need either a small hand-rolled filter (numpy
+  is already a dependency) or a new one, which is exactly the kind of dependency-discipline
+  question item 19 raised for the LLM-cleanup layer and should be answered the same
+  deliberate way here, not by reaching for the first package that shows up in a search.
+
+**Design constraints already established elsewhere in this project, which apply here too:**
+
+- One factor at a time, `presets.py`'s own rule (see its module docstring) -- do not
+  entangle the filter question with `speech_pad_ms`/`multilingual`/etc., which are still
+  themselves unsettled (items 16/17/18/20).
+- Repeat-decode determinism before trusting any single result -- item 14's rule, already
+  applied once in this entry's own opening finding (5/5 both ways), and required again
+  before any filter variant is treated as more than a lucky run.
+- A corpus sweep (`tools/sweep.py`'s shape) before any project-wide default changes -- items
+  10 and 20's rule. `settings.json` is where a per-machine preference goes once there is
+  real evidence (CLAUDE.md's `settings.json` section); a `config.py` default does not move
+  on a handful of stamps.
+- **The owner's initial ask was for a setting "active by default."** Given items 10/14/16/
+  17/18/20 all explicitly warn against defaulting anything on the strength of a few stamps,
+  the working plan here is: build it off-by-default first (same shape as `llm_polish` in
+  item 19, or `batch_mode`'s `"adaptive"` opt-in), get it repeat-tested and corpus-swept, and
+  revisit "on by default" as a decision made *from* that evidence -- which may well end up
+  agreeing with the owner's instinct, given how consistent the direction has been so far, but
+  should say so explicitly rather than skip the step every other lever in this file went
+  through.
+
+**Update, 2026-08-25 -- step 1 run, and it complicates the picture rather than confirming
+it.** Two versions of the free, no-GPU mining step 1 asked for, over all 174 records on
+disk (`archive.iter_decodes`, flagged with `archive.looks_unpunctuated()` OR a
+longest-repeated-word-run >= 6):
+
+- **Naive version -- every non-live decode against the live one, regardless of settings.**
+  167 records have both a live and at least one non-live decode. Only **13 confirm** the
+  hypothesis (live bad, every non-live decode clean) against **12 counter-examples** (live
+  clean, some non-live decode bad) -- close to a coin flip, not the 4/4 the opening finding
+  suggested. **This comparison is confounded and its near-parity result should not be
+  trusted either way**: almost every non-live decode on this archive comes from
+  `tools/sweep.py`'s 8 named presets (item 20), which deliberately vary
+  `speech_pad_ms`/`multilingual`/`condition_on_previous_text`/`temperature`/`batch_mode`/
+  `initial_prompt` -- so "non-live decode was bad" is very often explained by a
+  deliberately-adverse preset (`batched` alone accounts for a measured 7.4% punctuation-loss
+  rate per item 20), not by anything about mp3 vs raw.
+- **Matched version -- only non-live decodes whose `settings` dict is byte-identical to the
+  live decode's (the actual same-run comparison, isolating audio source alone).** Only
+  **3 records** on the whole archive qualify (`archive.read_record`/`_run_key`'s own
+  identity), because a same-settings mp3-sourced repeat only happens when someone reruns
+  `ptt review`'s Run button with the panel untouched (this session's opening finding) or a
+  sweep preset happens to exactly match what was live at capture time (rare, since
+  `settings.json` drifts over time -- item 18's own `speech_pad_ms: 500` leftover is a
+  concrete example of exactly that drift). Of those 3: **1 confirms** (`ptt_20260825_131922_2`,
+  live bad / matched mp3-decode clean), **0 counter-examples**, 2 both-clean. Combined with
+  today's repeat-tested `ptt_20260825_153105_2` (also confirms, 5/5 both ways), that is
+  **2 confirming matched-settings stamps, 0 counter-examples**, out of an admittedly tiny
+  n=4.
+
+**Reading it:** the cheap, broad mining does not settle this -- it is answering a different,
+confounded question ("does *any* non-live decode look worse", which is mostly a question
+about sweep presets). The narrow, apples-to-apples comparison stays consistent with the
+hypothesis so far but has almost no statistical power, because genuinely matched
+same-settings raw/mp3 pairs barely exist on this archive by construction. **This is itself
+the finding that answers step 2's question**: mining the existing archive further will not
+produce real evidence here, because the archive was never built to contain matched pairs.
+Getting real numbers requires either (a) deliberately generating matched pairs going
+forward -- e.g. every live dictation also gets a same-settings mp3-sourced repeat appended
+automatically, cheap in GPU time since these are short recordings -- or (b) widening raw
+retention per step 2's options above so a real corpus of raw audio accumulates to sweep
+later the way `tools/sweep.py` already sweeps mp3s. Neither is decided yet; scripts for both
+the naive and matched mining above are in the session scratchpad
+(`mine_live_vs_mp3.py`, `mine_live_vs_mp3_matched.py`), not committed -- promote whichever
+approach is chosen into something `archive.py`/`tools/` exposes properly rather than
+re-deriving this ad hoc again.
+
+**Update, 2026-08-25 -- step 2 decided, and the setting from the original ask got built.**
+The owner, having seen the analysis above, made the call explicitly rather than leaving
+step 2 open any longer: the raw float32 capture is real evidence enough, right now, to make
+the mp3 round-trip the *default* audio the model decodes, not a queued, off-by-default
+experiment -- overriding this entry's own working-plan note above ("build it
+off-by-default first ... revisit on-by-default as a decision made from evidence"). That
+revisit happened; this is its resolution, not a deviation from the project's own rule about
+defaults.
+
+Two new `settings.json`-overridable options, both following the project's established
+pattern exactly (config.py default, `effective_*()` accessor, `set_*override()`/
+`clear_*override()`, read fresh per call, `ptt doctor`/chooser parity where the existing
+ASR keys already have it):
+
+- **`audio_source`** (`"mp3"` default, `"raw"` the alternative) -- config.py's
+  `AUDIO_SOURCE`, `settings.effective_audio_source()`/`VALID_AUDIO_SOURCES`, one of
+  `asr.OVERRIDABLE`. `Engine.transcribe()` round-trips the incoming audio through
+  `archive.mp3_roundtrip()` (new: `encode_mp3` + `decode_mp3` back-to-back through a temp
+  file, reusing both exactly rather than reimplementing the codec path) before either
+  pipeline sees it, when the effective value is `"mp3"`. This directly answers this
+  entry's "Step 3" cheapest candidate ("literal mp3 round-trip as an explicit
+  preprocessing step") -- built, not merely prototyped, and now the project default rather
+  than an opt-in filter. The denoise/noise-gate alternative under Step 3 was not built:
+  the mp3 round-trip needed no new dependency and reused fully-tested code, so it stayed
+  the cheaper thing to ship first; revisit the DSP alternative only if the mp3 round-trip
+  itself turns out not to hold up under wider sweeping.
+- **`raw_capture_keep`** (config.py default `2`) -- directly answers this entry's own Step
+  2 question ("should more raw audio be kept than the single rolling file"), choosing the
+  first of its three listed options (a small ring) over the other two (permanent
+  retention for F2-rated-bad recordings only, or leaving it as one file). `logs/
+  last_capture.wav` (the single always-overwritten file this entry's "Structural
+  constraint" paragraph describes) is gone, replaced by `logs/raw_captures/<stem>.raw.wav`,
+  an N-deep ring pruned to the newest `raw_capture_keep` files by the stem's own embedded
+  timestamp (`archive.write_raw_capture`/`read_raw_capture`; see CLAUDE.md's "audio_source
+  / raw_capture_keep" decision for the full mechanism). `2` is deliberately conservative
+  for a machine that does not care about this investigation; the owner's own machine
+  overrides it to a large value in `settings.json` to accumulate real data going forward.
+
+**This closes this entry's own step 2 gap outright, going forward.** Every dictation with
+`raw_capture_keep > 0` now produces a real matched raw/mp3 pair for free, with no extra
+GPU time and no separate mining script: `app.py` writes the untouched capture to the raw
+ring (`archive.write_raw_capture`, keyed by `stem`) *and* `archive.store()` independently
+mp3-encodes that same untouched capture into the permanent `dataset/<stem>.mp3` -- both
+from the same true raw source, both timestamped by the same `stem`, so they can always be
+matched back to each other by name. This is exactly the "(a) deliberately generating
+matched pairs going forward" option the paragraph above left undecided, minus even the
+extra GPU-time cost it worried about: no extra decode is needed to produce the pair, only
+the (already-cheap, already-audited-never-to-raise) extra disk write of the raw side. What
+this does *not* do by itself is a fresh corpus sweep or repeat-decode determinism check
+of the *new* default at scale (this entry's own "design constraints" list, and items
+10/14/16/17/18/20's rule) -- the data to run that now accumulates automatically, but
+running it is still open work.
+
+`tools/sweep.py` and the review window's Run button both force `audio_source="raw"`
+explicitly, since their own input is already `archive.decode_mp3()` of the permanent
+archive (i.e. already once-lossy) -- taking the new `"mp3"` default there would silently
+apply a second, redundant round-trip on top of already-degraded audio. `presets.py`
+deliberately has no `audio_source` preset arm for the same reason: it would always be
+overridden right back to `"raw"` by both of its callers, making it a silent no-op.

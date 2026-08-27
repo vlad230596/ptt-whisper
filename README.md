@@ -167,17 +167,20 @@ microphone](#choosing-the-microphone).
   autostart; `ptt doctor` checks every step a fresh machine can fail.
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
   dictating into elevated windows without a UAC prompt at every login.
-- **Every utterance archived** as an `.mp3` + `.txt` pair, which is the raw material for
-  extending the vocabulary from your own misses.
+- **Every utterance archived** as an `.mp3` + one `.json`, which is the raw material for
+  extending the vocabulary from your own misses. The JSON records every decode ever run
+  against that recording, grouped by the settings that produced it, so repeating a decode
+  adds a row rather than another copy of the settings.
 - **A review window (`ptt review`, or the tray menu's "Review dataset")** over that
-  archive: search it, replay a recording, correct or confirm its transcription, edit
-  `HOTWORDS` and re-transcribe the same recording immediately to see whether the change
-  actually helped — no restart. Columns show character count, recording duration, real
-  ASR decode time, any F2 rating, and a flag for the exact unpunctuated/all-caps shape
-  this project has been chasing (see [Known limitations](#known-limitations)) — duration/
-  ASR time/rating only populate for recordings archived from now on. `ptt fix` is the
-  console equivalent for the ten seconds right after a bad paste.
-- **372 tests**, including ones that build a real window and inject real keystrokes and
+  archive, which is a repair bench as much as a review table: search it, replay a
+  recording, and re-decode it under a named preset or hand-edited settings until the text
+  is right — **Run** as many times as you like, nothing is overwritten, and a progress bar
+  says how far along the decode is. The comparison is a split screen: point either half at
+  any attempt, at the saved reference, or at your own live text, and the two are diffed
+  word by word — red for what was removed, green for what was added, grey for what both
+  agree on, so a lost full stop reads as one red mark instead of a wall of changed text.
+  `ptt fix` is the console equivalent for the ten seconds right after a bad paste.
+- **622 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling, Ctrl+V/Ctrl+C and the rating popup are covered rather
   than assumed.
 
@@ -195,7 +198,7 @@ ptt autostart off
 ptt mic                      # choose the microphone, with a live level meter
 ptt mic --reset              # forget the choice, go back to config.py's default (if any)
 ptt devices                  # list microphones (+ media sessions) and resolve the chosen one
-ptt review                   # browse dataset/, replay audio, correct it, tweak HOTWORDS and re-run
+ptt review                   # browse dataset/, replay, re-decode under new settings, diff the results
 ptt fix                      # mark the most recent dictation correct, or open it to correct
 ptt fix --ok                 # mark it correct as-is, no editor
 ptt run                      # foreground, logs on the console
@@ -263,9 +266,10 @@ was chosen; read them before changing a number.
 > the rest belong in a settings file that can be edited without touching the source;
 > `config.py` holding them is a stage this project has not moved past yet. `settings.json`
 > already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
-> `batch_size` under the chooser's "Model" tab, `HOTWORDS` from the review window
-> (`ptt review`, see [Reviewing and correcting the
-> archive](#reviewing-and-correcting-the-archive)), and the two remaining hotkeys
+> `batch_size` under the chooser's "Model" tab, `HOTWORDS` (by hand — the review window's
+> hotwords box is a per-decode experiment now and deliberately does not save; see
+> [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive)), and the
+> two remaining hotkeys
 > themselves under the chooser's "Hotkeys" tab — nine settings so far (down from eleven:
 > Settings/Review/Quit no longer have a chord to override at all). That last one is
 > view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
@@ -336,43 +340,70 @@ or not anything happened to be selected. If something was selected, it is captur
 synthetic Ctrl+C, told apart from "nothing selected" by the clipboard's own change
 counter, then the clipboard is put back exactly as it was — this is a read, not a paste,
 so whatever you actually had copied is still there afterwards) and, if it differs from
-the original transcript, saved as the correction — the same `<stamp>.fixed.txt` mechanism
-`ptt review`/`ptt fix` already write, alongside a new `<stamp>.rating.txt` for whichever
-button you clicked. If nothing was selected, the click just records the rating. F2 rates
+the original transcript, saved as the correction — the same field of `<stamp>.json` that
+`ptt review`/`ptt fix` write, alongside the rating for whichever button you clicked. If
+nothing was selected, the click just records the rating. F2 rates
 whichever dictation this run of PushToTalk made most recently; if you haven't dictated
 anything yet this run, it says so instead of opening the popup.
 
 ## Reviewing and correcting the archive
 
-**`ptt review`** opens a standalone window over `dataset/`: search the archived
-dictations by their text, select one to see the full transcript, replay its audio, and
-either **Save correction** (edit the text field first) or **Mark correct as-is** — both
-write a `<stamp>.fixed.txt` next to the pair, which is the verdict: absent means not
-reviewed, identical to the archived `.txt` means confirmed correct, differing means a
-recorded correction. The table also shows character count, recording duration, real ASR
-decode time, any F2 rating, and a flag ("!" for the exact unpunctuated/all-caps shape
-this project has been chasing, "[raw]" when the hallucination filter dropped something) —
-duration, ASR time and rating show an em dash for recordings archived before this existed,
-since neither was stored anywhere before now. The same window has a `HOTWORDS` field,
-pre-filled with whatever is currently in effect: edit it and click **Re-run with these
-hotwords** to re-transcribe the selected recording immediately and read the new text next
-to the old one — the change is saved to `settings.json` (the same override mechanism the
-"ASR (this machine)" section above uses) and takes effect with no restart, so trying a
-vocabulary tweak no longer means editing `config.py` and restarting the app per attempt.
-Re-running never writes `.fixed.txt` by itself; that stays an explicit, separate click.
+**`ptt review`** opens a standalone window over `dataset/`. The top half is the archive:
+search the dictations by their text, select one to see everything recorded about it, and
+replay its audio. The table shows the verdict, any F2 rating, how many decodes are on
+file, character count, recording duration, real ASR decode time, and a flag ("!" for the
+exact unpunctuated/all-caps shape this project has been chasing, "[raw]" when the
+hallucination filter dropped something).
+
+The bottom half is why it exists: **fixing a transcript by re-decoding it rather than by
+retyping it.** Pick a **Preset** — the same named arms `tools/sweep.py` uses (`pad600`,
+`temp0`, `no_condition`, `batched`, `mono`, `prompt`, …) — or edit any of the eleven ASR
+options by hand, and press **Run**. A progress bar next to the button shows how far along
+the decode is (elapsed seconds while the model loads the first time, then a real
+percentage), and the window stays responsive throughout. The result is appended to the
+recording's `<stamp>.json`. Nothing is overwritten and nothing is a dead end: press Run
+again with the same settings to see whether a difference was the setting or the GPU, change
+one option and press it again, and every attempt stays on file with the settings that
+produced it. Running **never** writes `settings.json` — the overrides live for exactly one
+decode, so an experiment here cannot repoint the dictation the background instance is
+doing at the same moment.
+
+Every attempt appears in the **Decodes** table, with the settings that actually differ
+between them called out per row.
+
+**The comparison is a split screen.** Above each half is a dropdown choosing what it
+shows: any attempt, `Reference (saved)` (the correction on file), or `My text (editable)`
+— a live text box you can type in. The two halves are diffed word by word: red for what
+the left has and the right does not, green for what the right added, grey for what both
+agree on. Punctuation is its own token, so a transcript that lost its full stops shows as
+a handful of red marks rather than as every sentence having changed. The halves start on
+the original dictation and the newest attempt; a Run moves the right one onto the attempt
+it just produced and leaves the left one alone, so the thing you are comparing against
+stays put. **Copy** puts a half's text on the clipboard (the coloured halves are not
+mouse-selectable, so this is the way to get text out of them), and **-> mine** pulls one
+into the editable box.
+
+When one attempt is right: **-> mine** to pull it in, fix the last word by hand if needed,
+then **Save as Reference** to record it. **Mark correct as-is** records the archived
+transcript unchanged. Those two are the only things that write a verdict — absent means not
+reviewed, identical to the transcript means confirmed correct, differing means a recorded
+correction — and Run is never one of them.
 
 **`ptt fix`** is the same verdict mechanism from the console, for the moment right after
 a paste comes out wrong — the ten seconds where a correction is actually worth making,
 not a review session hours later. `ptt fix --ok` marks the most recent dictation correct
 as-is; `ptt fix <stamp>` targets a specific one; `ptt fix` with neither seeds a
-`.fixed.txt` from the archived `.txt` (unless one already exists, in which case it is
-left alone) and opens it in the default editor — save it there to record the correction.
+`<stamp>.fixed.txt` scratch file from the archived transcript (unless one already exists,
+in which case it is left alone) and opens it in the default editor — save it there to
+record the correction. That scratch file is the one exception to "exactly two files per
+recording": `os.startfile` hands the editor a path and returns, so there has to be a path
+whose contents an ordinary Ctrl+S turns into a correction.
 F2 above is the same idea reachable without leaving the keyboard, for right after a paste
 rather than a later session.
 
 None of this is a fine-tuning pipeline yet; it is the material one would need for one,
 and the browsing/correcting/re-running half of BACKLOG.md item 6. The other half —
-an automated character-error-rate regression sweep across every `.fixed.txt` pair,
+an automated character-error-rate regression sweep across every recorded correction,
 run before and after a change to `HOTWORDS` or the model — is still open.
 
 ## What happens on a dictation
@@ -516,8 +547,10 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `text.py` | Segment joining and the hallucination filter |
 | `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C |
 | `media.py` | Pausing and resuming players over SMTC |
-| `archive.py` | mp3 + txt archiving via PyAV, and reading it back (verdicts, ratings, timing) |
-| `review.py` | The dataset review window (`ptt review`): browse, replay, correct, re-run |
+| `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, verdicts, ratings, timing) |
+| `presets.py` | Named ASR override sets, shared by `ptt review` and `tools/sweep.py` |
+| `textdiff.py` | Word-level diff of two transcripts, for the review window's split view |
+| `review.py` | The dataset review window (`ptt review`): browse, replay, re-decode, split-screen diff, correct |
 | `rating.py` | The F2 popup: rate the last dictation, capture a correction |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |

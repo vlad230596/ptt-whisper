@@ -8,11 +8,12 @@ setting flow, and a program that rewrites its own source is worse than a program
 two settings files. So `settings.json` holds the handful of values the app changes about
 itself, and overrides the matching name in config.py.
 
-Ten keys live here now, not one: `mic`, seven ASR settings that are genuinely
+Twelve keys live here now, not one: `mic`, eight ASR settings that are genuinely
 per-machine because they depend on the GPU installed, or are worth trying out live
 before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
-`batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms` -- and two hotkey
-overrides, `hotkey_rec`, `hotkey_mark`. `float16` is mandatory on this machine's RTX
+`batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`, `audio_source` --
+one small group of its own, `raw_capture_keep`, and two hotkey overrides,
+`hotkey_rec`, `hotkey_mark`. `float16` is mandatory on this machine's RTX
 5080 (sm_120 has no int8
 kernels -- see config.py), but a different GPU may support int8 just fine, and
 hand-editing Python to change it on a second machine is exactly the friction this file
@@ -28,12 +29,24 @@ same "try it live before committing" reason as `hotwords`, added 2026-08-24 afte
 session found `speech_pad_ms=500` (faster-whisper's own default is 400) fixed a run-on/
 unpunctuated decoding bug on one long recording -- see config.py's own comment and
 BACKLOG item 16 for why that fix stays opt-in rather than the new project default.
+`audio_source` (`"mp3"`/`"raw"`, added 2026-08-25) is the newest ASR key and, unlike
+every other one here, its `config.py` default (`"mp3"`) is a deliberate owner call made
+*after* seeing the analysis -- see BACKLOG item 21 and CLAUDE.md's "audio_source /
+raw_capture_keep" decision: repeated evidence found the raw float32 capture more prone to
+Whisper's decode-degeneration bug than the same audio after an mp3 round-trip.
+`raw_capture_keep` is not an ASR decoding option at all -- it does not reach
+`Engine.transcribe()`, it only tells `app.py` how many recent raw captures to keep on disk
+for investigating exactly that question (see `archive.write_raw_capture`) -- so it lives
+in its own small key group, `_CAPTURE_KEYS`, rather than folded into `_ASR_KEYS`, the same
+reasoning `_HOTKEY_KEYS` is already kept separate for.
+
 Restart semantics differ by key, because the resident model is built once at startup and
 there is no reload path: changing `compute_type` or `model_dir` needs a restart to take
 effect, same as editing config.py directly would; `batch_mode`, `batch_above_sec`,
-`batch_size`, `hotwords` and `speech_pad_ms` are read fresh on every transcription, so
-they apply to the very next dictation. The two
-`hotkey_*` keys are a third restart tier of their own: `app.py` reads them once at
+`batch_size`, `hotwords`, `speech_pad_ms` and `audio_source` are read fresh on every
+transcription, so they apply to the very next dictation -- `raw_capture_keep` likewise
+applies to the very next dictation, read fresh by `app.py` before every raw-capture write.
+The two `hotkey_*` keys are a third restart tier of their own: `app.py` reads them once at
 startup to build the keyboard hook, so a change here needs a restart same as
 `compute_type`/`model_dir` do, but for a different reason -- there is no live
 teardown/reinstall of `WH_KEYBOARD_LL` (that is real, separate work, tracked in
@@ -88,8 +101,11 @@ VALID_COMPUTE_TYPES = ("float16", "float32", "int8", "int8_float16", "int8_float
 # each one does.
 VALID_BATCH_MODES = ("adaptive", "sequential", "batched")
 
+# What Engine.transcribe() actually feeds the model -- see AUDIO_SOURCE in config.py.
+VALID_AUDIO_SOURCES = ("mp3", "raw")
+
 _ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
-            "hotwords", "speech_pad_ms")
+            "hotwords", "speech_pad_ms", "audio_source")
 
 # Parallel to _ASR_KEYS but kept separate on purpose: hotkeys are not an ASR setting,
 # they are read once at startup rather than fresh per transcription, and their
@@ -101,6 +117,14 @@ _HOTKEY_CFG_NAMES = {
     "hotkey_rec": "HOTKEY_REC",
     "hotkey_mark": "HOTKEY_MARK",
 }
+
+# Also parallel to _ASR_KEYS, and kept separate for the same shape of reason as
+# _HOTKEY_KEYS: `raw_capture_keep` never reaches Engine.transcribe(), it only tells
+# app.py how many recent raw captures to keep on disk (see archive.write_raw_capture) --
+# it is not a decoding option, so folding it into the ASR group would misdescribe it. One
+# key today; a group of one is still a group, not a special case, so a second capture-only
+# setting has somewhere to go without inventing a fourth mechanism.
+_CAPTURE_KEYS = ("raw_capture_keep",)
 
 
 def path(override: str | Path | None = None) -> Path:
@@ -293,6 +317,11 @@ def effective_speech_pad_ms(override: str | Path | None = None) -> tuple[int, st
     return _effective_nonnegative_int("speech_pad_ms", "SPEECH_PAD_MS", override=override)
 
 
+def effective_audio_source(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_str("audio_source", "AUDIO_SOURCE",
+                          valid=VALID_AUDIO_SOURCES, override=override)
+
+
 def initial_prompt_for(hotwords: str) -> str:
     """The `initial_prompt` formula: the same terms, comma-joined, with the framing that
     teaches the model to spell them the way they are written.
@@ -321,7 +350,7 @@ def initial_prompt_for(hotwords: str) -> str:
 
 def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
     """Validate and save whichever of compute_type/model_dir/batch_mode/batch_above_sec/
-    batch_size/hotwords/speech_pad_ms are passed, in one write.
+    batch_size/hotwords/speech_pad_ms/audio_source are passed, in one write.
 
     Unknown keys are a programming error, not a user one, so they raise rather than
     being silently dropped like an invalid *value* is elsewhere in this module.
@@ -373,18 +402,60 @@ def set_asr_override(override: str | Path | None = None, **kwargs: Any) -> bool:
                 or speech_pad_ms < 0:
             raise ValueError("speech_pad_ms must be a non-negative integer")
         values["speech_pad_ms"] = speech_pad_ms
+    if "audio_source" in kwargs:
+        audio_source = str(kwargs["audio_source"]).strip()
+        if audio_source not in VALID_AUDIO_SOURCES:
+            raise ValueError(
+                f"audio_source must be one of {', '.join(VALID_AUDIO_SOURCES)}, "
+                f"not {kwargs['audio_source']!r}"
+            )
+        values["audio_source"] = audio_source
     if not values:
         return True
     return save(values, override)
 
 
 def clear_asr_override(*keys: str, override: str | Path | None = None) -> bool:
-    """Go back to whatever config.py says for the given ASR keys (all seven if none
+    """Go back to whatever config.py says for the given ASR keys (all eight if none
     given)."""
     unknown = set(keys) - set(_ASR_KEYS)
     if unknown:
         raise ValueError(f"not a settings.json ASR key: {', '.join(sorted(unknown))}")
     return _clear_keys(keys or _ASR_KEYS, override)
+
+
+# ------------------------------------------------------------------ raw capture ring
+def effective_raw_capture_keep(override: str | Path | None = None) -> tuple[int, str]:
+    return _effective_nonnegative_int("raw_capture_keep", "RAW_CAPTURE_KEEP",
+                                      override=override)
+
+
+def set_capture_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save `raw_capture_keep`, the one key in `_CAPTURE_KEYS` today --
+    same shape as `set_asr_override`, kept as a separate function because this group is
+    not an ASR setting (see the module docstring)."""
+    unknown = set(kwargs) - set(_CAPTURE_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json capture key: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    if "raw_capture_keep" in kwargs:
+        raw_capture_keep = kwargs["raw_capture_keep"]
+        if isinstance(raw_capture_keep, bool) or not isinstance(raw_capture_keep, int) \
+                or raw_capture_keep < 0:
+            raise ValueError("raw_capture_keep must be a non-negative integer")
+        values["raw_capture_keep"] = raw_capture_keep
+    if not values:
+        return True
+    return save(values, override)
+
+
+def clear_capture_override(*keys: str, override: str | Path | None = None) -> bool:
+    """Go back to whatever config.py says for the given capture keys (the one there is,
+    if none given)."""
+    unknown = set(keys) - set(_CAPTURE_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json capture key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _CAPTURE_KEYS, override)
 
 
 # ------------------------------------------------------------------ hotkeys

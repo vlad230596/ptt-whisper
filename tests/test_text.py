@@ -77,7 +77,7 @@ def _archived_decodes():
         record = archive.read_record(DATASET, path.stem)
         if not record:
             continue
-        for decode in record.get("decodes", []):
+        for decode in archive.iter_decodes(record):
             yield path.stem, decode
 
 

@@ -8,6 +8,7 @@ hand-built fixtures in a tmp_path -- never against the real archive.
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -56,12 +57,19 @@ def test_decode_mp3_preserves_signal_energy(tmp_path) -> None:
     assert rms > 0.2
 
 
-# ------------------------------------------------------------------ write_last_capture / read_last_capture
-def test_write_last_capture_round_trips_bit_identical(tmp_path) -> None:
+# ------------------------------------------------------------------ write_raw_capture / read_raw_capture
+# CHANGED 2026-08-25 from a single always-overwritten file (write_last_capture/
+# read_last_capture) to an N-deep ring keyed by stem -- see CLAUDE.md's "audio_source /
+# raw_capture_keep" decision and BACKLOG item 21. Stems below use the real
+# `ptt_<date>_<time>_<seq>` shape so `_parse_timestamp` (what pruning sorts by) can
+# actually parse them.
+def test_write_raw_capture_round_trips_bit_identical(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
     samples = _tone(1.0)
-    path = tmp_path / "last_capture.wav"
-    archive.write_last_capture(path, samples, SAMPLE_RATE)
-    decoded = archive.read_last_capture(path)
+    stem = "ptt_20260101_000001_1"
+    written = archive.write_raw_capture(dir_path, stem, samples, SAMPLE_RATE, keep=2)
+    assert written == dir_path / f"{stem}.raw.wav"
+    decoded = archive.read_raw_capture(dir_path, stem)
     # This is the whole point of the feature: unlike the lossy mp3 round trip above,
     # this must be exact, not approximate.
     assert decoded.dtype == np.float32
@@ -69,26 +77,142 @@ def test_write_last_capture_round_trips_bit_identical(tmp_path) -> None:
     assert np.array_equal(decoded, samples)
 
 
-def test_write_last_capture_overwrites_the_previous_file(tmp_path) -> None:
-    path = tmp_path / "last_capture.wav"
-    archive.write_last_capture(path, _tone(1.0, freq=440.0), SAMPLE_RATE)
-    second = _tone(0.5, freq=880.0)
-    archive.write_last_capture(path, second, SAMPLE_RATE)
-    decoded = archive.read_last_capture(path)
-    assert np.array_equal(decoded, second)
+def test_write_raw_capture_keep_zero_writes_nothing(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    written = archive.write_raw_capture(dir_path, "ptt_20260101_000001_1", _tone(0.1),
+                                        SAMPLE_RATE, keep=0)
+    assert written is None
+    assert not dir_path.exists()
 
 
-def test_write_last_capture_never_raises_on_a_write_failure(tmp_path, monkeypatch, caplog) -> None:
-    path = tmp_path / "last_capture.wav"
+def test_write_raw_capture_keeps_only_the_newest_keep_files(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    stems = ["ptt_20260101_000001_1", "ptt_20260101_000002_1", "ptt_20260101_000003_1"]
+    for stem in stems:
+        archive.write_raw_capture(dir_path, stem, _tone(0.1), SAMPLE_RATE, keep=2)
+    remaining = sorted(p.name for p in dir_path.glob("*.raw.wav"))
+    assert remaining == [f"{stems[1]}.raw.wav", f"{stems[2]}.raw.wav"]
+
+
+def test_write_raw_capture_prunes_by_stem_timestamp_not_write_order(tmp_path) -> None:
+    """Writing out of chronological order must still prune to the newest *stems*, not the
+    newest *files on disk* -- the whole reason pruning parses the embedded timestamp
+    instead of trusting mtime."""
+    dir_path = tmp_path / "raw_captures"
+    older, newer, newest = ("ptt_20260101_000001_1", "ptt_20260101_000002_1",
+                            "ptt_20260101_000003_1")
+    archive.write_raw_capture(dir_path, newest, _tone(0.1), SAMPLE_RATE, keep=2)
+    archive.write_raw_capture(dir_path, older, _tone(0.1), SAMPLE_RATE, keep=2)
+    archive.write_raw_capture(dir_path, newer, _tone(0.1), SAMPLE_RATE, keep=2)
+    remaining = sorted(p.name for p in dir_path.glob("*.raw.wav"))
+    assert remaining == sorted([f"{newer}.raw.wav", f"{newest}.raw.wav"])
+
+
+def test_write_raw_capture_never_raises_on_a_write_failure(tmp_path, monkeypatch, caplog) -> None:
+    dir_path = tmp_path / "raw_captures"
 
     def _boom(*args, **kwargs):
         raise OSError("disk is full")
 
     monkeypatch.setattr(archive.av, "open", _boom)
     with caplog.at_level("ERROR"):
-        archive.write_last_capture(path, _tone(0.2), SAMPLE_RATE)  # must not raise
-    assert "last-capture debug file" in caplog.text
-    assert not path.exists()
+        result = archive.write_raw_capture(dir_path, "ptt_20260101_000001_1", _tone(0.2),
+                                           SAMPLE_RATE, keep=2)  # must not raise
+    assert result is None
+    assert "raw capture" in caplog.text
+
+
+def test_read_raw_capture_with_no_stem_reads_the_newest(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    older, newer = "ptt_20260101_000001_1", "ptt_20260101_000002_1"
+    archive.write_raw_capture(dir_path, older, _tone(0.1, freq=440.0), SAMPLE_RATE, keep=5)
+    newer_samples = _tone(0.1, freq=880.0)
+    archive.write_raw_capture(dir_path, newer, newer_samples, SAMPLE_RATE, keep=5)
+    decoded = archive.read_raw_capture(dir_path)
+    assert np.array_equal(decoded, newer_samples)
+
+
+def test_read_raw_capture_raises_when_the_ring_is_empty(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    dir_path.mkdir()
+    with pytest.raises(FileNotFoundError):
+        archive.read_raw_capture(dir_path)
+
+
+def test_read_raw_capture_with_an_unknown_stem_raises(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    dir_path.mkdir()
+    with pytest.raises(FileNotFoundError):
+        archive.read_raw_capture(dir_path, "ptt_20260101_000001_1")
+
+
+# ------------------------------------------------------------------ raw_capture_path_if_exists
+def test_raw_capture_path_if_exists_finds_a_written_capture(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    stem = "ptt_20260101_000001_1"
+    archive.write_raw_capture(dir_path, stem, _tone(0.1), SAMPLE_RATE, keep=2)
+    path = archive.raw_capture_path_if_exists(dir_path, stem)
+    assert path is not None and path.is_file()
+
+
+def test_raw_capture_path_if_exists_is_none_for_an_unknown_stem(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    dir_path.mkdir()
+    assert archive.raw_capture_path_if_exists(dir_path, "ptt_20260101_000001_1") is None
+
+
+def test_raw_capture_path_if_exists_never_raises_on_a_missing_directory(tmp_path) -> None:
+    """Unlike read_raw_capture, which raises like any deliberate lookup, this one only
+    ever answers a yes/no question -- even the directory not existing yet is a legitimate
+    "no" (a fresh machine with raw_capture_keep=0 never creates it)."""
+    assert archive.raw_capture_path_if_exists(
+        tmp_path / "does_not_exist", "ptt_20260101_000001_1") is None
+
+
+# ------------------------------------------------------------------ mp3_roundtrip
+def test_mp3_roundtrip_returns_lossy_audio_of_roughly_the_same_length(tmp_path) -> None:
+    samples = _tone(1.0)
+    roundtripped = archive.mp3_roundtrip(samples, SAMPLE_RATE)
+    assert roundtripped.dtype == np.float32
+    assert abs(len(roundtripped) - len(samples)) < SAMPLE_RATE * 0.2
+    # Exercises the real codec rather than a no-op: a genuine mp3 round trip does not
+    # come back bit-identical.
+    assert not np.array_equal(roundtripped[: len(samples)], samples)
+
+
+def test_mp3_roundtrip_cleans_up_its_temp_file(monkeypatch) -> None:
+    created: list[str] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        handle, name = real_mkstemp(*args, **kwargs)
+        created.append(name)
+        return handle, name
+
+    monkeypatch.setattr(archive.tempfile, "mkstemp", spy_mkstemp)
+    archive.mp3_roundtrip(_tone(0.2), SAMPLE_RATE)
+    assert created
+    assert not Path(created[0]).exists()
+
+
+def test_mp3_roundtrip_cleans_up_its_temp_file_even_on_failure(monkeypatch) -> None:
+    created: list[str] = []
+    real_mkstemp = tempfile.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        handle, name = real_mkstemp(*args, **kwargs)
+        created.append(name)
+        return handle, name
+
+    def _boom(*args, **kwargs):
+        raise OSError("encode failed")
+
+    monkeypatch.setattr(archive.tempfile, "mkstemp", spy_mkstemp)
+    monkeypatch.setattr(archive, "encode_mp3", _boom)
+    with pytest.raises(OSError):
+        archive.mp3_roundtrip(_tone(0.2), SAMPLE_RATE)
+    assert created
+    assert not Path(created[0]).exists()
 
 
 # ------------------------------------------------------------------ list_entries / verdict
@@ -318,13 +442,16 @@ def test_append_decode_creates_the_record_with_every_field(tmp_path) -> None:
         duration_s=589.0,
     )
     record = archive.read_record(tmp_path, "ptt_20260824_120803_6")
-    assert record["schema"] == archive.SCHEMA == 1
+    assert record["schema"] == archive.SCHEMA == 2
+    # The settings live on the run, once, no matter how many attempts share them.
+    assert [r["settings"] for r in record["runs"]] == [settings]
+    assert "settings" not in record["runs"][0]["attempts"][0]
     assert record["stem"] == "ptt_20260824_120803_6"
     assert record["recorded_at"] == "2026-08-24T12:08:03"
     assert record["duration_s"] == 589.0
     assert record["rating"] is None
     assert record["correction"] is None
-    decode = record["decodes"][0]
+    decode = archive.iter_decodes(record)[0]
     assert decode["source"] == "sweep"
     assert decode["preset"] == "pad600"
     assert decode["repeat"] == 3
@@ -344,7 +471,7 @@ def test_append_decode_preserves_every_earlier_decode_in_order(tmp_path) -> None
             archive.make_decode(f"pass {index}", source="sweep",
                                 preset=f"preset{index}", repeat=index + 1),
         )
-    decodes = archive.read_record(tmp_path, "ptt_20260824_120000_1")["decodes"]
+    decodes = archive.iter_decodes(archive.read_record(tmp_path, "ptt_20260824_120000_1"))
     assert [d["text"] for d in decodes] == [f"pass {i}" for i in range(6)]
     assert [d["repeat"] for d in decodes] == [1, 2, 3, 4, 5, 6]
 
@@ -363,6 +490,31 @@ def test_make_decode_drops_a_raw_text_that_matches_the_text(tmp_path) -> None:
 def test_make_decode_rejects_an_unknown_source() -> None:
     with pytest.raises(ValueError):
         archive.make_decode("x", source="overnight")
+
+
+def test_make_decode_capture_source_defaults_to_none() -> None:
+    """Not applicable to a live decode (never read back from either file) and unknown for
+    anything else that predates this field -- None either way."""
+    assert archive.make_decode("x")["capture_source"] is None
+
+
+@pytest.mark.parametrize("value", archive.VALID_CAPTURE_SOURCES)
+def test_make_decode_accepts_a_valid_capture_source(value) -> None:
+    assert archive.make_decode("x", capture_source=value)["capture_source"] == value
+
+
+def test_make_decode_rejects_an_unknown_capture_source() -> None:
+    with pytest.raises(ValueError):
+        archive.make_decode("x", capture_source="from_the_ether")
+
+
+def test_append_decode_round_trips_capture_source(tmp_path) -> None:
+    archive.append_decode(
+        tmp_path, "ptt_a",
+        archive.make_decode("x", source="review", capture_source="raw_capture"),
+    )
+    decodes = archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))
+    assert decodes[0]["capture_source"] == "raw_capture"
 
 
 def test_read_record_is_none_when_there_is_none(tmp_path) -> None:
@@ -389,7 +541,7 @@ def test_appending_to_a_corrupt_record_moves_it_aside_instead_of_overwriting(
     archive.append_decode(tmp_path, "ptt_a", archive.make_decode("fresh"))
     assert (tmp_path / "ptt_a.json.corrupt").read_text(
         encoding="utf-8") == "{truncated mid-write"
-    assert archive.read_record(tmp_path, "ptt_a")["decodes"][0]["text"] == "fresh"
+    assert archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))[0]["text"] == "fresh"
 
 
 def test_an_interrupted_write_leaves_the_previous_record_intact(tmp_path, monkeypatch) -> None:
@@ -406,7 +558,7 @@ def test_an_interrupted_write_leaves_the_previous_record_intact(tmp_path, monkey
         archive.append_decode(tmp_path, "ptt_a", archive.make_decode("second"))
 
     assert (tmp_path / "ptt_a.json").read_text(encoding="utf-8") == before
-    assert archive.read_record(tmp_path, "ptt_a")["decodes"][0]["text"] == "first"
+    assert archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))[0]["text"] == "first"
     # And no half-written temp file left lying next to it.
     assert [p.name for p in tmp_path.iterdir()] == ["ptt_a.json"]
 
@@ -429,7 +581,7 @@ def test_concurrent_appends_from_several_threads_all_land(tmp_path) -> None:
         thread.start()
     for thread in threads:
         thread.join()
-    decodes = archive.read_record(tmp_path, "ptt_a")["decodes"]
+    decodes = archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))
     assert len(decodes) == 40
     assert len({d["text"] for d in decodes}) == 40
 
@@ -460,7 +612,7 @@ def test_concurrent_appends_from_several_processes_all_land(tmp_path) -> None:
     ]
     for proc in procs:
         assert proc.wait(timeout=120) == 0
-    decodes = archive.read_record(tmp_path, "ptt_a")["decodes"]
+    decodes = archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))
     assert len(decodes) == 45, [d["text"] for d in decodes]
     assert len({d["text"] for d in decodes}) == 45
 
@@ -473,7 +625,7 @@ def test_set_rating_and_set_correction_round_trip(tmp_path) -> None:
     record = archive.read_record(tmp_path, "ptt_a")
     assert record["rating"] == "normal"
     assert record["correction"] == "the right text"
-    assert len(record["decodes"]) == 1  # neither touched the decodes
+    assert len(archive.iter_decodes(record)) == 1  # neither touched the decodes
 
 
 def test_set_rating_rejects_an_unknown_token(tmp_path) -> None:
@@ -489,8 +641,8 @@ def test_set_rating_on_a_legacy_entry_migrates_it_first(tmp_path) -> None:
     archive.set_rating(tmp_path, "ptt_20260819_120000_1", "bad")
     record = archive.read_record(tmp_path, "ptt_20260819_120000_1")
     assert record["rating"] == "bad"
-    assert record["decodes"][0]["text"] == "archived text"
-    assert record["decodes"][0]["settings"] is None
+    assert archive.iter_decodes(record)[0]["text"] == "archived text"
+    assert archive.iter_decodes(record)[0]["settings"] is None
 
 
 # ------------------------------------------------------------------ record vs. legacy sidecars
@@ -514,7 +666,7 @@ def test_appending_to_a_legacy_entry_keeps_its_transcript_first(tmp_path) -> Non
     archive.append_decode(tmp_path, "ptt_a",
                           archive.make_decode("a re-run", source="review"))
     record = archive.read_record(tmp_path, "ptt_a")
-    assert [d["text"] for d in record["decodes"]] == ["the old sidecar", "a re-run"]
+    assert [d["text"] for d in archive.iter_decodes(record)] == ["the old sidecar", "a re-run"]
     assert archive.entry_text(archive.entry_for(tmp_path, "ptt_a")) == "the old sidecar"
 
 
@@ -619,7 +771,7 @@ def test_migrate_builds_a_record_from_every_sidecar(tmp_path) -> None:
     assert record["duration_s"] == 8.5
     assert record["correction"] == "corrected text"
     assert record["rating"] == "normal"
-    decode = record["decodes"][0]
+    decode = archive.iter_decodes(record)[0]
     assert decode["text"] == "archived text"
     assert decode["raw_text"] == "archived text. Amara.org"
     assert decode["asr_ms"] == 640.0
@@ -649,7 +801,7 @@ def test_migrate_is_idempotent(tmp_path) -> None:
     assert (first.created, first.already) == (1, 0)
     assert (second.created, second.already) == (0, 1)
     assert (tmp_path / "ptt_a.json").read_text(encoding="utf-8") == written
-    assert len(archive.read_record(tmp_path, "ptt_a")["decodes"]) == 1
+    assert len(archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))) == 1
 
 
 def test_migrate_does_not_touch_a_record_written_by_the_app(tmp_path) -> None:
@@ -659,7 +811,7 @@ def test_migrate_does_not_touch_a_record_written_by_the_app(tmp_path) -> None:
                   duration_s=1.0, asr_ms=100.0, asr_settings={"compute_type": "float16"})
     report = archive.migrate(tmp_path)
     assert (report.created, report.already) == (0, 1)
-    decode = archive.read_record(tmp_path, "ptt_a")["decodes"][0]
+    decode = archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))[0]
     assert decode["settings"] == {"compute_type": "float16"}
 
 
@@ -705,7 +857,7 @@ def test_migrate_round_trips_every_transcript_exactly_once(tmp_path) -> None:
     assert len(list(tmp_path.glob("ptt_*.json"))) == 20
     for index in range(20):
         record = archive.read_record(tmp_path, f"ptt_202608{index:02d}_120000_1")
-        assert [d["text"] for d in record["decodes"]] == [f"text {index}"]
+        assert [d["text"] for d in archive.iter_decodes(record)] == [f"text {index}"]
 
 
 # ------------------------------------------------------------------ looks_unpunctuated
@@ -723,3 +875,133 @@ def test_migrate_round_trips_every_transcript_exactly_once(tmp_path) -> None:
 )
 def test_looks_unpunctuated(text, expected) -> None:
     assert archive.looks_unpunctuated(text) is expected
+
+
+# ------------------------------------------------------------------ schema 2: runs
+# The grouping itself, and the schema 1 -> 2 upgrade that has to be lossless for the 171
+# records already on disk. Everything above works in flat decodes and does not care which
+# schema produced them, which is the point -- these are the tests that do care.
+
+def test_repeating_a_decode_with_the_same_settings_stores_the_settings_once(tmp_path) -> None:
+    """The whole reason schema 2 exists: eight repeats of one preset used to write the
+    same ~14-key settings block eight times."""
+    settings = {"speech_pad_ms": 600, "batch_mode": "sequential", "temperature": [0.0]}
+    for repeat in range(1, 5):
+        archive.append_decode(
+            tmp_path, "ptt_a",
+            archive.make_decode(f"pass {repeat}", source="sweep", preset="pad600",
+                                repeat=repeat, settings=settings))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert len(record["runs"]) == 1
+    assert record["runs"][0]["settings"] == settings
+    assert record["runs"][0]["preset"] == "pad600"
+    assert [a["text"] for a in record["runs"][0]["attempts"]] == [
+        "pass 1", "pass 2", "pass 3", "pass 4"]
+    # ... and unfolding gives back exactly what a flat reader had before.
+    assert [(d["preset"], d["settings"], d["repeat"])
+            for d in archive.iter_decodes(record)] == [
+        ("pad600", settings, r) for r in range(1, 5)]
+
+
+def test_a_different_setting_starts_a_new_run(tmp_path) -> None:
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode(
+        "a", source="sweep", preset="baseline", settings={"speech_pad_ms": 400}))
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode(
+        "b", source="sweep", preset="pad600", settings={"speech_pad_ms": 600}))
+    runs = archive.read_record(tmp_path, "ptt_a")["runs"]
+    assert [r["settings"]["speech_pad_ms"] for r in runs] == [400, 600]
+
+
+def test_settings_fold_regardless_of_key_order_or_tuple_versus_list(tmp_path) -> None:
+    """`effective_options()` reports `temperature` as a tuple and the file holds a list;
+    a re-run must join the run already on disk rather than start an identical second one."""
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode(
+        "first", source="review",
+        settings={"temperature": (0.0, 0.2), "batch_mode": "sequential"}))
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode(
+        "second", source="review",
+        settings={"batch_mode": "sequential", "temperature": [0.0, 0.2]}))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert len(record["runs"]) == 1
+    assert len(record["runs"][0]["attempts"]) == 2
+
+
+def test_upgrade_folds_a_schema_1_record_without_losing_a_decode() -> None:
+    settings = {"speech_pad_ms": 400}
+    old = {
+        "schema": 1, "stem": "ptt_a", "recorded_at": None, "duration_s": 3.0,
+        "rating": "normal", "correction": "fixed",
+        "decodes": [
+            {"at": "1", "source": "live", "preset": None, "repeat": 0,
+             "text": "live", "raw_text": None, "asr_ms": 10.0, "settings": None},
+            {"at": "2", "source": "sweep", "preset": "baseline", "repeat": 1,
+             "text": "s1", "raw_text": None, "asr_ms": 20.0, "settings": settings},
+            {"at": "3", "source": "sweep", "preset": "baseline", "repeat": 2,
+             "text": "s2", "raw_text": None, "asr_ms": 21.0, "settings": settings},
+        ],
+    }
+    new = archive.upgrade(dict(old))
+    assert new["schema"] == 2
+    assert "decodes" not in new
+    assert [r["preset"] for r in new["runs"]] == [None, "baseline"]
+    assert [len(r["attempts"]) for r in new["runs"]] == [1, 2]
+    assert new["rating"] == "normal" and new["correction"] == "fixed"
+    # Lossless: unfolding reproduces the original list, field for field and in order.
+    assert archive.iter_decodes(new) == old["decodes"]
+
+
+def test_read_record_upgrades_a_schema_1_file_on_disk(tmp_path) -> None:
+    """160 records were written in schema 1; no reader may have to know that."""
+    (tmp_path / "ptt_a.json").write_text(json.dumps({
+        "schema": 1, "stem": "ptt_a", "decodes": [
+            {"at": "1", "source": "live", "preset": None, "repeat": 0,
+             "text": "archived", "raw_text": None, "asr_ms": None, "settings": None}]},
+    ), encoding="utf-8")
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["schema"] == 2
+    assert archive.iter_decodes(record)[0]["text"] == "archived"
+    # Reading is not writing: the file itself is untouched until something appends.
+    assert json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))["schema"] == 1
+
+
+def test_appending_to_a_schema_1_record_rewrites_it_in_schema_2(tmp_path) -> None:
+    (tmp_path / "ptt_a.json").write_text(json.dumps({
+        "schema": 1, "stem": "ptt_a", "decodes": [
+            {"at": "1", "source": "live", "preset": None, "repeat": 0,
+             "text": "archived", "raw_text": None, "asr_ms": None, "settings": None}]},
+    ), encoding="utf-8")
+    archive.append_decode(tmp_path, "ptt_a",
+                          archive.make_decode("a re-run", source="review"))
+    on_disk = json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))
+    assert on_disk["schema"] == 2 and "decodes" not in on_disk
+    assert [d["text"] for d in archive.iter_decodes(on_disk)] == ["archived", "a re-run"]
+
+
+def test_migrate_upgrades_records_already_on_disk(tmp_path) -> None:
+    (tmp_path / "ptt_20260819_120000_1.mp3").write_bytes(b"x")
+    (tmp_path / "ptt_20260819_120000_1.json").write_text(json.dumps({
+        "schema": 1, "stem": "ptt_20260819_120000_1", "decodes": [
+            {"at": "1", "source": "live", "preset": None, "repeat": 0,
+             "text": "archived", "raw_text": None, "asr_ms": None, "settings": None}]},
+    ), encoding="utf-8")
+    dry = archive.migrate(tmp_path, dry_run=True)
+    assert (dry.upgraded, dry.created, dry.already) == (1, 0, 0)
+    assert json.loads(
+        (tmp_path / "ptt_20260819_120000_1.json").read_text(encoding="utf-8")
+    )["schema"] == 1
+    report = archive.migrate(tmp_path)
+    assert (report.upgraded, report.created, report.already) == (1, 0, 0)
+    again = archive.migrate(tmp_path)
+    assert (again.upgraded, again.created, again.already) == (0, 0, 1)
+
+
+def test_upgrade_keeps_runs_when_an_old_writer_added_a_flat_decode_beside_them(tmp_path) -> None:
+    """A background instance still running pre-schema-2 code appends a flat `decodes`
+    list to a record that already has `runs`. Folding must add to them, not replace them
+    -- getting this wrong silently deletes every earlier decode."""
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("grouped"))
+    on_disk = json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))
+    on_disk["decodes"] = [archive.make_decode("from the old writer", source="sweep")]
+    (tmp_path / "ptt_a.json").write_text(json.dumps(on_disk), encoding="utf-8")
+    texts = [d["text"] for d in archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))]
+    assert texts == ["grouped", "from the old writer"]

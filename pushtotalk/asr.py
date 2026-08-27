@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
+from . import archive
 from . import config as cfg
 from . import settings
 
@@ -60,6 +61,7 @@ OVERRIDABLE = (
     "batch_mode",
     "batch_above_sec",
     "batch_size",
+    "audio_source",
 )
 
 # Reported by `effective_options()` but *not* overridable per call: `Engine.load()`
@@ -289,6 +291,9 @@ class Engine:
         batch_size = overrides.get("batch_size")
         if batch_size is None:
             batch_size, _ = settings.effective_batch_size()
+        audio_source = overrides.get("audio_source")
+        if audio_source is None:
+            audio_source, _ = settings.effective_audio_source()
 
         return {
             "language": overrides.get("language", cfg.LANGUAGE),
@@ -310,6 +315,11 @@ class Engine:
             "batch_mode": batch_mode,
             "batch_above_sec": batch_above_sec,
             "batch_size": batch_size,
+            # What the model actually decodes -- see config.py's AUDIO_SOURCE. Audio
+            # preprocessing, not a faster-whisper kwarg, so it does not appear in
+            # _model_kwargs(); transcribe() applies it to `audio` itself before either
+            # pipeline sees it.
+            "audio_source": audio_source,
             # Fixed at load() time -- reported so a recorded result says which weights
             # and precision produced it, not overridable for the reason in the docstring.
             "compute_type": self.compute_type,
@@ -385,6 +395,20 @@ class Engine:
         # byte-identical 526 characters either way.
         effective = self.effective_options(overrides, vad=vad)
         options = self._model_kwargs(effective)
+
+        # audio_source="mp3" (the default -- see config.py's AUDIO_SOURCE and BACKLOG
+        # item 21) round-trips the capture through the same lossy mp3 encode+decode
+        # dataset/<stem>.mp3 itself gets before decoding: repeated evidence found the raw
+        # float32 capture more prone to Whisper's decode-degeneration bug than the same
+        # audio after that round-trip. `decode_audio` is a distinct local, never `audio`
+        # mutated in place -- the caller's own array must stay untouched, since app.py
+        # archives it independently (and must never archive this already-round-tripped
+        # copy; see CLAUDE.md).
+        if effective["audio_source"] == "mp3":
+            decode_audio = archive.mp3_roundtrip(audio, cfg.SAMPLE_RATE)
+        else:
+            decode_audio = audio
+
         # batch_mode picks the strategy outright: "sequential"/"batched" bypass the
         # threshold entirely; "adaptive" -- and anything unrecognised, as a safe
         # fallback -- consults batch_above_sec below. Default is "sequential" (see
@@ -404,10 +428,10 @@ class Engine:
         pipeline = "batched" if batched else "sequential"
         if batched:
             segments, info = self._batched.transcribe(
-                audio, batch_size=effective["batch_size"], **options
+                decode_audio, batch_size=effective["batch_size"], **options
             )
         else:
-            segments, info = self._model.transcribe(audio, **options)
+            segments, info = self._model.transcribe(decode_audio, **options)
         if on_start is not None:
             on_start(info.duration, info.duration_after_vad)
         # faster-whisper decodes lazily; the generator must be drained here, inside the

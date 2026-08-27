@@ -7,7 +7,9 @@ selected the correction first, record it too. Nothing leaves the machine.
 
 User-facing documentation is [README.md](README.md); ideas not yet done are in
 [BACKLOG.md](BACKLOG.md); installing on another machine is
-[deploy/DEPLOY.md](deploy/DEPLOY.md). This file is the working context: what must not be
+[deploy/DEPLOY.md](deploy/DEPLOY.md); everything known about running a second local model
+to clean up the transcript is [LOCAL_LLM.md](LOCAL_LLM.md), and none of it is wired into
+the app. This file is the working context: what must not be
 broken, and why each decision is what it is.
 
 ## Goals and hard constraints
@@ -49,11 +51,12 @@ No pywin32, no AutoHotkey, no external processes at run time.
 ```
 D:\Git\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             537 unit + integration tests, pytest  (all green)
+├─ tests\             622 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
+│  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
-├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance)
+├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 2)
 ├─ logs\              pushtotalk.log (rotating)
 ├─ assets\            generated .ico files
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
@@ -243,36 +246,56 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only file outside `config.py` the app writes to — nine keys now
+### `settings.json` is the only file outside `config.py` the app writes to — twelve keys now
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
 settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
-overriding `MIC`) and now holds nine: `mic`, six ASR keys (`compute_type`, `model_dir`,
-`batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, for the reasons under "float16
-is mandatory on this GPU..." above and "The review window ... and `HOTWORDS` had to
-become live first" below), and two hotkey keys (`hotkey_rec`, `hotkey_mark` —
-view/edit/restart, see the "Hotkeys tab" decision below). **Down from eleven, and down
-from four hotkey keys to two**, since the 2026-08-20 change that moved Settings/Review/
-Quit off global chords entirely (tray-click only) removed `hotkey_mic`/`hotkey_quit`/
-`hotkey_review` outright — there is nothing left to override for an action with no
-chord — and added `hotkey_mark` for the new F2 rating flow (see below). `config.py`
-remains the default for all nine and the hand-edited file. What keeps that from being
-confusing is that **the source is always reported**: every `effective_*()` accessor in
-`settings.py` (`effective_mic`, `effective_compute_type`, `effective_model_dir`,
-`effective_batch_mode`, `effective_batch_above_sec`, `effective_batch_size`,
-`effective_hotwords`, `effective_hotkey_rec`, `effective_hotkey_mark`) returns the value
-*and* which file it came from. The microphone one is logged at startup, printed by `ptt
-devices` and `ptt doctor`, and shown in the chooser; the ASR ones are shown in the
-chooser's "Model" tab and by `ptt doctor`; the hotkeys are shown in the chooser's
-"Hotkeys" tab; `hotwords` is shown and edited in the review window instead (see below) —
-it did not make sense to duplicate a field that already exists there into the
-microphone/model chooser too. Nothing in `settings.py` raises when *reading* — a
+overriding `MIC`) and now holds twelve: `mic`, eight ASR keys (`compute_type`,
+`model_dir`, `batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`,
+`audio_source`, for the reasons under "float16 is mandatory on this GPU..." above, "The
+review window ... and `HOTWORDS` had to become live first" below, and "audio_source /
+raw_capture_keep" below), one key in a small group of its own (`raw_capture_keep` — not an
+ASR decoding option, see that same decision), and two hotkey keys (`hotkey_rec`,
+`hotkey_mark` — view/edit/restart, see the "Hotkeys tab" decision below). **Down from
+eleven, and down from four hotkey keys to two**, since the 2026-08-20 change that moved
+Settings/Review/Quit off global chords entirely (tray-click only) removed
+`hotkey_mic`/`hotkey_quit`/`hotkey_review` outright — there is nothing left to override
+for an action with no chord — and added `hotkey_mark` for the new F2 rating flow (see
+below). `config.py` remains the default for all twelve and the hand-edited file. What
+keeps that from being confusing is that **the source is always reported**: every
+`effective_*()` accessor in `settings.py` (`effective_mic`, `effective_compute_type`,
+`effective_model_dir`, `effective_batch_mode`, `effective_batch_above_sec`,
+`effective_batch_size`, `effective_hotwords`, `effective_speech_pad_ms`,
+`effective_audio_source`, `effective_raw_capture_keep`, `effective_hotkey_rec`,
+`effective_hotkey_mark`) returns the value *and* which file it came from. The microphone
+one is logged at startup, printed by `ptt devices` and `ptt doctor`, and shown in the
+chooser; the ASR ones are shown in the chooser's "Model" tab and by `ptt doctor` (except
+`audio_source`, `speech_pad_ms`, `batch_above_sec`/`batch_size` and `hotwords`, none of
+which `ptt doctor` prints individually — only `compute_type`/`model_dir`/`batch_mode` are,
+because those are the ones `Engine.load()`/`effective_options()` resolve once and stash on
+the `Engine` itself; the others are read straight from `settings.py` per call and were
+never wired into `doctor.py`'s report); the hotkeys are shown in the chooser's "Hotkeys"
+tab. **`hotwords` has had no persistent editor since 2026-08-25**: the review window's
+hotwords box is now one of eleven per-call override fields and deliberately does *not*
+save (see "The review window is a repair bench" below), so the key is currently set by
+hand in `settings.json` or left at `config.py`'s default. **`audio_source` and
+`raw_capture_keep` (added 2026-08-25, see below) got their chooser field the same day**:
+the "Model" tab's `audio_source` combo and `raw_capture_keep` input, both saved by the same
+"Save ASR settings" button as the other six ASR fields even though `raw_capture_keep` is
+not one of them — `_Chooser._apply_asr_values` still only ever calls
+`settings.set_asr_override()` for the seven real ASR keys (`compute_type`, `model_dir`,
+`batch_mode`, `batch_above_sec`, `batch_size`, `speech_pad_ms`, `audio_source`), and a
+sibling `_apply_capture_values` calls `settings.set_capture_override()` for
+`raw_capture_keep` alone, with `micui._combine_save_hints` joining the two hint halves
+under the one button (`micui.py`'s `_CAPTURE_FIELDS` comment has the reasoning for keeping
+the two settings.py calls apart while sharing the screen real estate). Nothing in
+`settings.py` raises when *reading* — a
 truncated or hand-mangled file, or an invalid value for one key, degrades that one value
 to its `config.py` default and says so in the log, since the file only ever holds a
-preference. `set_mic`/`set_asr_override`/`set_hotkeys` *do* raise on an invalid value
-being written, same distinction `micui.py` and `cli.py` already made for the microphone.
-Writes go through a temp file and `os.replace`. Do not add a second override mechanism
-(registry, env vars); extend this one.
+preference. `set_mic`/`set_asr_override`/`set_capture_override`/`set_hotkeys` *do* raise on
+an invalid value being written, same distinction `micui.py` and `cli.py` already made for
+the microphone. Writes go through a temp file and `os.replace`. Do not add a second
+override mechanism (registry, env vars); extend this one.
 
 `set_hotkeys` is deliberately a separate function family from `set_asr_override`
 (`_HOTKEY_KEYS`, not folded into `_ASR_KEYS`) even though the shape rhymes: hotkeys are
@@ -299,8 +322,10 @@ microphone yet" (a warning) ever was.
 
 The running instance re-reads `mic` on every key-down, which is what lets `ptt mic` in a
 console repoint a background instance without a restart — see `App._sync_mic()`. The
-same is true of `batch_mode`/`batch_above_sec`/`batch_size`/`hotwords`, read fresh by
-`asr.py` on every `transcribe()` call. `compute_type` and `model_dir` are not: the resident model is
+same is true of `batch_mode`/`batch_above_sec`/`batch_size`/`hotwords`/`speech_pad_ms`/
+`audio_source`, read fresh by `asr.py` on every `transcribe()` call, and of
+`raw_capture_keep`, read fresh by `app.py` before every raw-capture write. `compute_type`
+and `model_dir` are not: the resident model is
 built once in `Engine.load()` at process startup and there is no reload/unload path, so
 those two need an actual restart of PushToTalk, same as editing `config.py` always did —
 the chooser says so in its hint text after saving. The two `hotkey_*` keys are a third
@@ -490,13 +515,154 @@ own failures, rather than raising out of the worker thread's action loop. `revie
 itself was not touched for this — no `open_in_thread`, no new entry point — it already did
 the right thing for what it was built to be run as.
 
+### The review window is a repair bench, not a review table (2026-08-25)
+The owner's framing, and it changes what the window is for: *"мне этот режим нужен не
+столько для review, сколько для исправления кривого текста"* — either retype a mangled
+paragraph by hand, which is not worth doing, or change a couple of settings and try again
+and probably get something acceptable on the second or third attempt. Everything below
+serves that loop. Reviewing the archive is still there and unchanged; it is no longer the
+point.
+
+**Run, and Run again.** The settings panel exposes eleven of `asr.OVERRIDABLE`'s twelve
+options (added 2026-08-25: `audio_source`, forced to `"raw"` rather than exposed as a
+field — see "audio_source / raw_capture_keep" below for why) plus a preset combo, and the
+Run button decodes the selected recording under exactly what is on screen. Pressing it
+twice with nothing changed is *supported and useful*, not a misclick: it is the cheapest
+way to ask whether a difference came from the setting or from the GPU — the question
+BACKLOG items 14/16/17 each got wrong by drawing a conclusion from a single decode. The
+record grows an attempt each time and never overwrites anything (see the Archiving
+decision above for why the settings are only stored once).
+
+**Run can also choose which file supplies the audio, when there is a choice to make
+(2026-08-25).** BACKLOG item 21's whole investigation is "does the exact raw capture
+decode worse than the same recording's archived, once-lossy mp3", and until now the only
+way to run that comparison was by hand-copying files. The settings panel grew a "decode
+from the raw capture instead" checkbox, hidden entirely unless
+`archive.raw_capture_path_if_exists(cfg.RAW_CAPTURE_DIR, entry.stem)` finds one for the
+selected recording — most stems will not, since `raw_capture_keep` defaults to keeping only
+a few — and reset to unticked on every new selection, so a previous recording's choice can
+never silently leak onto the next one. This is a different question from the
+`audio_source` override already on the panel (mp3/raw *preprocessing*, whether
+`Engine.transcribe()` round-trips its input through mp3 again — forced to `"raw"` here
+regardless, per the paragraph above) and is deliberately never called "audio source" in the
+UI text, to keep the two apart on screen; see `review.py`'s module docstring and
+`_run_audio_source`. The choice actually made is recorded on the resulting decode as
+`capture_source` (`archive.VALID_CAPTURE_SOURCES = ("archived_mp3", "raw_capture")`) — an
+attempt-level field, like `raw_text`, not part of run identity (`_RUN_KEYS` stays
+`(preset, settings)`), a deliberate, named gap: two Runs under identical ASR settings but
+different capture sources fold into the same run and share its `repeat` numbering, and
+`capture_source` on the attempt itself is what actually answers "which bytes made this
+text" rather than the run they landed in. It shows up as the runs table's "Audio" column
+(`capture_source_text`) and as a trailing `[raw]` on the pane combo's decode label
+(`decode_label`). `tools/sweep.py` was given an explicit `capture_source="archived_mp3"`
+on every decode for the same reason it forces `audio_source="raw"` — it only ever reads
+`archive.decode_mp3(entry.mp3, ...)`, never the raw-capture ring — so a sweep row and a
+review row read the same way in that column instead of a sweep row having no answer.
+
+**The overrides are per call and never touch `settings.json`.** `asr.OVERRIDABLE` +
+`Engine.effective_options(overrides)` already existed for `tools/sweep.py`; this reuses it
+unchanged. The alternative — write the setting, decode, write it back — would repoint the
+*live* dictation the background instance is doing at that moment, since `asr.py` re-reads
+settings.json on every `transcribe()`. That is also why the old "Re-run with these
+hotwords" button, which did save to settings.json, is gone rather than kept alongside:
+one of the two behaviours had to be the rule, and the safe one won. Persisting a preference
+is what the Settings window is for.
+
+**The presets moved out of `tools/sweep.py` into `pushtotalk/presets.py`.** Same eight
+arms, same measurements in the same comments, re-exported under sweep's own names so that
+file reads unchanged. Two definitions of `pad600` would make a result found in the window
+and a sweep arm of that name incomparable, which is the exact after-the-fact-reconstruction
+failure BACKLOG item 18 is about. `_preset_for_record()` is the other half of keeping that
+honest: the preset name is recorded with a decode **only while the fields still match it
+exactly** — `pad600` with `batch_size` nudged is not `pad600` and must not be labelled so.
+`tools/sweep.py`'s `already_done()` gained a `source == "sweep"` filter for the same
+reason: a hand-run experiment must not make an overnight sweep believe it has covered that
+arm.
+
+**The comparison is a split screen, and one side can be your own text (2026-08-25).** The
+owner's second pass on this window: two panes side by side, each with its own combo
+choosing what it shows, rather than one inline diff of a fixed A and B. The combo offers
+every decode plus two fixed entries — `My text (editable)`, a live text box, and
+`Reference (saved)`, whatever correction is on file. `Save as Reference` writes the
+editable box into the record's `correction`, which is the same field `ptt fix` and F2
+write; `-> mine` pulls a pane into the box first, which is the step between "attempt #4 is
+the good one" and saving it. `Copy` per pane exists because the coloured panes are
+`add_text` items and Dear PyGui will not let you select those with the mouse — without a
+button they would not be copyable at all.
+
+Three things about the panes are not obvious and are load-bearing:
+
+* **The editable input is created once at build time, one per pane, shown one at a time.**
+  Recreating it per render would delete the widget being typed into. For the same reason
+  `_on_my_text_changed` repaints only the *opposite* pane. Two widgets rather than one
+  moved between parents, with `_set_my_text` keeping both in step: one buffer (`_my_text`)
+  shown by two widgets and diffed against by a third thing is exactly the shape where
+  updating one of the three is a bug.
+* **A pane opposite the editable box draws the *whole* inline diff, not its own half.**
+  An input widget cannot be coloured, so if the left pane held the deletions and the left
+  pane were the editable box, the deletions would be shown nowhere at all. See
+  `textdiff.side`'s `"both"`.
+* **A decode's combo label always starts with `#`.** The label *is* the combo's value, and
+  a decode whose text happened to read `My text (editable)` must still be a distinct
+  entry. There is a test for that specific collision.
+
+**The diff is word-level and punctuation is its own token.** Two decodes of a 300-word
+dictation differ in a handful of tokens and reading both paragraphs to find them does not
+work. `textdiff.py` (pure, no dpg, 13 tests) runs `difflib.SequenceMatcher` over tokens
+from `\w+|[^\w\s]` — words *and* marks, separately, which is not a detail: the failure this
+project keeps chasing is a transcript that loses its punctuation, and with a full stop
+glued to the word before it every sentence would come out as a delete/insert pair, burying
+the actual change. Split apart, a lost full stop is one red token and the words around it
+stay grey. `autojunk` is off, or SequenceMatcher discards the commas and function words as
+"popular" in any long Russian text — precisely the tokens this has to be exact about.
+
+`textdiff.wrap()` exists because Dear PyGui wraps a single `add_text` but never a
+horizontal group, and a coloured diff is one `add_text` per run of one colour. So the line
+breaks are decided in a pure function (testable) rather than discovered on screen, and each
+line's group is bound to a zero-`ItemSpacing` theme — without it every colour change opens
+a gap in the middle of a sentence. The space *between* tokens is a real space inside the
+string, not layout.
+
+**The panes default to the live decode and the newest attempt** — "what came out when I
+dictated it" against "what I just tried", on screen with no click. A Run then moves the
+*right* pane to the attempt it produced and leaves the left one alone: keep the reference
+on the left, keep trying on the right. The decodes table below is informational only now
+(the combos are the selector, and two mechanisms for one choice is worse than one); its
+Settings column shows only the keys that actually *vary within this recording*
+(`varying_keys`), because printing all fourteen effective options per row would be
+unreadable and mostly identical between rows. A decode with no settings at all (a migrated
+historical one) reads "unknown", never an em dash, and takes no part in deciding what
+varies.
+
+**Decoding moved off the render thread, so the Run button can have a real progress bar.**
+It used to block the window for the length of the decode; now `_on_run_clicked` starts a
+worker and returns, `_poll_run` runs once per rendered frame, and `_Run` is the only thing
+the two threads share — **the worker never touches Dear PyGui**, it only writes fields the
+render thread reads back. `done` is written last and is the one field whose ordering
+matters; a half-written float shown for one frame of a progress bar is not worth a lock.
+
+The estimate behind the bar is `app.py._ProgressTicker`'s arithmetic — elapsed ÷ (speech
+seconds × real-time factor), capped at 0.99, with `on_start` narrowing the denominator to
+what VAD calls speech and `on_progress` overriding the estimate once there is a real
+fraction. One deliberate difference: the RTF is the **median of the archive's own
+decodes**, calibrated against *recording* length rather than speech seconds, because that
+is what is actually on file (every decode has `asr_ms`, every record a `duration_s`). So
+unlike a fresh dictation session, which has no calibration until its second utterance, the
+very first Run already gets a real bar — 0.106 s of decode per second of recording, from
+1475 samples, on this machine. Each finished Run feeds its own sample back in.
+
+**The model-load phase gets no percentage, and that was a bug first.** The first version
+let `fraction()` run during the load; a cold load walked the bar to 99% before decoding had
+started, which is exactly the lie a progress bar must not tell. `_Run.decoding` gates it:
+until the decode itself begins the overlay is elapsed seconds and the bar is a sawtooth
+(`indeterminate`), which is honest about knowing nothing and still visibly alive.
+
 ### The review window (`ptt review`) is a separate window, not a third tab — and `HOTWORDS`/`INITIAL_PROMPT` had to become live first
-`dataset/` accumulates a `.mp3` + `.txt` pair per successful dictation (386 and growing)
+`dataset/` accumulates a `.mp3` + `.json` pair per successful dictation (386 and growing)
 but was write-only until now — BACKLOG.md item 6 called it exactly that. `ptt review`
 closes the loop: browse the archive, replay a recording, correct or confirm its
-transcription, edit `HOTWORDS` and re-transcribe the same recording on the spot to see
-whether the edit actually helped, without hand-editing `config.py` and restarting the app
-per attempt.
+transcription, and re-transcribe it on the spot to see whether a settings change actually
+helped, without hand-editing `config.py` and restarting the app per attempt.
 
 **A separate window, not a tab on `micui.py`'s chooser — the owner's call, not derived.**
 Browsing, replaying and correcting a list that only grows is a different task from a
@@ -508,16 +674,19 @@ read after `winapi.set_dpi_aware()`) because those were measured there — see t
 below — not because re-measuring them here found a different answer. Run standalone via
 `ptt review`, same as `ptt mic`: no dependency on a running background instance.
 
-**`.fixed.txt` is BACKLOG.md item 6's scheme, and this window is a GUI front end over
-it, not a second source of truth.** Absent means not reviewed; identical to `.txt` means
-confirmed correct; differing means a recorded correction. `archive.list_entries()` +
-`archive.verdict()` classify what is on disk; `archive.confirm_correct()` /
-`archive.write_correction()` are the *only* two ways a `.fixed.txt` gets written, and
-`ptt fix` (the CLI half, for the ten seconds right after a bad paste — item 6's own
-argument for why this cannot wait for a review session) calls the same two functions, so
-the two front ends cannot drift apart. Re-running a recording with edited hotwords never
-writes `.fixed.txt` by itself; "Save correction" and "Mark correct as-is" are separate,
-explicit clicks, so a side-by-side comparison can never be mistaken for a verdict.
+**BACKLOG.md item 6's verdict scheme lives in the record's `correction` field now, and
+this window is a GUI front end over it, not a second source of truth.** Absent means not
+reviewed; identical to the transcript means confirmed correct; differing means a recorded
+correction. `archive.list_entries()` + `archive.verdict()` classify what is on disk;
+`archive.confirm_correct()` / `archive.write_correction()` are the *only* two ways a
+correction gets written, and `ptt fix` (the CLI half, for the ten seconds right after a
+bad paste — item 6's own argument for why this cannot wait for a review session) calls the
+same two functions, so the two front ends cannot drift apart. Running a decode never
+writes a correction by itself; "Save as Reference" and "Mark correct as-is" are separate,
+explicit clicks (and "-> mine" only fills the editable box), so a comparison can never be
+mistaken for a verdict. "Save as Reference" deliberately saves `_my_text` rather than
+"whatever the right pane is showing": a reference is something a person decided on, and
+pointing a combo at a decode is not deciding.
 
 **`ptt fix` seeds `.fixed.txt` before opening it, rather than opening `.txt` and hoping.**
 `os.startfile` launches the default editor and returns immediately; it cannot itself turn
@@ -732,14 +901,46 @@ audio. Archiving never raises: a failed archive must not lose the paste.
 
 **It used to be a pile — `.txt`, `.raw.txt`, `.fixed.txt`, `.meta.json`, `.rating.txt` —
 and the owner asked for audio and one JSON instead (2026-08-24).** That is the visible
-half. The half that matters is *why* the JSON holds a **list** of decodes rather than one:
+half. The half that matters is *why* the JSON holds **many** decodes rather than one:
 BACKLOG items 14, 16, 17 and 18 are one long investigation into decode degeneration, and
 every one of them ran aground on the same two things — a result whose settings had to be
 reconstructed after the fact from a `settings.json` that had since changed, and a
-conclusion drawn from a single decode that did not survive being repeated. A record shaped
-like `{rating, correction, decodes: [{text, raw_text, asr_ms, settings, preset, repeat,
-source}, ...]}` ends both: every result carries the settings that produced it, and the same
-recording can be decoded again and again without anything being overwritten.
+conclusion drawn from a single decode that did not survive being repeated. A record that
+keeps every decode, each with the settings that produced it, ends both.
+
+**Schema 2 groups those decodes by their settings (2026-08-25), and that is the owner's
+call about duplication, not a storage optimisation.** Schema 1 was a flat `decodes` list
+where every element carried its own full `settings` block, so eight repeats of one preset
+wrote the same fourteen-key dict eight times and the interesting part — which repeat
+produced which text — was buried in it. Schema 2 keeps exactly the same information:
+
+    {"schema": 2, ..., "rating": ..., "correction": ...,
+     "runs": [{"preset": ..., "settings": {...} | null,
+               "attempts": [{"at", "source", "repeat", "text", "raw_text", "asr_ms"}, ...]}]}
+
+A *run* is one (preset, settings) pair; its `attempts` are the decodes under it. Repeating
+a decode with settings already on file therefore adds one row and nothing else — which is
+exactly the review window's Run button pressed twice, and the thing that made the format
+worth changing.
+
+**The grouping is storage only, and nothing outside three functions knows about it.** A
+*decode* is still the unit every caller works in: `make_decode()` builds one flat dict,
+`append_decode()` folds it into the right run (`_fold_decode`), and `iter_decodes()`
+unfolds them back with the run's `preset`/`settings` merged into each. `read_record()`
+returns schema 2 whatever is on disk, `_load_for_update()` upgrades before every write, and
+`ptt migrate-archive` does the whole archive at once — so `app.py`, `tools/sweep.py`,
+`tools/sweep_report.py` and the review window never see a schema. `upgrade()` deliberately
+folds a flat `decodes` list *onto* whatever `runs` are already there rather than replacing
+them: an instance still running pre-schema-2 code can append a flat list to a record this
+one has already grouped, and resetting `runs` there would silently delete every earlier
+decode. There is a test for exactly that.
+
+**It is measured, and today it is 6% *larger*, not smaller.** All 171 records migrated
+losslessly (verified decode-for-decode against a backup: 1475 decodes, 0 differences) and
+grew from 1.93 MB to 2.04 MB, because every decode currently on file is a unique (preset,
+settings) pair — one attempt per run, so the grouping pays only the nesting overhead. The
+saving starts at the second repeat of any one arm, which is the workflow this exists for;
+quoting it as a size win today would be false.
 
 `settings` is what was **actually in effect**, never what was requested — it comes from
 `Engine.effective_options()`, the same function `transcribe()` builds its kwargs from, so
@@ -783,32 +984,172 @@ change did to the two tests in `tests/test_text.py` that guard it — they used 
 one `.txt` per recording and now walk every decode in every record, so a 1300-decode sweep
 is 1300 chances to catch a blocklist pattern that has grown too broad instead of 169.
 
-### A rolling, lossless, single-file capture of the most recent recording only
-This session's decode-bug investigations (BACKLOG item 16, "Known limitations" above) kept
-running into archived `.mp3` files that would not reproduce a bug seen live, or that
-decoded differently across repeats of the identical file. Two hypotheses are live and
-currently indistinguishable: the archived mp3 is lossy (`float32 -> int16 -> libmp3lame ->
-float32`, the same round-trip already blamed for moving borderline decodes in the
-lower-case/ALL-CAPS bugs above), or the GPU decode itself is nondeterministic near a
-knife-edge. Telling them apart needs the *exact* bytes the model actually saw, which the
-archived mp3 by construction is not.
+### `audio_source` / `raw_capture_keep` — the mp3 round-trip becomes the default audio the model decodes, and the debug capture becomes an N-deep ring
+BACKLOG item 21 (its own file has the full investigation log) found the same direction
+repeatedly, on independently-repeated, deterministic decodes: the exact raw float32
+capture is *more* prone to Whisper's decode-degeneration bug (run-on/unpunctuated text,
+ALL-CAPS tails, foreign-script leakage) than the same audio after an mp3 round-trip
+(`float32 -> int16 -> libmp3lame -> float32`) — most recently confirmed 5/5 vs 5/5 on
+`ptt_20260825_153105_2` (raw: always bad, mp3: always good, both fully deterministic,
+zero temperature fallbacks either way, so this is not a sampling/temperature-fallback
+effect on this stamp). The owner's read: plausibly not "mp3-ness" specifically, but the
+lossy encode's psychoacoustic/quantisation step acting as an implicit noise filter — not
+proven, only the effect is. Given how consistent the direction has been, the owner made an
+explicit, deliberate call after seeing the analysis: make the mp3 round-trip the project
+*default* now, rather than the cautious off-by-default opt-in every other unproven lever
+in this file (`speech_pad_ms=500`, `batch_mode="adaptive"`) stays until it survives a
+corpus sweep. This is a stated exception to that rule, not a quiet departure from it.
 
-`archive.write_last_capture()` writes those exact float32 samples, unconditionally, right
-before every call to `Engine.transcribe()` — to `LOG_DIR`, not `DATA_DIR`: it is a debug
-aid, not a dataset entry, and `list_entries()`/`ptt review` glob `DATA_DIR` for `ptt_*`
-stems, so a stray file there would need filtering. There is exactly one file
-(`LAST_CAPTURE_PATH`, `logs/last_capture.wav`), overwritten every dictation, never
-accumulated — the owner's own framing, to keep this from becoming a second unbounded
-archive. Format is WAV with a `pcm_f32le` stream, not `encode_mp3`'s int16-then-mp3 path
-(that would reintroduce the exact lossy step this exists to avoid); PyAV supports it
-directly, verified with a round-trip of random float32 samples decoding back
-bit-identical, and a WAV is directly listenable/inspectable, unlike a bare `.npy`. Never
-raises (same reasoning as `store()`), and logs one line with the path on success so its
-existence is discoverable without reading source.
+**`audio_source`** (`config.py`'s `AUDIO_SOURCE`, default `"mp3"`; the alternative is
+`"raw"`) is a new `asr.OVERRIDABLE` entry and `settings.json` key
+(`settings.effective_audio_source()`/`VALID_AUDIO_SOURCES`), read fresh by
+`Engine.transcribe()` on every call, same live-apply tier as `batch_mode`/`speech_pad_ms`.
+It is audio *preprocessing*, not a `WhisperModel`/`BatchedInferencePipeline` kwarg, so it
+does not appear in `_model_kwargs()`: when the effective value is `"mp3"`,
+`transcribe()` round-trips its `audio` parameter through the new `archive.mp3_roundtrip()`
+(`encode_mp3` + `decode_mp3` back-to-back through a temp file — reusing both exactly
+rather than reimplementing the codec path, the same pair `dataset/<stem>.mp3` itself goes
+through) into a distinct local, `decode_audio`, before either pipeline sees it; `audio`
+itself is never mutated in place. **`archive.store()` never sees this transformed copy.**
+`app.py`'s `_transcribe()` always archives the untouched `audio` it captured — the same
+variable passed to `Engine.transcribe()`, which performs the round-trip on its own local
+copy internally rather than mutating the caller's array — so the permanent
+`dataset/<stem>.mp3` is always one lossy generation away from the true raw source, never
+two. A second, needless mp3 encode of already-round-tripped audio would be exactly the
+kind of confound BACKLOG item 21 exists to avoid. `tools/sweep.py` and the review window's
+Run button both force `audio_source="raw"` as an explicit override regardless of preset,
+because their own input is already `archive.decode_mp3()` of the permanent archive —
+already once-lossy — so taking the new `"mp3"` default there would silently apply a
+second, redundant round-trip on top of already-degraded audio, wasteful and testing
+nothing real. `presets.py` deliberately has no `audio_source` preset arm for the same
+reason: both of its callers would always override it right back to `"raw"`, making it a
+silent no-op rather than the deliberate experiment it would look like.
 
-**Deliberate limitation: only the most recent recording.** The next dictation overwrites
-it, so it must be copied elsewhere before then if the owner wants to keep it for a real
-comparison against that recording's `.mp3`.
+**`raw_capture_keep`** (`config.py`'s `RAW_CAPTURE_KEEP`, default `2`) replaces the single
+always-overwritten debug file this section used to describe
+(`archive.write_last_capture()`/`LAST_CAPTURE_PATH`, now removed) with an N-deep ring,
+`archive.write_raw_capture()`/`read_raw_capture()`, at `LOG_DIR/raw_captures/` (new
+`config.py` path, `RAW_CAPTURE_DIR`) rather than `DATA_DIR`: still a debug aid, not a
+dataset entry, for the same reason as before — `list_entries()`/`ptt review` glob
+`DATA_DIR` for `ptt_*` stems. One file per recording, `<stem>.raw.wav`, keyed by the same
+stem the eventual `dataset/<stem>.json` will use (if the take is not silent — see below),
+same WAV/`pcm_f32le` shape as the file it replaces (factored into private
+`_write_wav_f32`/`_read_wav_f32` helpers, shared with the new ring code, so the tested
+codec path is not duplicated). After each write, the ring is pruned to the newest `keep`
+files by the *stem's own embedded timestamp* (`archive._parse_timestamp`, the same regex
+`list_entries` sorts the dataset by), not file mtime — so pruning agrees with the rest of
+this module's idea of "newest" even under an out-of-order write. `keep=0` writes nothing
+at all, at zero disk cost, for a machine that wants out of this entirely. `raw_capture_keep`
+is a `settings.json` key of its own, in a small group (`_CAPTURE_KEYS`) kept apart from
+`_ASR_KEYS` on purpose: it never reaches `Engine.transcribe()`, it only tells `app.py` how
+many recent captures to keep, so folding it into the ASR group would misdescribe it — same
+reasoning `_HOTKEY_KEYS` is already kept separate for. `2` here is deliberately
+conservative, "one, two, three" in the owner's own framing for a machine that does not
+care about this investigation; the owner's own machine overrides it to a large value to
+accumulate real data going forward.
+
+**`app.py`'s `_transcribe()` now computes `stem` once, unconditionally, near the top —
+before the raw-capture write — and reuses that same variable for `archive.store()` later,
+rather than computing it twice** (the second computation, after a non-empty transcript was
+confirmed, is gone). This is what lets the raw capture be keyed by the stem its eventual
+dataset entry will use, and its side effect is deliberate, not incidental:
+`App._next_seq()` now advances even on a take that turns out silent and gets no dataset
+entry at all, which matches its own docstring ("keeps two recordings inside the same
+second from sharing an archive name") — a silent take and a real one must not collide on
+the same stem either.
+
+**This closes BACKLOG item 21's own "step 2" data-collection gap, going forward, for
+free.** Every dictation with `raw_capture_keep > 0` now produces a real matched raw/mp3
+pair: the raw ring file (`archive.write_raw_capture`) and `archive.store()`'s
+independently-encoded permanent mp3, both from the same true untouched raw source, both
+timestamped by the same `stem` — with no extra GPU time, since decoding already happens
+once regardless. What this does not do by itself is run a fresh corpus sweep or
+repeat-decode determinism check of the new default at scale (BACKLOG items 10/14/16/17/18/
+20's own rule) — the data to run that now accumulates automatically, but running it is
+still open work, tracked in BACKLOG item 21.
+
+### The review window is a singleton, and it can borrow the main app's loaded model (2026-08-26)
+Prompted by a real confused session: a long back-and-forth trying to pin down whether
+`batch_mode` was actually reaching the engine, reading as "settings don't always apply."
+Investigating the archive JSON directly (`ptt_20260826_122849_5.json`) showed the settings
+mechanism was never broken — `batch_mode` genuinely changed value across the recorded runs
+and the transcript changed with it exactly as expected. Four real problems were underneath
+the confusion instead:
+
+**`audio_source` and `capture_source` used the same two words, `mp3`/`raw`, for two
+unrelated axes, right next to each other on screen.** `overrides_from_fields` has always
+forced `audio_source` to `"raw"` (ASR preprocessing, not an editable field in review at
+all — see that function's own comment); `capture_source` (which *file* — archived mp3 or
+the raw-capture ring — supplied a decode's bytes, chosen by the "decode from the raw
+capture instead" checkbox) is a completely different question. But because every review
+decode's `audio_source` differs from the *live* decode's (`"mp3"` there, project default),
+`varying_keys()` picked it up as "differing" and printed `audio_source="raw"` on every
+review row in the "Settings that differ" column — beside a column, then labelled "Audio",
+showing `capture_source` as `mp3`/`raw` for the unrelated reason above. Fixed two ways:
+`_populate_runs()` now drops `"audio_source"` from the keys it hands to
+`settings_summary()` (a review-local exclusion — `varying_keys()` itself is untouched,
+still a general, tested pure helper), and the column is renamed "Capture", with a static
+text line above the runs table spelling out the distinction.
+
+**A new detached `ptt review` process was spawned on every tray click, no check for one
+already running.** `App._open_review()` now tracks the `subprocess.Popen` it last spawned
+(`self._review_proc`); a second click while it is still alive (`poll() is None`) finds the
+existing window by its fixed viewport title (`review.WINDOW_TITLE`, imported by app.py
+rather than duplicated as a literal) and brings it forward with `ShowWindow(SW_RESTORE)` +
+`SetForegroundWindow` (both already bound in `winapi.py`) instead of spawning a duplicate.
+Falls through to spawning fresh if the window can't be found (closed but the process
+hasn't exited, or Windows' foreground-lock rules silently block
+`SetForegroundWindow` — a known Windows limitation, not something to chase further from
+here). This is also most of what read as "pressing Run twice reloads the model": the two
+"clicks" were almost certainly in two different process lifetimes (window closed and
+reopened between them), not two clicks in one session — within one session `self._engine`
+was already being reused correctly.
+
+**Review can now borrow the main app's *already-loaded* model instead of loading a second
+copy of large-v3 into VRAM, per the owner's explicit choice** (offered the cheaper
+"just keep the review process alive longer" alternative first; chosen anyway, aware it
+touches `app.py`'s worker thread and adds a new local IPC surface). New module
+`reviewipc.py`: a loopback-only (`127.0.0.1`, `config.py`'s `REVIEW_IPC_HOST`/
+`REVIEW_IPC_PORT`/`REVIEW_IPC_TIMEOUT_SEC`), stdlib-only (`socket`/`json`/`struct`, no
+pywin32) request/response protocol, one connection per decode. `App._start_review_ipc()`
+binds it once the app starts (non-fatal if the port is taken — live dictation must never
+depend on this); `App._handle_review_decode()` runs on whichever thread accepted the
+connection but never calls `Engine.transcribe()` itself — it stashes the request and
+queues `_ACTION_REVIEW_DECODE`, and `App._run_review_decode()`, on the *existing* worker
+thread, does the actual decode. **This is the load-bearing safety property**: every
+`Engine.transcribe()` call, live dictation or a review Run, is serialised through the one
+thread that already owns the resident model, so there is no new concurrent-CUDA-call risk
+to the live dictation hot path — the socket-accept thread only ever moves bytes.
+
+On review.py's side, a new checkbox ("use the running PushToTalk's model when available",
+on by default — reviewing and dictating at the same time is not a real workflow, so there
+is nothing to protect by defaulting it off) makes `_run_worker` try
+`reviewipc.try_transcribe()` before touching a local `asr.Engine` at all. Try-then-fall-
+back either way: not running, connection refused, timed out, or declined because the main
+app's own model has not finished loading yet all just mean "load a local model," the only
+thing this window has ever done before this existed — the existing "no dependency on a
+running background instance" invariant is unchanged, only cheaper when there happens to be
+one. The progress bar loses per-segment granularity on a shared-engine run (the
+`on_start`/`on_progress` callbacks can't cross the process boundary) and falls back to the
+same RTF-based elapsed-time estimate a single-chunk local decode already used.
+
+**Logging, added throughout `review.py`, was the other half of ending the confusion**:
+`_on_preset_changed` logs the preset applied; `_run_worker` logs the resolved overrides,
+`capture_source`, and which engine path is about to be used *before* the decode starts (so
+a slow or crashed run still leaves a trail), and logs chars/time/repeat once it finishes.
+Previously the only way to verify what a Run actually sent to the engine was re-reading
+the archive JSON by hand.
+
+**Separately, the editable "My text" pane was rendering as one unbroken line with a
+horizontal scrollbar instead of word-wrapping.** `_build_panes()`'s two
+`dpg.add_table_column()` calls had no `init_width_or_weight`, so under
+`mvTable_SizingStretchProp` the `add_input_text(..., width=-1)` inside could resolve to an
+oversized width before the table's proportional sizing had settled on the first frame —
+`add_input_text` has no separate wrap flag in dearpygui 2.3.1 (`multiline=True` alone is
+supposed to word-wrap once the width is sane). Fixed with an explicit
+`init_width_or_weight=1` on both columns (equal 50/50 stretch, the standard idiom) so the
+table has a concrete width to compute from immediately. A layout-timing hypothesis from
+static reading of the installed package, not confirmed against the live GUI.
 
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
@@ -836,7 +1177,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 537 tests, ~25 s
+uv run pytest                        # 622 tests, ~20 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone
