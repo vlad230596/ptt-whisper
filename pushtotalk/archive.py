@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 MP3_QUALITY = 4  # libmp3lame VBR quality, same as the old `-q:a 4`
 
 # The tokens write_rating() accepts and read_rating() returns -- English internal state,
-# Russian-facing labels are rating.py's LABELS. Same split as Verdict below.
+# Russian-facing labels are review.py's RATING_BUTTONS. Same split as Verdict below.
 Rating = Literal["ideal", "normal", "bad"]
 VALID_RATINGS: tuple[str, ...] = ("ideal", "normal", "bad")
 
@@ -1138,7 +1138,7 @@ def write_correction(entry: Entry, corrected_text: str) -> Path:
 
 # ------------------------------------------------------------------ rating (F2)
 def write_rating(entry: Entry, rating: str) -> Path:
-    """Write the F2 verdict -- one of "ideal"/"normal"/"bad", the same tokens `rating.py`'s
+    """Write the rating -- one of "ideal"/"normal"/"bad", the same tokens review.py's
     popup reports -- into `<stem>.json`. Overwrites an existing rating: pressing F2 again
     after a misclick is meant to replace the verdict, not to accumulate history."""
     set_rating(entry.mp3.parent, entry.stem, rating)

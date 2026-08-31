@@ -31,29 +31,46 @@ SW_SHOW = 5
 _CLASS_NAME = "PushToTalkPasteTarget"
 
 
+# Module level, and deliberately so: the window class outlives any one Target, because
+# RegisterClassExW is only ever called once for this name and later calls are a no-op.
+# Holding the WNDPROC on the instance instead meant the *first* Target's callback was the
+# one baked into the class, and collecting that Target freed it while the class still
+# pointed at it -- so a later Target's CreateWindowExW jumped into freed memory and the
+# whole pytest process died with 0xc000001d (illegal instruction), no traceback. It
+# surfaced as a flaky crash whose trigger was whatever else in the suite happened to move
+# the garbage collector.
+_WNDPROC = W.WNDPROC(lambda h, m, wp, lp: W.DefWindowProcW(h, m, wp, lp))
+_registered = False
+
+
+def _register_once() -> int:
+    global _registered
+    instance = W.GetModuleHandleW(None)
+    if not _registered:
+        wc = W.WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(W.WNDCLASSEXW)
+        wc.lpfnWndProc = ctypes.cast(_WNDPROC, ctypes.c_void_p)
+        wc.hInstance = instance
+        wc.hCursor = W.LoadCursorW(None, W.int_resource(W.IDC_ARROW))
+        wc.lpszClassName = _CLASS_NAME
+        W.RegisterClassExW(ctypes.byref(wc))
+        _registered = True
+    return instance
+
+
 class Target:
     """A throwaway window with a focused edit control."""
 
     def __init__(self) -> None:
-        self._proc = W.WNDPROC(
-            lambda h, m, wp, lp: W.DefWindowProcW(h, m, wp, lp)
-        )
-        wc = W.WNDCLASSEXW()
-        wc.cbSize = ctypes.sizeof(W.WNDCLASSEXW)
-        wc.lpfnWndProc = ctypes.cast(self._proc, ctypes.c_void_p)
-        wc.hInstance = W.GetModuleHandleW(None)
-        wc.hCursor = W.LoadCursorW(None, W.int_resource(W.IDC_ARROW))
-        wc.lpszClassName = _CLASS_NAME
-        W.RegisterClassExW(ctypes.byref(wc))  # harmless if already registered
-
+        instance = _register_once()
         self.hwnd = W.CreateWindowExW(
             0, _CLASS_NAME, "PushToTalk paste target", WS_OVERLAPPEDWINDOW,
-            120, 120, 520, 240, None, None, wc.hInstance, None,
+            120, 120, 520, 240, None, None, instance, None,
         )
         assert self.hwnd, "could not create the target window"
         self.edit = W.CreateWindowExW(
             0, "EDIT", "", WS_CHILD | WS_VISIBLE | ES_MULTILINE | WS_VSCROLL,
-            0, 0, 500, 200, self.hwnd, None, wc.hInstance, None,
+            0, 0, 500, 200, self.hwnd, None, instance, None,
         )
         assert self.edit, "could not create the edit control"
         W.ShowWindow(self.hwnd, SW_SHOW)

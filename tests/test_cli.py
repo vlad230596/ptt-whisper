@@ -248,7 +248,15 @@ def test_autostart_command_uses_the_windowed_interpreter() -> None:
     command = service.autostart_command()
     assert command.lower().startswith('"')
     assert "pythonw.exe" in command.lower()
-    assert command.endswith("-m pushtotalk run")
+    assert command.endswith("-m pushtotalk run --hide-console")
+
+
+def test_autostart_command_asks_the_app_to_hide_its_own_console() -> None:
+    """Neither the Run key nor the logon task can pass CREATE_NO_WINDOW, and the venv's
+    pythonw.exe is a console-subsystem trampoline under uv, so the shell hands it a real
+    console window. `--hide-console` is the only thing standing between that and a
+    console sitting on screen from login until quit."""
+    assert "--hide-console" in service.autostart_command()
 
 
 def test_integrity_level_of_this_process_is_readable() -> None:
@@ -257,3 +265,145 @@ def test_integrity_level_of_this_process_is_readable() -> None:
     from pushtotalk import winapi as W
 
     assert W.current_integrity_level() is not None
+
+
+# ------------------------------------------------------------------ the stray console
+# Root cause, measured on this machine rather than reasoned about: under uv the venv's
+# `pythonw.exe` is a *console-subsystem* trampoline (PE subsystem byte 3, not 2) that
+# re-execs the base `python.exe` -- also the console one. Creation flags are not
+# inherited, so with `DETACHED_PROCESS` the trampoline has no console to hand down and
+# Windows allocates the grandchild a fresh one, complete with a window that sits there
+# for the life of the app. Spawning it four ways and counting new `ConsoleWindowClass`
+# windows: `DETACHED_PROCESS | CREATE_NO_WINDOW` -> one visible console;
+# `CREATE_NO_WINDOW` alone -> none.
+def test_hide_own_console_is_a_no_op_with_no_console(monkeypatch) -> None:
+    """`ptt run --hide-console` typed into a real console must not misfire, and a
+    process with no console at all must not crash on a null HWND."""
+    monkeypatch.setattr(cli, "_hide_own_console", cli._hide_own_console)
+    from pushtotalk import winapi as W
+
+    monkeypatch.setattr(W, "GetConsoleWindow", lambda: 0)
+    assert cli._hide_own_console() is False
+
+
+def test_hide_own_console_hides_the_window_it_finds(monkeypatch) -> None:
+    from pushtotalk import winapi as W
+
+    calls = []
+    monkeypatch.setattr(W, "GetConsoleWindow", lambda: 4242)
+    monkeypatch.setattr(W, "ShowWindow", lambda hwnd, cmd: calls.append((hwnd, cmd)) or 1)
+    assert cli._hide_own_console() is True
+    assert calls == [(4242, W.SW_HIDE)]
+
+
+def test_run_hides_the_console_only_when_asked(monkeypatch) -> None:
+    """The flag is the whole discriminator, on purpose. The heuristics do not work:
+    stdout `isatty()` is true in the bad case (the trampoline re-execs with the new
+    console's handles, losing the parent's DEVNULL), and the attached-process count is 2
+    both there and for an honest `ptt run` in cmd."""
+    hidden = []
+    monkeypatch.setattr(cli, "_hide_own_console", lambda: hidden.append(True))
+    monkeypatch.setitem(__import__("sys").modules, "pushtotalk.app",
+                        type("m", (), {"main": staticmethod(lambda: 0)}))
+
+    parser = build_parser()
+    cli._run(parser.parse_args(["run"]))
+    assert hidden == []
+    cli._run(parser.parse_args(["run", "--hide-console"]))
+    assert hidden == [True]
+
+
+def test_run_takes_the_flag_and_bare_run_still_parses() -> None:
+    assert build_parser().parse_args(["run"]).hide_console is False
+    assert build_parser().parse_args(["run", "--hide-console"]).hide_console is True
+
+
+# ------------------------------------------------------------------ which build is up
+def test_version_flag_prints_the_resolved_build(capsys) -> None:
+    """Lazy on purpose: argparse's stock version action wants the string when the parser
+    is built, which would make every `ptt stop` pay for a `git describe`."""
+    from pushtotalk import version
+
+    with pytest.raises(SystemExit) as exit_info:
+        build_parser().parse_args(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == version.describe().line()
+
+
+def test_instance_build_reads_what_the_running_instance_published() -> None:
+    """The tray window's text is the channel -- no PID file, no IPC. See tray.Tray."""
+    assert service.instance_build(0) == ""
+
+
+def test_instance_build_treats_an_older_instance_as_unknown(monkeypatch) -> None:
+    """An instance started before this existed has the class name in its window text.
+    Reporting that as a version would be worse than admitting it is not known."""
+    from pushtotalk import winapi as W
+    from pushtotalk.tray import CLASS_NAME
+
+    def fake_text(hwnd, buffer, size):
+        buffer.value = CLASS_NAME
+        return len(CLASS_NAME)
+
+    monkeypatch.setattr(W, "GetWindowTextW", fake_text)
+    assert service.instance_build(1234) == ""
+
+
+def test_instance_build_returns_a_published_build(monkeypatch) -> None:
+    from pushtotalk import winapi as W
+
+    def fake_text(hwnd, buffer, size):
+        buffer.value = "PushToTalk v1.2.3 (2026-08-29 12:07)"
+        return 36
+
+    monkeypatch.setattr(W, "GetWindowTextW", fake_text)
+    assert service.instance_build(1234) == "PushToTalk v1.2.3 (2026-08-29 12:07)"
+
+
+def test_status_separates_the_running_build_from_this_checkout(monkeypatch) -> None:
+    """The two differ exactly when it matters -- an instance left running from before
+    the last edit -- so one line cannot stand for both."""
+    monkeypatch.setattr(service, "find_instance", lambda: 0)
+    report = service.status()
+    assert "this checkout:" in report
+    assert "running: no" in report
+    # Nothing running, nothing to be old: no start line rather than an invented one.
+    assert "started:" not in report
+
+
+def test_status_reports_how_long_the_instance_has_been_up(monkeypatch) -> None:
+    """The question the build line cannot answer: five minutes ago, or three hours? The
+    commit date is identical across every restart of the same commit."""
+    import time
+
+    monkeypatch.setattr(service, "find_instance", lambda: 4242)
+    monkeypatch.setattr(service, "pid_of", lambda hwnd: 1234)
+    monkeypatch.setattr(service, "reachable", lambda pid: (True, ""))
+    monkeypatch.setattr(service, "instance_build", lambda hwnd: "PushToTalk v1.2.3")
+    monkeypatch.setattr(service.W, "process_start_time",
+                        lambda pid: time.time() - 11520)
+    report = service.status()
+    assert "running 3h 12m" in report
+    assert "started: " in report
+
+
+def test_instance_started_asks_windows_not_the_instance(monkeypatch) -> None:
+    """Off the process creation time, so it is right for an instance started by a build
+    that predates all of this -- exactly the instance whose age you want to know."""
+    monkeypatch.setattr(service, "pid_of", lambda hwnd: 1234)
+    monkeypatch.setattr(service.W, "process_start_time", lambda pid: 1.5)
+    assert service.instance_started(4242) == 1.5
+    assert service.instance_started(0) is None
+
+
+def test_status_survives_a_process_that_will_not_be_opened(monkeypatch) -> None:
+    """An elevated instance seen from an ordinary prompt: the rest of the report is
+    still worth printing."""
+    monkeypatch.setattr(service, "find_instance", lambda: 4242)
+    monkeypatch.setattr(service, "pid_of", lambda hwnd: 1234)
+    monkeypatch.setattr(service, "reachable", lambda pid: (True, ""))
+    monkeypatch.setattr(service, "instance_build", lambda hwnd: "")
+    monkeypatch.setattr(service.W, "process_start_time", lambda pid: None)
+    report = service.status()
+    assert "started:" not in report
+    assert "running: yes" in report

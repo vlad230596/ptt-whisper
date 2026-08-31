@@ -156,8 +156,9 @@ def read_clipboard_text() -> str | None:
 
     Narrower than `snapshot()` on purpose: that one is byte-format-agnostic because it
     exists to save-and-restore everything for the tests, not to read one specific format
-    back as a string. This is the read half of rating.py's F2 selection capture, and text
-    is the only format that flow cares about.
+    back as a string. It was the read half of F2's selection capture, which went with the
+    rating popup on 2026-08-28; it stays as a tested primitive rather than as app policy,
+    and text is the only format such a flow cares about.
     """
     with _clipboard():
         handle = W.GetClipboardData(W.CF_UNICODETEXT)
@@ -255,8 +256,11 @@ def send_ctrl_v() -> None:
 
 
 def send_ctrl_c() -> None:
-    """Ctrl+C, addressed by virtual-key code -- the read half of the F2 rating flow in
-    rating.py/app.py. Same shape as send_ctrl_v: VK_C rather than the character 'c' so it
+    """Ctrl+C, addressed by virtual-key code -- the write half of the selection peek F2
+    used to do (removed 2026-08-28 with the rating popup), kept alongside
+    read_clipboard_text as a tested primitive rather than as app policy.
+
+    Same shape as send_ctrl_v: VK_C rather than the character 'c' so it
     does not depend on the active keyboard layout, any stray modifier already held is
     released first so this cannot turn into Ctrl+Shift+C, and the events carry
     INJECT_SIGNATURE so this program's own hook ignores them.

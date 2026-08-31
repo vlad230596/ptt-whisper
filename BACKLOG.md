@@ -224,7 +224,8 @@ both the status display and the control surface:
   tradeoff, different key), and the scope narrowed on purpose rather than growing: Settings,
   Review dataset and Quit dropped their chords entirely (tray-click only — clicking always
   worked regardless of a hotkey, so nothing about *reaching* them changed), leaving only
-  `hotkey_rec` and the new `hotkey_mark` (F2, see below) as global chords at all. The
+  `hotkey_rec` and one more (F2) as global chords at all — `hotkey_mark` then, renamed to
+  `hotkey_review` on 2026-08-28 when F2 became "show or hide the review window". The
   "Hotkeys" tab shrank to match: two fields, viewable, editable and validated
   (`settings.set_hotkeys`, via `hotkeys.parse_chord`, with a check that the two resulting
   chords do not collide) — still view-and-restart only, saving writes `settings.json` and
@@ -240,14 +241,16 @@ both the status display and the control surface:
   → `<stem>.meta.json`) and shown as columns in `ptt review`, alongside a rating. What
   remains open is a *view* over the log/metrics beyond that one table — a live dashboard,
   trends over time — not the raw numbers, which now exist on disk per utterance.
-- **History — partly done, F2 covers the fast path.** The last dictations with their audio,
-  replayable: `ptt review` already does this (browse, replay, correct/confirm). As of
-  2026-08-20, F2 (`rating.py`/`archive.write_rating`) adds instant rating and correction
-  right after a dictation, without opening `ptt review` at all — which is the part of
-  "history" that actually gets used dozens of times a day, per item 6's own argument for why
-  a correction can't wait for a later review session. Still open: an always-available pinned
-  window rather than F2's transient popup + a separate `ptt review` process, and turning the
-  archive into an actual fine-tuning dataset (item 6's regression-run half).
+- **History — done as of 2026-08-28, except the dataset half.** The last dictations with
+  their audio, replayable: `ptt review` already did the browsing and correcting. 2026-08-20
+  added F2 as a rating popup over the last dictation; **2026-08-28 replaced that with the
+  thing this bullet actually asked for** — F2 shows the review window itself, already on
+  the newest dictation, and hides it again. The window is built once per PushToTalk run and
+  hidden rather than closed, so it behaves like the "always-available pinned window" this
+  said was still open: ~100–150 ms to appear against the ~2.5 s a fresh process costs, with
+  rating, correcting, replaying and re-decoding all on the one screen (CLAUDE.md, "F2 shows
+  the review window"). Still open from this bullet: turning the archive into an actual
+  fine-tuning dataset (item 6's regression-run half).
 
 **Notes for whoever starts this:**
 
@@ -879,7 +882,7 @@ ever being rejected or having to wait for the first press's decode to finish. Co
 
 ---
 
-## 12. Warn early that nothing is actually being captured, instead of only after decoding -- done, 2026-08-24
+## 12. Warn early that nothing is actually being captured, instead of only after decoding -- done, 2026-08-24; reopened 2026-08-29 (a red banner) and 2026-08-31 (the input that is quiet but not silent)
 
 **The incident this is from:** dictating for 30 s-1 min into what turned out to be a dead
 input — a mic muted or disconnected as a side effect of troubleshooting something else
@@ -965,6 +968,122 @@ so the tick every recording opens with -- the stream really does deliver nothing
 first ~40 ms, measured on WASAPI -- can never reach the end of the window on a live
 microphone, while a stream that never delivers reaches it in five seconds.
 
+**Reopened 2026-08-29, by the same owner, from the same kind of session: "если мы долгое
+время видим, что ничего не записывается, то надо показать красный баннер, что ничего мы не
+услышали. Я вот сейчас несколько минут потратил просто так."** What was built above was on
+screen and did not help, for two separate reasons, both fixed:
+
+* **It was not loud enough to be seen.** The warning changed the label to
+  `REC -- no sound` and the *text colour* to a salmon (`OSD_FG_ERROR`) on the usual
+  charcoal background. That loses the only contest that matters for this widget: being
+  noticed out of the corner of the eye by someone who is talking at a microphone and
+  looking at something else entirely. An alerting line now repaints the **whole window**
+  in `cfg.OSD_BG_ALERT` -- a red banner -- with `cfg.OSD_FG_ON_ALERT` text on it
+  (`OSD_FG_ERROR` is gone; salmon on that red is close to unreadable). `error=True` on an
+  ordinary `show()` line paints the same way, because "this is not the normal course of
+  things" is one signal and having two visual grammars for it would weaken both. Pinned by
+  four integration tests that read the window's own corner pixels -- corners are the one
+  part of the client rect no glyph, bar or reserved column can reach, so they are about
+  the fill and nothing else.
+* **The case that actually happened never reached this warning at all, and still does
+  not.** `logs/pushtotalk.log` for 2026-08-29 23:31:48-23:32:02 has three takes (9.1 s,
+  1.8 s, 1.7 s) where `faster_whisper` reports `VAD filter removed` the *entire* duration
+  and the app answered "Silence -- nothing recognised". So the input was live enough to
+  clear `MIN_RMS` -- the surviving raw capture of the third take measures rms 0.0029
+  against a 0.0002 threshold, in bursts, with 53% of its 100 ms windows at exactly 0.0 --
+  and neither `SilenceTracker` (which needs five *continuous* seconds under the threshold,
+  and those bursts keep breaking the run) nor `_finish`'s end-of-recording check had
+  anything to say. This item's own design notes are emphatic that it must stay a level
+  check and not become a speech detector, and that is still right, so the fix is at the
+  other end: `App._transcribe`'s empty-transcript branch, which had been a grey 1.8 s
+  `"Silence -- nothing recognised"`, is now a red banner naming the microphone and how
+  many seconds were just thrown away, up for `cfg.NOTHING_HEARD_MS` (9 s). That is the
+  line the owner read three times without registering it.
+
+**Reopened again the next morning, 2026-08-31, and this time the live warning was fixed
+rather than argued away.** The paragraph that used to stand here said the live case needed
+the speech detection this item rules out, and left it. That was too quick. The owner asked
+for it to be measured instead, and it measures.
+
+**The input this could not see.** `logs/raw_captures/ptt_20260831_100154_1.raw.wav`, 12.6 s,
+the first real dead-input capture on file: after 1.0 s of true zeros while the stream
+opened, a **flat** floor at rms 0.004 (-48 dBFS), peak 0.044, spectral peak at **59 Hz**
+with nine times as much energy below 300 Hz as in the whole 300-3400 Hz speech band. Mains
+hum, and no voice at any point -- `faster_whisper` removed 100% of it. rms 0.004 is
+**20x `MIN_RMS`**, so the sliding window cleared on every single tick: the longest
+continuous sub-threshold run in the whole recording was 1.0 s against the 5.0 s the warning
+needs. A dead input is not always a silent one, and this item had only ever considered the
+silent kind.
+
+**Four sliding-window candidates were backtested first, and all four failed.** Corpus: all
+248 `dataset/` recordings (decoded from the archived mp3 and streamed as 100 ms rms
+windows, exactly what `Recorder.read_level()` hands the tick), plus the raw capture of a
+real dictation, against the one real dead capture and seven synthetic dead inputs
+(digital silence; 59 Hz hum at -60/-48/-36 dBFS; hiss at -48/-40 dBFS; the intermittent
+zero-and-burst shape seen on 2026-08-29). Scored on the most warning-like five-second
+window each recording produced:
+
+| candidate | quietest real speech | the real dead capture | verdict |
+|---|---|---|---|
+| loudest 100 ms in the window | -47.0 dBFS | -45.2 dBFS | overlaps |
+| max-to-min spread | 2.9 dB | 5.1 dB | overlaps |
+| 90th-to-10th-percentile spread | 1.6 dB | 2.3 dB | overlaps |
+| peak over median | 1.1 dB | 2.6 dB | overlaps |
+
+Every one of them puts a real dictation on the wrong side of the dead capture, and they all
+fail for the same reason: **during a pause in a real dictation the input *is* just the noise
+floor**, so there is nothing inside those five seconds to tell apart. The spread-based ones
+additionally never fire at all on the intermittent shape (152 dB of "spread" between a zero
+window and a burst). This is the measured version of what this item said in prose in
+2026-08-24, and it is worth keeping precisely because it is negative: a sliding-window
+level rule cannot do this, at any threshold.
+
+**Changing the question makes it separable.** Not "what do the last five seconds look
+like" but "**has this input, at any point since the recording began, been as loud as a
+microphone with somebody talking into it**" -- latching, not sliding. A pause proves
+nothing, but the speech before it already did, so the pause cannot raise a warning. Scored
+as seconds of warning actually on screen (a recording shorter than `SILENCE_WARNING_MS`
+cannot show one at all -- the first pass of this scoring got that wrong and counted three
+2-4 s dictations as failures):
+
+| threshold | real dictations that would warn | total false-warning time | dead inputs caught |
+|---|---|---|---|
+| -48 dBFS | 0 / 249 | 0.0 s | 2 / 8 |
+| -44 dBFS | 1 / 249 (0.4%) | 6.2 s | 6 / 8 |
+| **-40 dBFS** | **1 / 249 (0.4%)** | **9.9 s** | **6 / 8** |
+| -36 dBFS | 1 / 249 (0.4%) | 9.9 s | 7 / 8 |
+| -34 dBFS | 1 / 249 (0.4%) | 10.2 s | 8 / 8 |
+| -30 dBFS | 2 / 249 (0.8%) | 12.2 s | 8 / 8 |
+
+The gap it lands in: the quietest archived dictation *long enough to warn at all* peaks at
+**-28.3 dBFS**, the real dead capture peaks at **-43.1 dBFS**, and nothing lies between
+them. `cfg.MIN_SPEECH_RMS = 0.01` (-40 dBFS, 50x `MIN_RMS`) sits 11.7 dB below the first
+and 3.1 dB above the second. -34 catches one more synthetic, and the false-positive count
+is identical from -44 to -34, so the choice inside that plateau is only about which side to
+keep headroom on: the speech side has 249 samples and the dead side has one, so the
+threshold sits at the end that protects the side that was actually measured. The two dead
+inputs still missed at -40 are the synthetic hum at -36 dBFS and the synthetic hiss at
+-40 dBFS, both built deliberately at or above the threshold -- they sit in real speech's
+own range and no level rule that must not fire on real speech can reach them.
+
+Two checks on the corpus itself, since it is archived mp3 rather than raw float32: the one
+recording that exists in both forms shifts this metric by **-0.40 dB** through the mp3
+round-trip, negligible against an 11.7 dB margin. And the single false positive
+(`ptt_20260829_235436_1`, 9.9 s of warning in a 75 s dictation) is from the same evening as
+a microphone that was demonstrably half-dead -- its first loud sample does not arrive until
+14.9 s -- so it may not be a false positive at all. It is counted as one anyway.
+
+**What shipped.** `recorder.QuietInputTracker`, a sibling of `SilenceTracker` rather than a
+replacement, and `App._rec_frame` ORs the two (updating both every tick -- each verdict is a
+function of every sample it has seen, so short-circuiting one would leave a hole in its
+history). They answer different questions and neither subsumes the other: an input that
+**dies halfway through** an utterance has already cleared the latch, and only the sliding
+below-`MIN_RMS` rule can still notice it. The log line says which of the two fired.
+Everything this item insisted on still holds -- it reports, never cancels, `_finish`'s
+`MIN_RMS` check is untouched, and the warning clears itself the moment a loud enough sample
+arrives, which is exactly what makes a threshold this close to speech affordable: being
+wrong costs a banner that goes away, not a dictation.
+
 ---
 
 ## 13. A live level meter in the `REC` OSD instead of the plain `REC ...` text -- done in full, 2026-08-24 (rectangle bar, then the icon-shaped fill)
@@ -1037,9 +1156,11 @@ Three details this item called out, all as it said:
   item 12's signal. That longer string is what the window is measured against, so the box
   is a little wider than `REC` needs during normal recording -- the deliberate price of
   never resizing mid-recording.
-- Item 12's tracker drives the alert, as predicted, though it changes the text *colour*
-  (`OSD_FG_ERROR`) and the label rather than only the bar's colour. Under alert, 561 of 714
-  text pixels measured red-dominant.
+- Item 12's tracker drives the alert, as predicted, though it changes the colour and the
+  label rather than only the bar's colour. It was the text colour alone (`OSD_FG_ERROR`,
+  a salmon; 561 of 714 text pixels measured red-dominant) until 2026-08-29, when item 12
+  was reopened because that was not enough to be noticed and the whole window became a red
+  banner instead -- see item 12's own closing note.
 
 **One decision this item did not foresee.** `read_level()` can return `None` mid-recording
 (a window in which no block arrived) after samples have already been seen. The bar **holds
@@ -1072,6 +1193,22 @@ The window is 66 px tall at 96 dpi instead of 50, reserved unconditionally from 
 tick so nothing moves when the first level sample lands. One honest gap: the glyph was
 verified on a real window only at 96 dpi, which is what this machine reports; 120/144/192
 are covered by arithmetic tests and an offscreen render, not by a physical display.
+
+**Superseded on 2026-08-29 in one respect: the glyph is on the line, not under it.** The
+owner asked for the microphone on the same row as the counter, so a live line is now
+`[mic] REC 00:04.2` in one row -- `live_size` reserves the glyph's *column* rather than a
+strip beneath the text, `live_text_left` is where the text starts, and `glyph_top` centres
+the glyph on the row. Nothing about the glyph itself changed: same four regions, same
+clip, same per-DPI cache, same fill-from-the-bottom. The window is 40 px tall at 96 dpi
+instead of 66, and wider by the glyph plus one gap. The "reserved whether or not there is
+a level to draw" invariant is unchanged, only turned through ninety degrees -- neither the
+window nor the text inside it moves when the first sample lands, which is what
+`test_live_size_reserves_the_glyph_column_with_no_progress_anywhere_in_sight` now pins.
+
+That gap about the DPIs closed itself, incidentally: the machine reporting 96 dpi was the
+*monitor the window happened to be on*, and item 23 established that this machine has a
+144-dpi display as well. The glyph has now been rendered and read back pixel by pixel on a
+real 144-dpi window -- see the item 23 verification -- not only at 96.
 
 ---
 
@@ -2035,3 +2172,196 @@ archive (i.e. already once-lossy) -- taking the new `"mp3"` default there would 
 apply a second, redundant round-trip on top of already-degraded audio. `presets.py`
 deliberately has no `audio_source` preset arm for the same reason: it would always be
 overridden right back to `"raw"` by both of its callers, making it a silent no-op.
+
+---
+
+## 23. The recording OSD sometimes appears clipped — only the bottom of the `REC 0:0N.N` line is visible -- fixed, 2026-08-29
+
+Reported by the owner, 2026-08-28, from ordinary use. Now and then the live recording
+line (`osd.StatusWindow.show_live`, see CLAUDE.md's "The recording line is one live
+widget") comes up **too short**: only the lower part of the `REC` label and its counter
+digits is on screen, as if the window had been sized for a shorter line than the one being
+drawn. The microphone glyph underneath renders correctly in the same appearance. It is
+intermittent — the next recording is usually fine — and the owner's own reading is that it
+looks like a height that was decided before the thing was ready to be measured.
+
+**What the glyph being right tells us.** The glyph is anchored to `rect.bottom`
+(`_paint_glyph` measures up from the bottom edge), while the text band is
+`(pad, pad) .. live_text_bottom(rect.bottom, dpi)` and is drawn `DT_VCENTER`. A window
+whose *client height* came out smaller than the layout expects therefore keeps a
+correct-looking glyph and loses the top of the text — exactly the reported shape. So the
+suspect is the height in `_measure_live`/`live_size`, or the client height the window
+actually ended up with, not the painting.
+
+**First hypothesis to test: a DPI mismatch between measuring and painting.** The process
+is per-monitor-DPI-aware V2 (`winapi.set_dpi_aware`), the OSD window is created once and
+reused for the life of the process, and `_on_live_start` measures with
+`W.dpi_for_window(hwnd)` — i.e. the DPI of whichever monitor the window was *last* on —
+then `_place()` moves it to the monitor under the cursor and `_on_paint` re-reads
+`dpi_for_window` there. On a mixed-DPI setup (or after the window has been shown on the
+other monitor once) the size is computed at one scale and the band arithmetic at another;
+`live_text_bottom` subtracting a 144-dpi glyph strip out of a 96-dpi height leaves a band
+far too short for the text. Nothing in `osd.py` handles `WM_DPICHANGED` either, so a
+window Windows itself rescales after `SetWindowPos` is not re-measured.
+
+**The owner confirms this machine has several monitors running *different* scaling
+(asked 2026-08-28).** That is the precondition this hypothesis needs, and it also explains
+the "sometimes": the OSD window is created once and follows the pointer, so it only goes
+wrong when the recording starts on a monitor whose DPI differs from wherever the window
+last was. Worth one more observation before writing code — whether the clipped appearances
+correlate with dictating on the *other* screen — but the fix to reach for is measuring and
+painting at the same DPI: re-measure inside `_place`/after the move, or handle
+`WM_DPICHANGED` and re-run `_measure_live`.
+
+**Why the *bottom* of the line is what survives, mechanically.** `_paint_live` draws the
+text `DT_SINGLELINE | DT_VCENTER` into `band = (pad, pad) .. live_text_bottom(rect.bottom,
+dpi)`. Once the client height is small enough that the band is shorter than the line — or
+inverted, `bottom < top`, which it becomes well before the height reaches zero, since the
+glyph strip and both pads are subtracted unconditionally — `DT_VCENTER` centres the line
+on a band whose midpoint is above the text's own half-height, i.e. it places the text at a
+*negative* y. The top of the glyphs is then clipped away by the window edge and what is
+left on screen is their lower half: the reported symptom, and a fairly specific one. So
+the question is only *why the client height came out short*, and the answer is upstream of
+`_on_paint`.
+
+**Not the templates.** `_measure_live` measures `label_template`/`value_template`
+(`app.py`'s `_REC_LABEL_SILENT` and `_ELAPSED_TEMPLATE`, the widest label and the widest
+value), but those two differ from the live strings in *width* only — every label and value
+is one line in the same two faces, so `live_size`'s `max(label_px[1], value_px[1])` is the
+same number whatever the provider returns. A template mismatch cannot produce a short
+window, only a narrow one, and no truncation was reported horizontally. Rule it out before
+spending time there.
+
+**How to reproduce cheaply.** The integration test that already pins this geometry
+(`tests/test_osd.py`, the live-mode test built on `_Ticker` and `_window_rect`) collects
+`GetWindowRect` on every pump iteration and asserts a single value while the label, the
+value's width, the bar and the alert colour all change underneath. Extend it to assert the
+*client* height against `live_size` for the same templates, and to run once with the
+window's measure-time DPI faked to something other than its paint-time DPI. That turns the
+DPI hypothesis into a failing test rather than a screenshot — and if it does not fail, the
+next candidate is whatever else can leave `rect.bottom` short: a `SetWindowPos` height that
+did not take (a minimum-size or work-area constraint), or a `WM_DPICHANGED` resize Windows
+applied after `_on_live_start` had already measured and placed the window.
+
+Small and cosmetic: nothing is lost when it happens, the recording still works, and the
+line is readable on the next dictation.
+
+**Fixed, 2026-08-29. The DPI hypothesis above was right, and the mechanism reproduces on
+demand on this machine.** `EnumDisplayMonitors` + `GetDpiForMonitor` confirm the
+precondition the owner described: two monitors, 3840x2160 at **144 dpi** and 1920x1080 at
+**96 dpi**. The bug was then reproduced deliberately rather than waited for -- warp the
+cursor to one monitor, show a live line, warp to the other, show it again -- and both
+directions came out wrong on the pre-fix code:
+
+| cursor moves | dpi it paints at | client it got | client it needed |
+|---|---|---|---|
+| 144 -> 96 | 96 | 299x60 | 201x40 |
+| 96 -> 144 | 144 | 201x40 | 299x60 |
+
+The second row is the reported symptom. The window was 40 px tall where the 144-dpi layout
+needs 60, so the old two-row `live_text_bottom(40, 144)` -- height, minus a 15 px pad,
+minus a 39 px glyph strip -- came out at **-14**, a band inverted by 29 px. `DT_VCENTER`
+then places a 30 px line at `15 + ((-14 - 15) - 30) / 2 = -14`, i.e. fourteen rows above
+the top of the window, and what is left on screen is the bottom half of the digits.
+Exactly as the paragraph above predicted, down to which half survives.
+
+**The fix is to ask the monitor the window is going *to*, not the one it is leaving.**
+`StatusWindow._target_monitor()` resolves the pointer, its monitor and that monitor's DPI
+(new `winapi.dpi_for_monitor`, `GetDpiForMonitor`/`MDT_EFFECTIVE_DPI`, falling back to
+`system_dpi()` rather than to a bare 96 -- on a single-monitor 144-dpi machine that guess
+is right and 96 would be wrong) **before** anything is measured; `_on_live_start` and
+`_on_show` both measure at that DPI and `_place` is handed the point and monitor it
+already resolved. Measuring and painting can no longer disagree, by construction.
+
+Second half, belt to that brace: `WM_DPICHANGED` now re-measures a live line and resizes
+it, honouring the position Windows suggests. This is the one exception to `show_live`'s
+frozen geometry, and the exception proves the rule -- when the scale under a window
+changes, *holding* the pixel size is what would change the size on screen.
+
+**Three tests, each verified to fail without its own half of the fix** (`tests/test_osd.py`):
+the client size equals `live_size` at the DPI the window is actually painted at; the text
+band is never inverted; and faking `dpi_for_monitor` changes the size the window comes out
+at, which it could not have done while the measurement came from `dpi_for_window`. The
+`WM_DPICHANGED` handler gets a real `SendMessageW` and a pair of tests, one of which pins
+that it does nothing outside live mode.
+
+**The recording line also became one row in the same change, at the owner's request** --
+microphone, `REC`, counter, left to right, rather than the text with the glyph on a strip
+underneath. See item 13's closing note. That is a separate ask, not part of this fix, but
+it is not unrelated to it either: the band the old layout computed subtracted the glyph
+strip and both pads unconditionally, which is why it could invert at all. A single row
+subtracts only the pads, so the same DPI mismatch would now leave the text merely
+oversized or undersized rather than off the top of the window -- 10 px of band instead of
+-14, measured. The DPI fix is still the one that makes it correct; the layout change is
+what makes it fail gently if anything like it ever comes back.
+---
+
+## 24. The first F2 takes about five seconds to put the review window on screen — measured, and it is two refused sockets, not the window
+
+Reported by the owner, 2026-08-29, from ordinary use: opening Review the *first* time in a
+session feels like about five seconds. Subsequent F2s are instant, which is what the
+hidden-and-reused window (CLAUDE.md, "F2 shows the review window") was built for — so this
+is specifically the cold path.
+
+**It is not the window.** Measured on this machine, with 243 recordings / 34 MB in
+`dataset/`:
+
+| step | cost |
+|---|---|
+| uv's `pythonw` trampoline + a bare interpreter | 55 ms |
+| ...+ `import pushtotalk.cli` | 87 ms |
+| `import pushtotalk.review` (numpy, sounddevice) | 0.31 s |
+| `archive.list_entries()` over 243 recordings | 0.12 s |
+| `import dearpygui` + `create_context()` | 0.01 s |
+| **everything above** | **~0.5 s** |
+
+That is in line with the 0.85 s end-to-end this was measured at in August, and the archive
+growing from 218 to 243 recordings did not change it meaningfully.
+
+**Where the other four seconds go: a refused loopback connect costs 2.05 s on this
+machine.** `socket.create_connection(("127.0.0.1", <closed port>))` was timed against five
+different closed ports — 59999, 40001, 12345, 65001, 51999 — and every one took
+**2046–2057 ms** before raising `ConnectionRefusedError` (WSAECONNREFUSED, 10061). A port
+that *is* listening answers in **0.2–0.3 ms**. So this is not port-specific and not DNS: it
+is what a refused TCP connect costs on this box, presumably SYN retransmission before the
+RST is surfaced (a firewall or filter driver delaying the RST would look identical from
+here). Worth confirming on a second machine before treating the 2 s as universal.
+
+**The cold path pays that twice, in series:**
+
+1. `App._reach_review` (app.py) sends "toggle" to `REVIEW_UI_PORT`. Nothing is listening
+   yet, so it blocks until `REVIEW_UI_TIMEOUT_SEC` (2.0 s) — and only then spawns
+   `ptt review`.
+2. The spawned process calls `_hand_over_to_running_window()` (review.py), which probes
+   **the same port again** with the same 2.0 s timeout, to make sure it is not the second
+   copy. Still nothing there. Another ~2 s.
+
+2.0 + 2.0 + ~0.5 + the viewport build ≈ **4.7 s**, which is the reported "five seconds",
+arrived at from the parts rather than from a stopwatch.
+
+Note that `_hand_over_to_running_window`'s own docstring says it "costs one refused
+loopback connection in the normal case (nobody there)" — the reasoning was right, the
+assumption that a refused connection is free is what does not hold here.
+
+**Candidate fixes, cheapest first — none attempted:**
+
+- **Do not probe twice for one open.** The app already knows it just failed to reach a
+  review process; it could pass that down (an argv flag, e.g. `ptt review --no-handover`)
+  so the child skips its own probe. Halves the cost for one line of plumbing, and keeps
+  the probe for a `ptt review` typed at a console, which is the case it exists for.
+- **Spawn first, probe in parallel.** `_reach_review` could start the process immediately
+  and let the send fail in the background, since a second process hands over anyway. Turns
+  the two serial waits into one.
+- **Make the probe cheap instead of bounded.** A non-blocking `connect` + `select` with a
+  ~50 ms deadline answers "is anything listening on loopback" far faster than waiting for
+  the stack to give up; a listening socket answers in 0.3 ms, so 50 ms is an enormous
+  margin. This is the one that helps every caller, including `try_transcribe`'s own
+  "is there an engine to borrow" probe on the first Run.
+- **Or sidestep sockets for presence entirely** — the review process already has a window
+  with a known class and title, and `find_instance()` in service.py already demonstrates
+  that a window lookup is an instant, dependency-free way to answer "is it running". The
+  socket would stay for the actual command.
+
+Cosmetic in the sense that nothing is lost, but it is four seconds of the five, it is on
+the path of a key the owner presses to look at a dictation that just came out wrong, and
+it is entirely avoidable.

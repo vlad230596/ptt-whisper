@@ -57,6 +57,22 @@ choice is recorded on the resulting decode as `capture_source`
 combo (`decode_label`'s trailing `[raw]`) -- not folded into `settings`, which must stay
 exactly `Engine.effective_options()`'s own output. See `_run_audio_source`.
 
+**The window is hidden, never closed, and one process serves every open.** Building it
+costs about a second (imports, the Dear PyGui context, the archive scan, the font), which
+is cheap once and too much every time F2 is pressed -- so the X, Escape and the Hide
+button all hide the window and leave the process running, and `app.py` raises it again
+over `reviewipc`'s command channel (`serve_commands`/`send_command`, config.py's
+REVIEW_UI_PORT). Dear PyGui has no cancellable close callback, so the viewport's window
+procedure is subclassed and WM_CLOSE answered here (`_install_close_hook`), with
+`disable_close=True` on the viewport as the fallback if that ever fails to install. While
+hidden the render loop keeps running at `REVIEW_HIDDEN_TICK_MS` -- measured at no
+detectable CPU, because a hidden swap chain presents to nothing -- which is what keeps the
+window able to answer the next show command promptly. Every show rescans `dataset/`,
+clears the search box and selects the newest recording: F2 exists for the dictation that
+just came out wrong. Starting a second `ptt review` hands over to the first
+(`_hand_over_to_running_window`) rather than leaving two processes fighting over one
+command port.
+
 Threading, DPI, font and context-lifetime conventions are copied from `micui.py`,
 because they were measured there, not because reinventing them here would meet a
 different answer: `create_context()`/`destroy_context()` survives being repeated in one
@@ -82,9 +98,11 @@ holds.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
+import queue
 import re
 import statistics
 import threading
@@ -98,6 +116,7 @@ import sounddevice as sd
 from . import archive
 from . import asr
 from . import config as cfg
+from . import paste
 from . import presets
 from . import reviewipc
 from . import settings
@@ -121,6 +140,7 @@ _close_requested = threading.Event()
 _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
 _SELECTED_LABEL = "review_selected_label"
+_RATING_LABEL = "review_rating_label"
 _RUNS_HOST = "review_runs_host"
 _DIFF_SUMMARY = "review_diff_summary"
 _STATUS = "review_status"
@@ -202,6 +222,20 @@ _RUN_RAW_HINT = "review_run_raw_hint"
 # just mean "load a local model", the only thing this window has ever done before.
 _RUN_USE_SHARED = "review_run_use_shared_engine"
 
+# (token, button label) for the three ratings, in the order they are offered. The tokens
+# are archive.VALID_RATINGS -- English internal state, Russian-facing labels, the same
+# split archive.py documents. These labels were the F2 popup's (removed 2026-08-28, when
+# F2 became "open this window"): rating a dictation you cannot replay or re-decode was a
+# guess, and everything needed to do it properly is already on this screen.
+RATING_BUTTONS = (("ideal", "Идеально"),
+                  ("normal", "Нормально"),
+                  ("bad", "Плохо"))
+
+# How long `_show` waits for the window to actually reach the foreground before shrugging
+# and carrying on. Short: it runs on the render thread (see _show), and a window that is
+# visible but behind is a far smaller problem than a window that stops painting.
+_ACTIVATE_TIMEOUT_SEC = 0.3
+
 _DIFF_COLORS = {
     textdiff.SAME: (150, 150, 150),
     textdiff.DEL: (225, 105, 105),
@@ -222,7 +256,13 @@ def is_open() -> bool:
 
 
 def request_close() -> None:
-    """Ask an open review window to shut down. Safe from any thread."""
+    """Ask an open review window's process to shut down. Safe from any thread.
+
+    Nothing in the UI calls this any more -- the X, Escape and the Hide button all hide
+    the window and leave the process running (see the module docstring). It stays as the
+    one way to end the loop from inside this process, which is what the tests use and
+    what a future "quit" command would.
+    """
     _close_requested.set()
 
 
@@ -290,7 +330,7 @@ def asr_text(entry: archive.Entry) -> str:
 
 
 def rating_text(entry: archive.Entry) -> str:
-    """The Rating column: whatever F2 (`rating.py`/`app.py`) recorded, or an em dash."""
+    """The Rating column: whatever the rating buttons recorded, or an em dash."""
     return archive.read_rating(entry) or "—"
 
 
@@ -623,17 +663,67 @@ class _Run:
 
 
 # ------------------------------------------------------------------ lifecycle
+def _find_own_window() -> int:
+    """This process's viewport window, by title *and* process id.
+
+    Dear PyGui does not hand out its viewport's HWND, so it has to be found by title --
+    and `FindWindowW` returns whichever window with that title Windows happens to reach
+    first, which can be a review process left over from an older build (they all use
+    WINDOW_TITLE). Subclassing someone else's window would then hide the wrong one and
+    leave this one's X dead. So the search walks every match and keeps the one that
+    belongs to this process; 0 if there is none.
+    """
+    mine = os.getpid()
+    hwnd = W.FindWindowExW(None, None, None, WINDOW_TITLE)
+    while hwnd:
+        pid = ctypes.c_ulong()
+        W.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == mine:
+            return hwnd
+        hwnd = W.FindWindowExW(None, hwnd, None, WINDOW_TITLE)
+    return 0
+
+
 def open_window() -> bool:
-    """Run the review window on the calling thread until it closes. False if one is
-    already open."""
+    """Run the review window on the calling thread until the process is asked to quit.
+
+    False if this process already has one open, or if another process does -- in the
+    second case that one is raised instead of a second window being built, see
+    `_hand_over_to_running_window`.
+
+    "Until it closes" is no longer what this does: closing the window hides it and the
+    loop keeps running, so this returns only on `request_close()` (nothing in the UI calls
+    it any more) or when the process is killed. That is the point -- the next F2 shows a
+    window that is already built.
+    """
     if not _open.acquire(blocking=False):
         log.info("the review window is already open")
         return False
-    _close_requested.clear()
     try:
+        if _hand_over_to_running_window():
+            return False
+        _close_requested.clear()
         _Review().run()
     finally:
         _open.release()
+    return True
+
+
+def _hand_over_to_running_window() -> bool:
+    """True if another review process answered and was raised, so this one has nothing
+    to do.
+
+    Now that the window outlives being closed, a second `ptt review` would leave two
+    processes fighting over one command port and one window title, with the hidden one
+    unreachable. Asking first costs one refused loopback connection in the normal case
+    (nobody there), which is why this is a probe rather than a lock file.
+    """
+    response = reviewipc.send_command(
+        "show", host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
+        timeout=cfg.REVIEW_UI_TIMEOUT_SEC)
+    if response is None:
+        return False
+    log.info("a review window is already running; raised it instead of opening a second")
     return True
 
 
@@ -644,6 +734,8 @@ class _Review:
         self._visible: list[tuple[archive.Entry, str]] = []
         self._query = ""
         self._selected: archive.Entry | None = None
+        # Its row in `_visible`, so a saved rating can repaint that row's own cell.
+        self._selected_index: int | None = None
         self._selected_audio: np.ndarray | None = None
         # Whether the selected recording still has a file in the raw-capture ring -- see
         # _refresh_raw_capture_option. Most stems have none (raw_capture_keep defaults to
@@ -666,6 +758,18 @@ class _Review:
         self._run: _Run | None = None
         self._run_thread: threading.Thread | None = None
         self._rtf_samples: list[float] | None = None
+        # The viewport's own window, its original window procedure and the ctypes
+        # trampoline that replaced it -- see _install_close_hook. The trampoline is held
+        # here for its lifetime on purpose: Windows keeps a raw pointer to it, so letting
+        # it be garbage collected would crash the process on the next message.
+        self._hwnd = 0
+        self._prev_wndproc = 0
+        self._wndproc = None
+        self._hidden = False
+        # Show/hide requests from app.py, put here by reviewipc's accept thread and acted
+        # on by the render thread -- the only one that may touch Dear PyGui.
+        self._commands: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+        self._ui_server = None  # reviewipc.Server for those commands
         # Filled in by run(), after the process is DPI aware -- see micui.py for why.
         self._scale = 1.0
         self._dpg = None
@@ -682,14 +786,177 @@ class _Review:
         try:
             self._reload()
             self._build()
+            self._start_command_server()
             while dpg.is_dearpygui_running() and not _close_requested.is_set():
+                self._drain_commands()
                 self._poll_run()
                 dpg.render_dearpygui_frame()
+                if self._hidden:
+                    # Nothing to animate and nobody looking: back off from vsync to a
+                    # tick that still answers a show command promptly. Hidden frames cost
+                    # no measurable CPU either way (see the module docstring), so this is
+                    # about not spinning, not about a measured saving.
+                    time.sleep(cfg.REVIEW_HIDDEN_TICK_MS / 1000)
         finally:
+            if self._ui_server is not None:
+                self._ui_server.close()
+            self._restore_wndproc()
             sd.stop()
             dpg.destroy_context()
             self._dpg = None
             log.info("review window closed")
+
+    # ------------------------------------------------------------------ show / hide
+    def _install_close_hook(self) -> None:
+        """Make the title bar's X hide this window instead of ending the process.
+
+        Dear PyGui owns the viewport's window and offers no cancellable close callback
+        (`set_exit_callback` fires while it is already going down), so the window
+        procedure is subclassed: WM_CLOSE is answered here and everything else is chained
+        straight through to Dear PyGui's own procedure via `CallWindowProcA` -- never
+        `DefWindowProcA`, which would skip it entirely and break the window.
+
+        **The A forms, and this is load-bearing rather than arbitrary.** Dear PyGui's
+        viewport window is an ANSI window, and `SetWindowLongPtrW` on one does not just
+        install a procedure -- it converts the window to Unicode, after which Windows
+        stops translating WM_CHAR for it the way Dear PyGui expects. That is what broke
+        typing Russian into "My text": "Привет" arrived in the box as "Ïðèâåò", the cp1251
+        bytes read back as Latin-1 codepoints. `SetWindowLongPtrA` leaves the window as it
+        found it and the characters intact. See `winapi.py`'s note above the bindings for
+        the four-way comparison behind that (comctl32's `SetWindowSubclass` is broken the
+        same way, for the same reason -- it uses the W form internally).
+
+        `disable_close=True` on the viewport is the belt to this pair of braces: if the
+        subclass ever fails to install (no window found by title, an API that refuses),
+        the X does nothing at all rather than killing a process `app.py` expects to keep
+        talking to.
+
+        The WM_CLOSE handler only *queues* the hide. It runs on the render thread, inside
+        `render_dearpygui_frame`, i.e. in the middle of Dear PyGui's own frame -- so it
+        gets out of the way and lets the loop act on it a moment later, the same
+        stash-then-act split the command server uses for the same reason.
+        """
+        self._hwnd = _find_own_window()
+        if not self._hwnd:
+            log.warning("could not find the review window by title; the close button "
+                        "will do nothing (disable_close) instead of hiding it")
+            return
+
+        @W.WNDPROC
+        def _proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
+            if msg == W.WM_CLOSE:
+                self._commands.put("hide")
+                return 0
+            return W.CallWindowProcA(self._prev_wndproc, hwnd, msg, wparam, lparam)
+
+        self._wndproc = _proc  # must outlive the window: Windows holds a raw pointer
+        self._prev_wndproc = W.SetWindowLongPtrA(
+            self._hwnd, W.GWLP_WNDPROC, ctypes.cast(_proc, ctypes.c_void_p).value)
+        if not self._prev_wndproc:
+            log.warning("subclassing the review window failed; the close button will do "
+                        "nothing (disable_close) instead of hiding it")
+            self._wndproc = None
+
+    def _restore_wndproc(self) -> None:
+        """Put Dear PyGui's own window procedure back before the context is destroyed --
+        otherwise the trampoline outlives what it chains to."""
+        if self._hwnd and self._prev_wndproc:
+            W.SetWindowLongPtrA(self._hwnd, W.GWLP_WNDPROC, self._prev_wndproc)
+        self._prev_wndproc = 0
+        self._wndproc = None
+
+    def _start_command_server(self) -> None:
+        """Listen for app.py's show/hide commands (reviewipc.serve_commands).
+
+        Non-fatal if the port cannot be bound: the window still works, F2 just cannot
+        reach it and will spawn a new process instead -- the same shape of degradation as
+        the decode channel's own bind failure in app.py.
+        """
+        try:
+            self._ui_server = reviewipc.serve_commands(
+                self._on_command, cfg.REVIEW_IPC_HOST, cfg.REVIEW_UI_PORT)
+        except OSError as exc:
+            log.warning("review-ui: could not listen on %s:%d (%s) -- F2 will spawn a "
+                        "new window instead of raising this one",
+                        cfg.REVIEW_IPC_HOST, cfg.REVIEW_UI_PORT, exc)
+
+    def _on_command(self, command: str, _payload: dict) -> dict:
+        """reviewipc's accept thread, so it touches nothing but the queue: Dear PyGui is
+        single-threaded and the render loop is the only place the window may be shown,
+        hidden or repopulated."""
+        self._commands.put(command)
+        return {"ok": True}
+
+    def _drain_commands(self) -> None:
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            if command == "hide":
+                self._hide()
+            elif command == "show":
+                self._show()
+            elif command == "toggle":
+                if self._is_in_front():
+                    self._hide()
+                else:
+                    self._show()
+            else:
+                log.warning("ignoring unknown review command %r", command)
+
+    def _is_in_front(self) -> bool:
+        """Visible *and* the foreground window. F2 is a toggle, and a window sitting
+        behind the editor being corrected is one to raise, not one to hide."""
+        return bool(
+            self._hwnd and not self._hidden and W.IsWindowVisible(self._hwnd)
+            and W.GetForegroundWindow() == self._hwnd
+        )
+
+    def _hide(self) -> None:
+        if not self._hwnd:
+            return
+        sd.stop()  # nothing should keep playing to a window nobody can see
+        W.ShowWindow(self._hwnd, W.SW_HIDE)
+        self._hidden = True
+        log.info("review window hidden; the process stays alive for the next F2")
+
+    def _show(self) -> None:
+        if not self._hwnd:
+            return
+        W.ShowWindow(self._hwnd, W.SW_RESTORE if W.IsIconic(self._hwnd) else W.SW_SHOW)
+        # paste.activate rather than a bare SetForegroundWindow: this process is not the
+        # foreground one when F2 is pressed (whatever was being corrected is), and
+        # Windows refuses the plain call in exactly that case -- attaching to the target
+        # input queue is the standard way round it, and paste.py already does it, tested,
+        # for the paste target. A short timeout because this runs on the render thread:
+        # the window is visible either way, and waiting seconds to find out whether it
+        # also took focus would freeze it.
+        if not paste.activate(self._hwnd, timeout=_ACTIVATE_TIMEOUT_SEC):
+            log.info("the review window was shown but did not take the foreground")
+        self._hidden = False
+        self._show_newest()
+
+    def _show_newest(self) -> None:
+        """Rescan and select the newest recording on every show.
+
+        That is what F2 is for: the dictation that just came out wrong is the one to
+        repair, and it did not exist when this window was last on screen. The search box
+        is cleared first, or a filter left from an earlier session would decide what
+        "newest" means.
+
+        Skipped while a decode is in flight -- re-selecting would pull the settings, the
+        panes and the editable text out from under a Run that is still writing to them.
+        """
+        if self._run is not None and not self._run.done:
+            log.info("review window shown mid-decode; keeping the current selection")
+            return
+        self._query = ""
+        self._dpg.set_value(_SEARCH, "")
+        self._reload()
+        self._populate_table()
+        if self._visible:
+            self._select(0)  # archive.list_entries is newest first
 
     def _load_font(self) -> None:
         """Segoe UI, or the built-in ASCII-only font and a note in the log -- same trap
@@ -714,6 +981,10 @@ class _Review:
             # primary window scrolls, so a shorter display loses nothing but the scroll.
             width=int(1380 * self._scale), height=int(940 * self._scale),
             min_width=900, min_height=520, small_icon=icon, large_icon=icon,
+            # The X must not end the process: this window is hidden and reused, not
+            # rebuilt per open. See _install_close_hook, which turns the X into a hide;
+            # this flag is what happens if that subclass ever fails to install.
+            disable_close=True,
         )
         dpg.setup_dearpygui()
         self._load_font()
@@ -731,7 +1002,10 @@ class _Review:
                 dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
                                    callback=self._on_search_changed)
                 dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
-                dpg.add_button(label="Close", callback=self._on_close_clicked)
+                # "Hide", not "Close": this window is kept alive and reused, and so are
+                # Escape and the title bar's X. Nothing in the UI ends the process any
+                # more -- it goes when PushToTalk does.
+                dpg.add_button(label="Hide", callback=self._on_hide_clicked)
             dpg.add_spacer(height=6)
             with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
                 pass
@@ -742,6 +1016,15 @@ class _Review:
                 dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
                 dpg.add_button(label="Play", callback=self._on_play_clicked)
                 dpg.add_button(label="Stop", callback=self._on_stop_clicked)
+                # Rating lives here now rather than in a popup over the last dictation:
+                # this is the one screen where the recording can be replayed and
+                # re-decoded before it is judged. Writes through archive.write_rating,
+                # the same single path everything else uses.
+                dpg.add_text("Rating:", color=(150, 150, 150))
+                dpg.add_text("", tag=_RATING_LABEL)
+                for token, label in RATING_BUTTONS:
+                    dpg.add_button(label=label, user_data=token,
+                                   callback=self._on_rating_clicked)
             dpg.add_text("Decodes -- tick A and B to compare any two",
                          color=(150, 150, 150))
             dpg.add_text(
@@ -768,10 +1051,11 @@ class _Review:
                          wrap=int(1100 * self._scale))
 
         with dpg.handler_registry():
-            dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_close_clicked)
+            dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_hide_clicked)
 
         dpg.set_primary_window("review_main", True)
         dpg.show_viewport()
+        self._install_close_hook()
         self._set_fields(default_field_values())
         self._populate_table()
 
@@ -886,6 +1170,7 @@ class _Review:
 
     def _reload_keeping_selection(self) -> None:
         stem = self._selected.stem if self._selected is not None else None
+        self._selected_index = None  # rows are about to be renumbered
         self._reload()
         self._populate_table()
         if stem is None:
@@ -937,7 +1222,10 @@ class _Review:
                     )
                     dpg.add_text(preview_text(text))
                     dpg.add_text(archive.verdict(entry))
-                    dpg.add_text(rating_text(entry))
+                    # Tagged so a rating saved from the buttons above can update this one
+                    # cell, rather than repopulating a table of hundreds of rows (which
+                    # would also reset the selection and the editable text).
+                    dpg.add_text(rating_text(entry), tag=self._rating_cell_tag(index))
                     dpg.add_text(str(len(archive.iter_decodes(archive.entry_record(entry)))))
                     dpg.add_text(str(len(text)))
                     dpg.add_text(duration_text(entry))
@@ -948,12 +1236,18 @@ class _Review:
     def _row_tag(index: int) -> str:
         return f"review_row_{index}"
 
+    @staticmethod
+    def _rating_cell_tag(index: int) -> str:
+        return f"review_row_rating_{index}"
+
     def _select(self, index: int) -> None:
         dpg = self._dpg
         entry, text = self._visible[index]
         self._selected = entry
+        self._selected_index = index
         self._selected_audio = None  # decoded lazily by Play / Run
         dpg.set_value(_SELECTED_LABEL, f"{entry.stem}   ({archive.verdict(entry)})")
+        dpg.set_value(_RATING_LABEL, rating_text(entry))
         # The editable box starts from the recorded correction, or from the transcript if
         # there is none: the common case is "this is nearly right, fix a word", not "type
         # it out again".
@@ -1196,8 +1490,30 @@ class _Review:
     def _on_rescan_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._reload_keeping_selection()
 
-    def _on_close_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        request_close()
+    def _on_hide_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """The Hide button and Escape. Queued rather than done here for the same reason
+        the WM_CLOSE handler queues it: this runs inside Dear PyGui's own frame."""
+        self._commands.put("hide")
+
+    def _on_rating_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """One of the three rating buttons. `user_data` is the token, not the label --
+        see RATING_BUTTONS."""
+        if self._selected is None:
+            self._status("Select a recording first.")
+            return
+        try:
+            archive.write_rating(self._selected, user_data)
+        except Exception as exc:  # noqa: BLE001 -- reported in the window, not raised
+            log.exception("writing the rating for %s failed", self._selected.stem)
+            self._status(f"Could not save the rating: {exc}")
+            return
+        log.info("rating %s for %s", user_data, self._selected.stem)
+        self._dpg.set_value(_RATING_LABEL, rating_text(self._selected))
+        if self._selected_index is not None:
+            tag = self._rating_cell_tag(self._selected_index)
+            if self._dpg.does_item_exist(tag):
+                self._dpg.set_value(tag, rating_text(self._selected))
+        self._status(f"Rating saved: {user_data}")
 
     def _on_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._select(int(user_data))

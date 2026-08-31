@@ -547,8 +547,12 @@ def _run_build(chooser, monkeypatch) -> _RecordingDpg:
 
 
 def test_build_sets_the_settings_viewport_title(chooser, monkeypatch) -> None:
+    """Named, and carrying the build -- one of the places "which version is this?" is
+    answerable without a console (see version.py)."""
     dpg = _run_build(chooser, monkeypatch)
-    assert dpg.viewport_title == "PushToTalk - settings"
+    assert dpg.viewport_title.startswith("PushToTalk ")
+    assert dpg.viewport_title.endswith(" - settings")
+    assert micui.describe().short() in dpg.viewport_title
 
 
 def test_microphone_widgets_live_under_the_microphone_tab(chooser, monkeypatch) -> None:
@@ -600,7 +604,7 @@ def test_build_creates_exactly_three_tabs_in_order(chooser, monkeypatch) -> None
 
 def test_hotkey_widgets_live_under_the_hotkeys_tab(chooser, monkeypatch) -> None:
     dpg = _run_build(chooser, monkeypatch)
-    for tag in (micui._HK_REC, micui._HK_MARK, micui._HK_SOURCES, micui._HK_HINT):
+    for tag in (micui._HK_REC, micui._HK_REVIEW, micui._HK_SOURCES, micui._HK_HINT):
         assert dpg.tag_tab[tag] == "Hotkeys"
 
 
@@ -608,29 +612,29 @@ def test_hotkey_widgets_live_under_the_hotkeys_tab(chooser, monkeypatch) -> None
 def test_hotkey_snapshot_reflects_the_effective_settings(chooser, settings_file) -> None:
     chooser._refresh_hotkey_snapshot()
     assert chooser._hotkey_snapshot["hotkey_rec"] == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
-    assert chooser._hotkey_snapshot["hotkey_mark"] == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    assert chooser._hotkey_snapshot["hotkey_review"] == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_hotkey_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
-    settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
+    settings.set_hotkeys(hotkey_review="Ctrl+Alt+K")
     chooser._refresh_hotkey_snapshot()
-    assert chooser._hotkey_snapshot["hotkey_mark"] == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert chooser._hotkey_snapshot["hotkey_review"] == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_prefilled_hotkey_fields_come_from_the_effective_accessors(
     chooser, settings_file, monkeypatch,
 ) -> None:
-    settings.set_hotkeys(hotkey_mark="Ctrl+Alt+L")
+    settings.set_hotkeys(hotkey_review="Ctrl+Alt+L")
     dpg = _run_build(chooser, monkeypatch)
     assert dpg.values[micui._HK_REC] == cfg.HOTKEY_REC
-    assert dpg.values[micui._HK_MARK] == "Ctrl+Alt+L"
+    assert dpg.values[micui._HK_REVIEW] == "Ctrl+Alt+L"
 
 
 def test_saving_unchanged_hotkeys_reports_nothing_changed(chooser, settings_file) -> None:
     chooser._refresh_hotkey_snapshot()
     snapshot = chooser._hotkey_snapshot
     hint = chooser._apply_hotkey_values(
-        snapshot["hotkey_rec"][0], snapshot["hotkey_mark"][0],
+        snapshot["hotkey_rec"][0], snapshot["hotkey_review"][0],
     )
     assert hint == "Nothing changed."
 
@@ -642,7 +646,7 @@ def test_saving_a_changed_hotkey_always_says_restart(chooser, settings_file) -> 
     snapshot = chooser._hotkey_snapshot
     hint = chooser._apply_hotkey_values(snapshot["hotkey_rec"][0], "Ctrl+Alt+K")
     assert hint == "Saved -- restart PushToTalk to apply."
-    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_saving_an_unparseable_hotkey_shows_the_rejection_message(
@@ -652,7 +656,7 @@ def test_saving_an_unparseable_hotkey_shows_the_rejection_message(
     snapshot = chooser._hotkey_snapshot
     hint = chooser._apply_hotkey_values(snapshot["hotkey_rec"][0], "NotAKey")
     assert hint.startswith("Could not save:")
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_saving_a_duplicate_chord_shows_the_rejection_message(chooser, settings_file) -> None:
@@ -677,8 +681,8 @@ def test_on_hotkeys_save_clicked_reads_the_widgets_and_saves(chooser, settings_f
     snapshot = chooser._hotkey_snapshot
     chooser._dpg = _FakeDpg({
         micui._HK_REC: snapshot["hotkey_rec"][0],
-        micui._HK_MARK: "Ctrl+Alt+K",
+        micui._HK_REVIEW: "Ctrl+Alt+K",
     })
     chooser._on_hotkeys_save_clicked()
     assert chooser._dpg.values[micui._HK_HINT] == "Saved -- restart PushToTalk to apply."
-    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)

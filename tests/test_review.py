@@ -7,8 +7,10 @@ through a small fake that records what was drawn, not through a real window.
 
 from __future__ import annotations
 
+import queue
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -303,6 +305,9 @@ class _FakeDpg:
 
     def set_clipboard_text(self, text: str) -> None:
         self.clipboard = text
+
+    def does_item_exist(self, tag) -> bool:
+        return tag in self.values
 
 
 def test_populate_table_lists_every_visible_row(review, dataset_dir) -> None:
@@ -1217,3 +1222,284 @@ def test_the_bar_does_not_estimate_while_the_model_is_loading() -> None:
     assert run.fraction(20.0) is None
     run.decoding = True
     assert run.fraction(1.0) == pytest.approx(0.5)
+
+
+# ------------------------------------------------------------------ show / hide
+# The window is built once and hidden rather than closed, and app.py raises it again over
+# reviewipc's command channel. None of this needs a real window: the commands are queued
+# by the socket thread and dispatched by the render loop, which is the part worth pinning.
+def test_a_command_is_only_queued_not_acted_on(review) -> None:
+    """`_on_command` runs on reviewipc's accept thread, where touching Dear PyGui would
+    be a crash waiting to happen -- it may do nothing but queue."""
+    acted = []
+    review._show = lambda: acted.append("show")
+    review._hide = lambda: acted.append("hide")
+
+    assert review._on_command("show", {}) == {"ok": True}
+    assert acted == []
+
+    review._drain_commands()
+    assert acted == ["show"]
+
+
+def test_hide_and_show_commands_dispatch(review) -> None:
+    acted = []
+    review._show = lambda: acted.append("show")
+    review._hide = lambda: acted.append("hide")
+    review._commands.put("hide")
+    review._commands.put("show")
+
+    review._drain_commands()
+
+    assert acted == ["hide", "show"]
+
+
+def test_toggle_hides_a_window_that_is_in_front(review) -> None:
+    acted = []
+    review._show = lambda: acted.append("show")
+    review._hide = lambda: acted.append("hide")
+    review._is_in_front = lambda: True
+    review._commands.put("toggle")
+
+    review._drain_commands()
+
+    assert acted == ["hide"]
+
+
+def test_toggle_shows_a_window_that_is_behind_something_else(review) -> None:
+    """A review window sitting behind the editor being corrected is one to raise, not one
+    to hide -- which is why "visible" alone is not the test."""
+    acted = []
+    review._show = lambda: acted.append("show")
+    review._hide = lambda: acted.append("hide")
+    review._is_in_front = lambda: False
+    review._commands.put("toggle")
+
+    review._drain_commands()
+
+    assert acted == ["show"]
+
+
+def test_an_unknown_command_is_ignored_rather_than_raised(review) -> None:
+    acted = []
+    review._show = lambda: acted.append("show")
+    review._hide = lambda: acted.append("hide")
+    review._commands.put("self-destruct")
+
+    review._drain_commands()  # must not raise
+
+    assert acted == []
+
+
+def test_hiding_stops_playback_and_hides_the_window(review, monkeypatch) -> None:
+    review._hwnd = 4242
+    stopped = []
+    shown = []
+    monkeypatch.setattr(review_module.sd, "stop", lambda: stopped.append(True))
+    monkeypatch.setattr(review_module.W, "ShowWindow",
+                        lambda hwnd, cmd: shown.append((hwnd, cmd)))
+
+    review._hide()
+
+    assert stopped == [True]
+    assert shown == [(4242, review_module.W.SW_HIDE)]
+    assert review._hidden is True
+
+
+def test_showing_takes_the_foreground_through_the_tested_activate_path(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """A bare SetForegroundWindow is refused to a process that is not the foreground one
+    -- which is exactly the F2 case, since whatever is being corrected has focus. This
+    goes through paste.activate, the same attach-to-the-input-queue path the paste target
+    already uses."""
+    review._hwnd = 4242
+    review._dpg = _FakeDpg()
+    activated = []
+    monkeypatch.setattr(review_module.W, "ShowWindow", lambda hwnd, cmd: None)
+    monkeypatch.setattr(review_module.W, "IsIconic", lambda hwnd: False)
+    monkeypatch.setattr(review_module.paste, "activate",
+                        lambda hwnd, timeout=0.0: activated.append((hwnd, timeout)) or True)
+
+    review._show()
+
+    assert activated and activated[0][0] == 4242
+    assert activated[0][1] == review_module._ACTIVATE_TIMEOUT_SEC
+
+
+def test_showing_selects_the_newest_recording_and_clears_the_search(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """Every show rescans and takes the newest: F2 exists for the dictation that just
+    came out wrong, and a filter left from an earlier session must not decide what
+    "newest" means."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+    review._hwnd = 4242
+    review._query = "older"
+    review._dpg = _FakeDpg()
+    monkeypatch.setattr(review_module.W, "ShowWindow", lambda hwnd, cmd: None)
+    monkeypatch.setattr(review_module.W, "IsIconic", lambda hwnd: False)
+    monkeypatch.setattr(review_module.paste, "activate", lambda hwnd, timeout=0.0: True)
+
+    review._show()
+
+    assert review._hidden is False
+    assert review._query == ""
+    assert review._selected.stem == "ptt_20260819_130000_1"
+
+
+def test_showing_restores_a_minimized_window(review, dataset_dir, monkeypatch) -> None:
+    review._hwnd = 4242
+    review._dpg = _FakeDpg()
+    shown = []
+    monkeypatch.setattr(review_module.W, "ShowWindow",
+                        lambda hwnd, cmd: shown.append(cmd))
+    monkeypatch.setattr(review_module.W, "IsIconic", lambda hwnd: True)
+    monkeypatch.setattr(review_module.paste, "activate", lambda hwnd, timeout=0.0: True)
+
+    review._show()
+
+    assert shown == [review_module.W.SW_RESTORE]
+
+
+def test_showing_mid_decode_keeps_the_current_selection(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """Re-selecting would pull the settings, the panes and the editable text out from
+    under a Run that is still writing to them."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    review._dpg = _FakeDpg()
+    review._run = review_module._Run(
+        stem="ptt_20260819_120000_1", overrides={}, preset=None,
+        audio=np.zeros(10, dtype=np.float32), speech_seconds=1.0, rtf=None)
+
+    review._show_newest()
+
+    assert review._selected is None  # nothing was re-selected
+
+
+def test_the_hide_button_queues_a_hide(review) -> None:
+    """The Hide button, Escape and WM_CLOSE all run inside Dear PyGui's own frame, so
+    they queue rather than act."""
+    review._on_hide_clicked()
+    assert review._commands.get_nowait() == "hide"
+
+
+# ------------------------------------------------- the close hook, and Cyrillic input
+# `_install_close_hook` must subclass with the **A** forms. Dear PyGui's viewport window
+# is an ANSI window, and `SetWindowLongPtrW` on one converts it to Unicode, after which
+# Windows stops translating WM_CHAR the way Dear PyGui expects and every non-Latin
+# character typed into "My text" is mangled -- "Привет" arrives as "Ïðèâåò". Measured
+# across all four setter/chain combinations and comctl32's `SetWindowSubclass`; the
+# setter is what decides. There is no test here that types into a real window (that
+# needs a live Dear PyGui context, which this suite deliberately never creates -- see
+# `test_the_import_alone_does_not_touch_dearpygui`), so these pin the seam instead.
+def test_the_close_hook_subclasses_with_the_ansi_form(monkeypatch) -> None:
+    """The W form would work perfectly for WM_CLOSE and silently break typing Russian."""
+    installed = []
+    monkeypatch.setattr(review_module, "_find_own_window", lambda: 4242)
+    monkeypatch.setattr(review_module.W, "SetWindowLongPtrA",
+                        lambda hwnd, index, proc: installed.append((hwnd, index)) or 999)
+    stub = SimpleNamespace(_commands=queue.SimpleQueue(), _hwnd=0, _prev_wndproc=0,
+                           _wndproc=None)
+
+    review_module._Review._install_close_hook(stub)
+
+    assert installed == [(4242, review_module.W.GWLP_WNDPROC)]
+    assert stub._hwnd == 4242
+    assert stub._prev_wndproc == 999
+    assert stub._wndproc is not None, "the trampoline must be held, or Windows crashes"
+
+
+def test_the_close_hook_queues_a_hide_and_chains_everything_else(monkeypatch) -> None:
+    """WM_CLOSE is answered here; anything else goes to Dear PyGui's own procedure via
+    `CallWindowProcA` -- never `DefWindowProc`, which would skip it entirely."""
+    monkeypatch.setattr(review_module, "_find_own_window", lambda: 4242)
+    monkeypatch.setattr(review_module.W, "SetWindowLongPtrA", lambda *a: 999)
+    chained = []
+    monkeypatch.setattr(review_module.W, "CallWindowProcA",
+                        lambda prev, hwnd, msg, wp, lp: chained.append((prev, msg)) or 7)
+    stub = SimpleNamespace(_commands=queue.SimpleQueue(), _hwnd=0, _prev_wndproc=0,
+                           _wndproc=None)
+    review_module._Review._install_close_hook(stub)
+    proc = stub._wndproc
+
+    assert proc(4242, review_module.W.WM_CLOSE, 0, 0) == 0
+    assert stub._commands.get_nowait() == "hide"
+    assert chained == [], "WM_CLOSE was passed on -- the window would have closed"
+
+    assert proc(4242, review_module.W.WM_PAINT, 1, 2) == 7
+    assert chained == [(999, review_module.W.WM_PAINT)]
+
+
+def test_restoring_the_wndproc_also_uses_the_ansi_form(monkeypatch) -> None:
+    """Both halves, or the window is left converted to Unicode on the way out."""
+    restored = []
+    monkeypatch.setattr(review_module.W, "SetWindowLongPtrA",
+                        lambda hwnd, index, proc: restored.append((hwnd, proc)))
+    stub = SimpleNamespace(_hwnd=4242, _prev_wndproc=999)
+
+    review_module._Review._restore_wndproc(stub)
+
+    assert restored == [(4242, 999)]
+    assert stub._prev_wndproc == 0
+
+
+def test_winapi_does_not_offer_the_unicode_subclass_forms() -> None:
+    """The guard against this being "tidied up" back to the W form by someone who has not
+    read why it is the A one. winapi.py declares what the application calls, and the
+    application must never call these two."""
+    for name in ("SetWindowLongPtrW", "CallWindowProcW"):
+        assert not hasattr(review_module.W, name), (
+            f"{name} is back -- see winapi.py's note: the W setter converts Dear PyGui's "
+            "ANSI viewport window to Unicode and breaks Cyrillic input")
+
+
+def test_a_second_review_process_hands_over_instead_of_opening(monkeypatch) -> None:
+    sent = []
+    monkeypatch.setattr(review_module.reviewipc, "send_command",
+                        lambda command, **kw: sent.append(command) or {"ok": True})
+    built = []
+    monkeypatch.setattr(review_module, "_Review", lambda: built.append(True))
+
+    assert review_module.open_window() is False
+    assert sent == ["show"]
+    assert built == []
+
+
+def test_nothing_listening_means_this_process_builds_the_window(monkeypatch) -> None:
+    monkeypatch.setattr(review_module.reviewipc, "send_command", lambda *a, **kw: None)
+    assert review_module._hand_over_to_running_window() is False
+
+
+# ------------------------------------------------------------------ rating
+def test_a_rating_button_writes_the_rating_and_repaints_both_places(
+    review, dataset_dir,
+) -> None:
+    """The label next to the buttons and that row's own cell in the table -- one cell,
+    not a full repopulate, which would reset the selection and the editable text."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="hello there")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._populate_table()
+    review._select(0)
+
+    review._on_rating_clicked(user_data="ideal")
+
+    from pushtotalk import archive
+    assert archive.read_rating(review._selected) == "ideal"
+    assert review._dpg.values[review_module._RATING_LABEL] == "ideal"
+    assert review._dpg.values[review._rating_cell_tag(0)] == "ideal"
+
+
+def test_rating_with_nothing_selected_says_so_instead_of_raising(review) -> None:
+    review._dpg = _FakeDpg()
+    review._on_rating_clicked(user_data="bad")
+    assert "Select a recording" in review._dpg.values[review_module._STATUS]
+
+
+def test_the_rating_buttons_offer_exactly_the_valid_tokens() -> None:
+    from pushtotalk import archive
+    assert [token for token, _label in review_module.RATING_BUTTONS] == \
+        list(archive.VALID_RATINGS)

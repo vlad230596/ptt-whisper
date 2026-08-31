@@ -2,8 +2,9 @@
 
 Local Russian push-to-talk dictation for Windows 11. Hold F1, speak, release — the
 recognised text is pasted into the window that was focused when you started speaking.
-Hold F2 afterwards to rate that dictation and, if you fixed the paste in place and
-selected the correction first, record it too. Nothing leaves the machine.
+Press F2 afterwards to show the review window on that dictation — replay it, rate it,
+correct it, decode it again under other settings — and F2 again to hide it. Nothing leaves
+the machine.
 
 User-facing documentation is [README.md](README.md); ideas not yet done are in
 [BACKLOG.md](BACKLOG.md); installing on another machine is
@@ -51,7 +52,7 @@ No pywin32, no AutoHotkey, no external processes at run time.
 ```
 D:\Git\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             622 unit + integration tests, pytest  (all green)
+├─ tests\             813 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -60,6 +61,7 @@ D:\Git\ptt-whisper\
 ├─ logs\              pushtotalk.log (rotating)
 ├─ assets\            generated .ico files
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
+├─ .gitattributes     one line: export-subst on pushtotalk/_build_stamp.txt (see version.py)
 ├─ settings.json      written by the app: mic + ASR + the two hotkey overrides (absent until any is set)
 └─ pyproject.toml     + uv.lock, .python-version
 ```
@@ -205,6 +207,151 @@ unelevated; a logon task with highest privileges is the only way to start it ele
 without a UAC prompt every login, and the only way it can hook over elevated windows.
 `ptt status` reports both, so a machine cannot quietly end up on the weaker one.
 
+### The version is resolved from the git tag, never typed in (2026-08-29)
+The owner's ask, and the reason for it: *"мы делаем много разных экспериментов"* — with
+several builds a day the useful question is not "what does `__init__.py` say", it is *is
+the instance in the tray the code I just changed?* A hand-maintained string cannot answer
+that; it is only correct on the commit that bumped it. So `version.py` resolves it, from
+three sources in order, and `describe()` caches the result for the process:
+
+* **`pushtotalk/_build_stamp.txt`**, when substituted. `.gitattributes` marks it
+  `export-subst`, so the `git archive` that `release.yml` already publishes fills in
+  `$Format:%(describe:tags)$`, `%H` and `%cI` as it packs. That is what makes a
+  downloaded release know its own tag with no `.git` directory anywhere near it —
+  verified against a real `git archive` of a commit object, not assumed. In a working
+  copy the placeholders stay literal, which is precisely how the two are told apart
+  (`parse_stamp` returns `None`, and there is a test that the file in the repo is still
+  in that state).
+* **`git describe --tags --always --dirty`** plus `git log -1 --format=%cI`, run in the
+  project root. The normal case here, since the working copy *is* the checkout. No tag
+  gives the short commit, a tag on the nose gives `v1.2.3`, commits past one give
+  `v1.2.3-4-gabc1234`, and an edited tree says `-dirty` — which is the state the owner is
+  in most of the time and the one most worth seeing.
+* **`__version__`**, with no date and `source` reading `"package"`, when there is
+  neither. Honest about knowing nothing more precise rather than inventing a date.
+
+Two things there are load-bearing rather than tidy. **Every `git` subprocess passes
+`CREATE_NO_WINDOW`** — this module is imported by a process running under a windowed
+interpreter, and the next decision is entirely about what happens when a subprocess in
+that position does not. And **`--version` is a custom argparse action, not
+`action="version"`**, because the stock one wants its string when the parser is built,
+which would make every `ptt stop` and `ptt status` pay for a `git describe` it never
+prints.
+
+**Where it shows up, and why the tray window text is one of the places.** The greyed
+first line of the tray menu (`MenuItem(..., enabled=False)`, new in `tray.py`; Windows
+will not return a greyed item from `TrackPopupMenu`, so it is a label and its action is
+unreachable by construction), the settings window's viewport title, `ptt --version`, `ptt
+doctor`, and one `log.info` at startup. `ptt status` is the interesting one: it prints
+**two** lines, `this checkout:` and `running build:`, because those differ exactly when
+the question is worth asking — an instance left running from before the last edit. The
+running instance publishes its build in the *window text* of its hidden tray window and
+`service.instance_build()` reads it back with `GetWindowTextW`. No PID file, no IPC, no
+new port: `find_instance()` matches on the window **class**, so the text was free real
+estate. An instance started by an older build has the class name there instead, and that
+is reported as `unknown -- started by an older build` rather than guessed at — seen
+working on the first run, against the app this change replaced.
+
+**The commit date is not what the owner needed, and the first version of this shipped
+it in the wrong place (corrected 2026-08-29, the same day).** `Build.short()` originally
+read `471ab98-dirty (2026-08-27 09:41)` and that whole string went into the tray line, the
+window text and the settings title. The owner read it and said the date looked like it was
+not updating -- correctly: *"у меня много отправок, они перезапускаются. И тут я могу
+понять, запустилась она 5 минут назад или 3 часа назад"*. A commit date is identical
+across every restart of the same commit, so next to a running instance it reads as a build
+stamp stuck in the past, and the question actually being asked -- **is this the instance I
+just restarted?** -- it cannot answer at all.
+
+So the date moved and changed meaning:
+
+* `Build.short()` is now the version and nothing else, and that is what goes anywhere
+  next to a running instance.
+* `Build.line()` (for `--version`, `doctor`, the log) labels its date **`commit`**
+  explicitly rather than leaving it bare, so the two can no longer be confused.
+* The tray line and `ptt status` carry the **process's own start time** instead:
+  `PushToTalk 471ab98-dirty — running 3h 12m (since 20:22)`, and `started: 2026-08-29
+  23:43:50 -- running 4s`. `version.format_age` is the shared formatter -- two units at
+  most, never a zero unit, since one significant figure is the whole requirement.
+
+Two consequences worth knowing. **The tray line had to become a callable**
+(`MenuItem.label: str | Callable[[], str]`, resolved by `MenuItem.text()` inside
+`_show_menu`): the menu is built once and shown for the life of the app, so a string fixed
+at construction can carry a version but not an age. A label that raises degrades to
+`(unavailable)` rather than taking down the only menu that reaches Quit, and `text()` --
+not the raw label -- is what the `"-"` separator check compares against. **And `ptt
+status` asks Windows, not the instance**: `winapi.process_start_time` calls
+`GetProcessTimes` on the window's pid, so it is right for an instance started by a build
+that predates all of this, which is exactly the instance whose age you want to know. The
+in-process tray line uses its own `App._app_started` wall clock instead -- wall clock
+because the line prints a time of day too, and named apart from `_ProgressTicker._started`
+and `_TrayTicker._started`, which are per-recording and monotonic.
+
+Verified on the live menu rather than only in tests, by posting the tray's own
+`_WM_TRAY`/`WM_RBUTTONUP` to the running instance and reading the popup back with
+`MN_GETHMENU` + `GetMenuStringW`: item 0 is
+`PushToTalk 471ab98-dirty — running 34s (since 23:43)`, greyed.
+
+The review window deliberately did **not** get the build in its title: `review.WINDOW_TITLE`
+is the string `_find_own_window()` matches on to subclass its own viewport (see "F2 shows
+the review window"), and making it vary per build would put a moving part into a lookup
+that exists to be exact.
+
+### The stray console window: `DETACHED_PROCESS` was the bug, and uv's `pythonw.exe` is why (2026-08-29)
+Reported by the owner: a console window sits there for as long as the app runs, both
+after `ptt start` and when the review window opens. Everything in this project already
+launched through `service.pythonw()` with `DETACHED_PROCESS | CREATE_NO_WINDOW`, which
+reads like it could not possibly show a window. Measured rather than reasoned about:
+
+**Under uv, `.venv\Scripts\pythonw.exe` is not a windowed interpreter at all.** It is a
+trampoline — byte-identical to the venv's `python.exe`, 45,568 bytes, PE subsystem byte
+**3 (console)**, not 2 — and the process tree shows what it launches:
+`.venv/Scripts/pythonw.exe` -> the base `python.exe` under
+`uv/python/cpython-3.13-...`, the **console** one, not its `pythonw` sibling. CLAUDE.md
+already recorded half of this ("the `Popen` pid is not the interpreter's pid") without
+noticing what it implied.
+
+Creation flags are not inherited by a grandchild. So:
+
+| flags on the trampoline | trampoline's console | grandchild | result |
+|---|---|---|---|
+| `DETACHED_PROCESS \| CREATE_NO_WINDOW` | none at all | Windows allocates it a fresh one | **a visible console window, for the life of the app** |
+| `CREATE_NO_WINDOW` | one with no window | inherits that | nothing on screen |
+
+Counted directly, by enumerating `ConsoleWindowClass` windows before and after each
+spawn. `DETACHED_PROCESS` was doing the damage precisely by being thorough. Dropping it
+costs nothing it was there for: `CREATE_NO_WINDOW` still gives the child its **own**
+console rather than the parent's, so closing the window `ptt start` was typed into does
+not send the background app a control event. Both `service.start()` and
+`App._spawn_review()` are one flag lighter now, and both are pinned by a test that
+asserts `DETACHED_PROCESS` is *absent*, not merely that the value happens to match.
+
+**The two launches that cannot pass creation flags at all get `--hide-console` instead.**
+The autostart Run key, the logon task (`service.autostart_command()`) and
+`StartPushToTalk.cmd` are strings handed to a shell; there is no `creationflags` to set,
+so the shell hands the console-subsystem trampoline a real console window. `ptt run
+--hide-console` makes the app hide its own, in `cli._run` **before `app` is imported**, so
+the flash lasts as long as interpreter startup and not as long as loading the audio and
+CUDA machinery.
+
+Two findings behind the shape of that flag, both measured:
+
+* **Hiding, not `FreeConsole()`.** Freeing leaves the window standing, because the
+  trampoline parent is still attached to the same console — `GetConsoleProcessList`
+  reports two processes — and a console outlives any one of them detaching.
+  `ShowWindow(GetConsoleWindow(), SW_HIDE)` works on the first try.
+* **A flag, not a heuristic.** The obvious discriminators do not survive contact.
+  `sys.stdout.isatty()` is **true** in the bad case, because the trampoline re-execs the
+  real interpreter with the new console's handles and the parent's `DEVNULL` redirection
+  is lost with it; and the attached-process count is 2 both there and for an honest `ptt
+  run` typed into cmd. A flag says which launch this is and nothing has to infer it —
+  which also means `run --hide-console` in a real console is a no-op rather than a
+  surprise, since there is no window of ours to hide.
+
+Changing `autostart_command()` makes an existing Run-key entry compare unequal to the
+expected one, which `autostart_status()` already reports as **stale** with both strings
+printed. That is the correct outcome, not a regression: the entry really does start the
+old way. `ptt autostart on` rewrites it.
+
 ### The app installs itself; PowerShell only bootstraps it
 `deploy/Setup.ps1` does the three things that cannot be done from inside the app on a
 machine with no Python — install uv, `uv sync`, hand over — and nothing else. The model,
@@ -256,18 +403,20 @@ overriding `MIC`) and now holds twelve: `mic`, eight ASR keys (`compute_type`,
 review window ... and `HOTWORDS` had to become live first" below, and "audio_source /
 raw_capture_keep" below), one key in a small group of its own (`raw_capture_keep` — not an
 ASR decoding option, see that same decision), and two hotkey keys (`hotkey_rec`,
-`hotkey_mark` — view/edit/restart, see the "Hotkeys tab" decision below). **Down from
+`hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision below). **Down from
 eleven, and down from four hotkey keys to two**, since the 2026-08-20 change that moved
 Settings/Review/Quit off global chords entirely (tray-click only) removed
 `hotkey_mic`/`hotkey_quit`/`hotkey_review` outright — there is nothing left to override
-for an action with no chord — and added `hotkey_mark` for the new F2 rating flow (see
-below). `config.py` remains the default for all twelve and the hand-edited file. What
+for an action with no chord — and added a second one for F2. That second key was
+`hotkey_mark` (the rating popup) until 2026-08-28 and is `hotkey_review` now that F2 shows
+the review window; `hotkey_mark` is still read as a fallback when the new one is absent
+(`settings._LEGACY_HOTKEY_KEYS`). `config.py` remains the default for all twelve and the hand-edited file. What
 keeps that from being confusing is that **the source is always reported**: every
 `effective_*()` accessor in `settings.py` (`effective_mic`, `effective_compute_type`,
 `effective_model_dir`, `effective_batch_mode`, `effective_batch_above_sec`,
 `effective_batch_size`, `effective_hotwords`, `effective_speech_pad_ms`,
 `effective_audio_source`, `effective_raw_capture_keep`, `effective_hotkey_rec`,
-`effective_hotkey_mark`) returns the value *and* which file it came from. The microphone
+`effective_hotkey_review`) returns the value *and* which file it came from. The microphone
 one is logged at startup, printed by `ptt devices` and `ptt doctor`, and shown in the
 chooser; the ASR ones are shown in the chooser's "Model" tab and by `ptt doctor` (except
 `audio_source`, `speech_pad_ms`, `batch_above_sec`/`batch_size` and `hotwords`, none of
@@ -353,8 +502,10 @@ against whatever else on the system might already be bound to the same chord, or
 tearing down and reinstalling `WH_KEYBOARD_LL` while the app keeps running — that is
 real, separate work, tracked as the still-open half of BACKLOG.md item 5. Originally four
 `dpg.add_input_text` fields (dictate, settings, quit, review dataset); now two (dictate,
-rate-last-dictation) — see "F1/F2, and everything else moved to the tray" below for why
-the other two were removed rather than just left in place. Pre-filled from
+review window) — see "F1/F2, and everything else moved to the tray" below for why the
+other two were removed rather than just left in place, and "F2 shows the review window"
+for why the second field is the review window again rather than the rating popup it was
+between 2026-08-20 and 2026-08-28. Pre-filled from
 `settings.effective_hotkey_*()` and labelled with the source, they feed a "Save hotkeys"
 button that calls `settings.set_hotkeys()` (mirroring the "Model" tab's
 `_apply_asr_values`/`_on_asr_save_clicked` shape almost exactly —
@@ -380,69 +531,18 @@ swallowed globally while this runs — a tradeoff made deliberately, the same on
 risk. The tray `MenuItem` labels for Settings/Review/Quit dropped their `f"...({chord})"`
 suffix accordingly: there is nothing to show once there is no chord.
 
-**F2 (`HOTKEY_MARK`) is a second global hotkey, for instant feedback on the last
-dictation.** Workflow: dictate, notice the paste has an error, fix it in place in whatever
-app you're in, select the corrected text, press F2. A popup (`rating.py`, new) offers
-three choices — Идеально / Нормально / Плохо, always shown regardless of whether anything
-is selected. `App._mark_last()` handles it: `App._last_entry` (an `archive.Entry`) is set
-at the end of `_transcribe()` right after `archive.store()` succeeds — cheaper and more
-correct than re-globbing `dataset/` for the newest file, and correct even if `ptt review`
-ran in between — and F2 with nothing dictated yet this run shows "Nothing to rate yet"
-via the OSD instead of opening the popup.
-
-**Selection capture is a synthetic Ctrl+C, told apart from "nothing selected" by the
-clipboard sequence number, and it never leaves a side effect.** `paste.send_ctrl_c()` is
-`send_ctrl_v()`'s mirror (`VK_C`, same stray-modifier release, same `INJECT_SIGNATURE`
-tagging so the hook ignores it). `App._capture_selection()` snapshots the clipboard
-(`paste.snapshot()`), reads `GetClipboardSequenceNumber()` (new `winapi.py` binding —
-nothing read it before this), sends the synthetic Ctrl+C, sleeps `MARK_COPY_DELAY_MS`
-(new `config.py` constant, same justification shape as `PASTE_DELAY`: long enough for a
-normal app to answer Ctrl+C), then checks the sequence number again. Unchanged means
-nothing was selected — most applications, verified against a real Win32 edit control in
-`tests/test_paste.py`, leave the clipboard completely alone when Ctrl+C fires with no
-selection — changed means `paste.read_clipboard_text()` (new: reads `CF_UNICODETEXT`
-specifically and decodes it, narrower than `snapshot()`, which is byte-format-agnostic and
-exists for save/restore, not for reading text back) is the captured correction. Either
-way, `paste.restore(saved)` runs unconditionally — this is a peek, not a paste, so
-whatever the user actually had copied must still be there afterwards, the opposite of the
-main dictation path, which deliberately never restores (see "The clipboard is not
-restored afterwards" above). **Known limitation, not fixed:** an application that answers
-Ctrl+C by writing something other than plain text (an image, a rich-text format only) is
-indistinguishable here from "nothing selected" once `read_clipboard_text()` finds no
-`CF_UNICODETEXT` — the flow degrades to "rating only, no correction offered" rather than
-raising, which is the same house style as everything else in this file that only ever
-held a preference.
-
-**The popup is hand-painted GDI on the hook's own thread, like `osd.py`, not Dear PyGui —
-the same reasoning `micui.py`'s module docstring already gives for the OSD, applied to a
-second widget.** A settings window is opened deliberately and stays up for seconds; this
-pops up unbidden after every dictation and must cost nothing noticeable, and it must not
-risk a second live Dear PyGui context while `micui.py` or `review.py` might already have
-one open in this process (see the DPG-context rule below). Three differences from
-`StatusWindow` matter, all about *receiving* a click without stealing focus: `rating.py`
-drops `WS_EX_TRANSPARENT` (the OSD is deliberately click-through; this must not be);
-answers `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` unconditionally (new `winapi.py`
-constants) — `WS_EX_NOACTIVATE` alone only stops `ShowWindow`/`SetWindowPos` from
-activating the window, not a real mouse click, which is exactly what a real click in
-`tests/test_rating.py` is there to prove, not merely assert from the docs; and hit-tests
-the three button rectangles on `WM_LBUTTONDOWN` via the real `PtInRect` (new `winapi.py`
-binding — `rating.hit_test()` is a thin, testable wrapper over it, needing no window at
-all, unlike the click-firing/hide/`WM_MOUSEACTIVATE` behaviour, which does). It auto-hides
-on a `WM_TIMER` (`MARK_POPUP_TIMEOUT_MS`, new `config.py` constant) if nothing is clicked,
-same `SetTimer`/`KillTimer` shape as the OSD's own timeout — a rating nobody acts on must
-not linger on screen forever.
-
-**Writing the rating/correction happens on the worker thread, not on the popup's click
-callback.** The callback fires on the same thread as the keyboard hook (`rating.py`'s
-window was created there, same as the OSD), and file I/O is exactly the kind of thing
-that must stay off that thread — so `App._on_rating_clicked()` only stashes
-`(entry, captured, token)` in `self._pending_rating` and queues `_ACTION_RATING_RESULT`;
-`App._apply_rating()`, running on the worker, does the actual
-`archive.write_rating()`/`archive.write_correction()`. A captured correction is only
-written when it differs from the archived `.txt` after the same stripped-whitespace
-comparison `archive.verdict()` already uses to tell "confirmed" from "corrected" —
-`write_correction` is the exact function `ptt review`'s "Save correction" and `ptt fix`
-already call, so there is still only one thing that produces a `.fixed.txt`.
+**F2 was `HOTKEY_MARK`, a rating popup over the last dictation, from 2026-08-20 to
+2026-08-28.** Dictate, fix the paste in place, select the correction, press F2: a
+hand-painted GDI popup (`rating.py`) offered Идеально / Нормально / Плохо, and a synthetic
+Ctrl+C — told apart from "nothing selected" by `GetClipboardSequenceNumber` — captured the
+selection as the correction. It is gone: `rating.py`, `tests/test_rating.py`,
+`MARK_COPY_DELAY_MS`, `MARK_POPUP_TIMEOUT_MS`, `App._mark_last`/`_capture_selection`/
+`_apply_rating` and `App._last_entry` were all deleted on 2026-08-28, when F2 became "show
+the review window" (see the next section). Rating a dictation you cannot replay or
+re-decode is a guess, and the review window can do both. What survives on purpose:
+`paste.send_ctrl_c()` and `paste.read_clipboard_text()`, which are tested primitives worth
+keeping even with no caller, and `archive.write_rating()`/`read_rating()`, which the
+review window's own buttons now call.
 
 **Two new archive sidecars, both optional and both read tolerantly.**
 `archive.store()` gained keyword-only `duration_s`/`asr_ms` (`app.py` passes
@@ -450,15 +550,18 @@ already call, so there is still only one thing that produces a `.fixed.txt`.
 line) and, when given, writes `<stem>.meta.json`. `archive.write_rating()` writes
 `<stem>.rating.txt` (one of `ideal`/`normal`/`bad` — English tokens internally, the same
 convention `archive.verdict()`'s `unreviewed`/`confirmed`/`corrected` already uses; the
-Russian labels in `rating.py`'s `LABELS` are UI-only). `archive.read_meta()`/
+Russian labels — `review.py`'s `RATING_BUTTONS` today, `rating.py`'s `LABELS` when this
+was written — are UI-only). `archive.read_meta()`/
 `read_rating()` return `None` on a missing or corrupt file rather than raising, matching
 this project's house style for anything that only ever held a preference — every entry
 archived before this landed has neither sidecar, and that is "nothing recorded", not an
 error. `Entry` gained `meta`/`rating` fields (present-or-`None`, populated in
 `list_entries()` the same way `raw_txt`/`fixed_txt` are); `archive.entry_for()` is the
-per-stem half of that logic pulled out so `App._transcribe()` can build the `Entry` for
-the recording it just archived without globbing the rest of `dataset/` for it — `dataset/`
-runs into the hundreds of pairs already.
+per-stem half of that logic pulled out so `App._transcribe()` could build the `Entry` for
+the recording it just archived without globbing the rest of `dataset/` for it. That caller
+is gone with the rating popup — nothing in `app.py` holds an `Entry` any more, the review
+process rescans on every show — but `entry_for()` itself is still the per-stem reader
+`list_entries()` and `archive.entry_record()` are built on.
 
 **`archive.looks_unpunctuated()` promotes the heuristic for the run-on/all-lower-case bug
 into a real, tested function.** No sentence punctuation anywhere in the text, and the
@@ -475,10 +578,143 @@ gone, replaced by one pure, individually-tested function per column
 (`stamp_text`/`preview_text`/`flag_text`/`duration_text`/`asr_text`/`rating_text`) —
 `Chars` is `len(text)`, always available; `Duration`/`ASR` read `archive.read_meta()` and
 show an em dash for the (currently all pre-existing) entries with no `.meta.json`;
-`Rating` reads `archive.read_rating()`, em dash if none; `Flag` shows `"!"` when
+`Rating` reads `archive.read_rating()`, em dash if none, and is written by the three
+rating buttons above the table (2026-08-28); `Flag` shows `"!"` when
 `archive.looks_unpunctuated()` is true and/or `"[raw]"` when the hallucination filter
 dropped something for that entry (both, either, or neither) — folding the old row label's
 `[raw]` marker into this column rather than dropping it.
+
+### F2 shows the review window, and that window is now kept alive and hidden (2026-08-28)
+The owner's ask, in their own framing: opening Review should be faster than it is, and
+*"ничего страшного, если она всегда у нас будет жить, мы ее будем просто скрывать"* — plus
+F2 always opens Review. Both halves are decisions, not derivations; what follows is what
+they cost and how they are implemented.
+
+**What "slow" actually was, measured before changing anything.** A warm `ptt review` from
+nothing is ~0.85 s end to end on this machine: 0.33 s imports (numpy + sounddevice
+dominate; dearpygui itself is 0.01 s), 0.01 s `create_context()`, 0.11 s scanning 218
+archived recordings, 0.16 s `_build()` (viewport, `setup_dearpygui`, Segoe UI, the table),
+0.01 s the first frame. Spawned the way the tray actually does it — `pythonw.exe -m
+pushtotalk review`, detached — the window is on screen **2.5 s** after the click, most of
+the extra being process start. Against that, a show or hide of a window that already
+exists measures **100–150 ms**, essentially all of it the hidden loop's own tick. That is
+the whole change: one build per PushToTalk run instead of one per open.
+
+**Closing hides. Nothing in the UI ends the process.** The Hide button (renamed from
+"Close"), Escape and the title bar's X all queue a hide; the process ends when PushToTalk
+does (`App._stop_review_process`, from `_shutdown`) or when it is killed. Dear PyGui has
+no cancellable close callback — `set_exit_callback` fires while the viewport is already
+going down, and a closed viewport cannot be reopened in the same context — so the X is
+intercepted at the Win32 level: `review._install_close_hook()` subclasses the viewport's
+window procedure (`SetWindowLongPtrA(GWLP_WNDPROC)`, `winapi.py` bindings, chaining
+through `CallWindowProcA` — never `DefWindowProcA`, which would skip Dear PyGui's own
+procedure entirely), answers `WM_CLOSE` by queueing "hide", and restores the original
+procedure before `destroy_context()`.
+
+**The A forms, not the W ones, and that is a bug this shipped rather than a style
+choice (fixed 2026-08-29).** Reported by the owner as "I cannot type Russian into My
+text". Dear PyGui's viewport window is an **ANSI** window — `IsWindowUnicode` is false on
+a freshly created one, measured — and `SetWindowLongPtrW` on such a window does not merely
+install a procedure, it *converts the window to Unicode*. Windows then stops translating
+`WM_CHAR` for it the way Dear PyGui expects, and every non-Latin character typed into the
+window is mangled: injecting "Привет" landed "Ïðèâåò" in the box, the cp1251 bytes read
+back as Latin-1 code points. Measured across all four setter/chain combinations plus
+comctl32's `SetWindowSubclass`, on a real viewport with real `SendInput` characters — the
+**setter** is what decides, and only the two A-setter variants keep Cyrillic intact
+(`SetWindowSubclass` uses the W form internally and is broken the same way, which is why
+the "recommended" API is not the fix here). Verified afterwards by driving the real
+`_install_close_hook` against a live viewport: the window stays ANSI, "ok Привет, мир"
+arrives intact, and `WM_CLOSE` still queues a "hide" with the viewport still running.
+There is no test that types into a real window — this suite deliberately never creates a
+Dear PyGui context (`test_the_import_alone_does_not_touch_dearpygui`) — so the seam is
+pinned instead, including a test that `winapi` does not expose the W forms at all, so
+"tidying" them back is a failure rather than a silent regression. `create_viewport(..., disable_close=True)` is the
+belt to that pair of braces: if the subclass ever fails to install, the X does nothing at
+all rather than killing a process `app.py` expects to keep talking to. Verified directly,
+not assumed: a real `WM_CLOSE` on the live window hides it and leaves
+`is_dearpygui_running()` true, and a later show brings it back.
+
+**The viewport window is found by title *and* pid.** Dear PyGui does not expose its
+viewport's HWND, so it has to be found by `WINDOW_TITLE` — and `FindWindowW` returns
+whichever window with that title Windows reaches first, which during this very change was
+a review process left over from an older build. `_find_own_window()` walks every match
+with `FindWindowExW` (new binding) and keeps the one whose `GetWindowThreadProcessId`
+matches `os.getpid()`. Subclassing the wrong process's window would have hidden that one
+and left this one's X dead.
+
+**app.py talks to it over a second loopback channel, in the opposite direction to the
+existing one.** `reviewipc.py` gained `serve_commands`/`send_command` alongside
+`serve`/`try_transcribe`: same wire format, same never-raises contract, a different port
+(`REVIEW_UI_PORT`, because the two servers live in *different processes*).
+`App._reach_review` sends "show" (tray) or "toggle" (F2) and spawns `ptt review` only when
+nothing answers — a refused connection is exactly how it learns there is no review process
+yet, which also covers one this App did not spawn. **The toggle decision belongs to the
+review process**, not to `app.py`: it is the only one that can see whether its window is
+the foreground window at that moment, and asking over the wire and then deciding here
+would be two round trips and a race. `_is_in_front()` is visible *and* foreground on
+purpose — a review window sitting behind the editor being corrected is one to raise, not
+one to hide.
+
+**Nothing crosses a thread boundary into Dear PyGui.** `_on_command` runs on the accept
+thread and may only put a string on a `queue.SimpleQueue`; `_drain_commands`, called once
+per frame from the render loop, is what actually shows or hides. The `WM_CLOSE` handler
+queues for the same reason from the other direction: it runs *inside*
+`render_dearpygui_frame`, in the middle of Dear PyGui's own frame.
+
+**While hidden the loop keeps running, at `REVIEW_HIDDEN_TICK_MS` (100 ms).** Measured
+three ways over 2 s each — render at 10 Hz, a manual `PeekMessage` pump at 30 Hz, and a
+bare sleep — all three cost **no measurable CPU** (`time.process_time()` stayed below its
+own 15.6 ms granularity): a hidden swap chain presents to nothing. So the tick is not a
+saving, it is a pace — it keeps the window answering Windows and picks up a queued show
+within a frame. A hidden `render_dearpygui_frame()` does *block* for ~24 ms of wall time,
+which is why the loop is not simply left running at vsync speed.
+
+**Every show rescans and selects the newest recording**, the owner's choice of the three
+offered: F2 exists for the dictation that just came out wrong. The search box is cleared
+first, or a filter left from an earlier session would decide what "newest" means. The one
+exception is a decode in flight (`self._run` not done), where re-selecting would pull the
+settings, the panes and the editable text out from under it — that logs and keeps the
+current selection.
+
+**Raising it uses `paste.activate`, not a bare `SetForegroundWindow`.** When F2 is pressed
+the review process is *not* the foreground one — whatever is being corrected is — and
+Windows refuses the plain call in exactly that case. `paste.activate()` already does the
+attach-to-the-target-input-queue dance, tested, for the paste target; it is called with a
+short timeout (`_ACTIVATE_TIMEOUT_SEC`, 0.3 s) because it runs on the render thread, and a
+window that is visible but behind is a much smaller problem than one that stops painting.
+Confirmed on the live window: after a "show" the review window is the foreground window.
+
+**A second `ptt review` hands over instead of building a second window.** Now that the
+window outlives being closed, two processes would fight over one command port and one
+window title, with the hidden one unreachable. `open_window()` probes the command port
+first (`_hand_over_to_running_window`) and, if something answers, raises that one and
+returns — `ptt review` prints "a review window is already open -- raised it" and exits
+**0**, since nothing failed. This replaces the 2026-08-26 `FindWindowW` +
+`SetForegroundWindow` path in `app.py`, which is gone.
+
+**Rating moved into the review window.** Three buttons next to Play/Stop
+(`review.RATING_BUTTONS` — the popup's own Russian labels and the same
+`ideal`/`normal`/`bad` tokens), writing through `archive.write_rating()`, still the single
+path. A saved rating repaints two things and no more: the label beside the buttons, and
+that row's own cell in the recordings table (`_rating_cell_tag`) — not the whole table,
+which would also reset the selection and whatever is in "My text".
+
+**`hotkey_mark` became `hotkey_review`, and the old key is still read.** `HOTKEY_MARK` →
+`HOTKEY_REVIEW` in `config.py`, `_HOTKEY_KEYS`/`effective_hotkey_review()` in
+`settings.py`, "Review window" in the chooser's Hotkeys tab. A `settings.json` written
+during the eight days `hotkey_mark` existed would otherwise go silently unread, which is
+the one thing that file must never do, so `_LEGACY_HOTKEY_KEYS` maps it as a read-only
+fallback that says so in the log; `set_hotkeys` never writes it back.
+
+**Shutdown terminates the process this App spawned** — it hides rather than closes, so
+nothing else ever would, and it would outlive the app whose hotkey reaches it. One trap
+found here and worth keeping: **the `Popen` pid is not the interpreter's pid.** uv's venv
+`pythonw.exe` is a trampoline that runs the real interpreter as a child, so the window's
+`GetWindowThreadProcessId` never matches `proc.pid` (which is also why `service.stop()`
+works off the window's pid rather than off a spawn handle). `terminate()` on the
+trampoline does take the child with it — verified on the live window — so
+`_stop_review_process` stays a plain `terminate()` plus a bounded `wait()`, but anything
+later that tries to identify the review process by pid must not use `proc.pid`.
 
 ### The tray's "Choose microphone" became "Settings" — but still a subprocess, never in-process
 Once the settings window grew a "Model" tab (and later "Hotkeys"), the tray item that
@@ -492,8 +728,9 @@ The owner also wanted the dataset review window reachable without a console — 
 dataset" tray item, wired through the action queue exactly the way "Settings" and "Quit"
 already are (it no longer has its own hotkey either, same change).
 
-**It launches `ptt review` as a brand new detached process — `App._open_review()`
-never imports or calls into `review.py` directly.** This is not a shortcut; it is the
+**It launches `ptt review` as a separate detached process — `app.py` never imports or
+calls into `review.py` directly** (since 2026-08-28 it does so only when no review process
+answers; see "F2 shows the review window" above). This is not a shortcut; it is the
 direct consequence of the one-DPG-context-per-process rule documented in `micui.py`'s own
 module docstring: *"any dpg.* call before create_context() is an access violation"* and
 context reuse was only ever proven safe *sequentially* (create, destroy, create again in
@@ -504,7 +741,7 @@ own module-level lock scoped to make sense for a standalone `ptt review` process
 coexisting with another window's context in the same interpreter. Running it in-process —
 even on a third thread — was never measured to be safe and is exactly the kind of thing
 this project does not ship on a hypothesis (see the top of this file). So
-`App._open_review()` reuses the same mechanism `service.start()` already uses to launch
+`App._spawn_review()` reuses the same mechanism `service.start()` already uses to launch
 the whole app: `service.pythonw()` for the windowed interpreter (no console), `-m
 pushtotalk review` so it goes through the same `cli.py` argparse entry a console would,
 `service.PROJECT_ROOT` as the cwd, `service.DETACHED_PROCESS | service.CREATE_NO_WINDOW`,
@@ -584,8 +821,7 @@ owner's second pass on this window: two panes side by side, each with its own co
 choosing what it shows, rather than one inline diff of a fixed A and B. The combo offers
 every decode plus two fixed entries — `My text (editable)`, a live text box, and
 `Reference (saved)`, whatever correction is on file. `Save as Reference` writes the
-editable box into the record's `correction`, which is the same field `ptt fix` and F2
-write; `-> mine` pulls a pane into the box first, which is the step between "attempt #4 is
+editable box into the record's `correction`, which is the same field `ptt fix` writes; `-> mine` pulls a pane into the box first, which is the step between "attempt #4 is
 the good one" and saving it. `Copy` per pane exists because the coloured panes are
 `add_text` items and Dear PyGui will not let you select those with the mouse — without a
 button they would not be copyable at all.
@@ -835,6 +1071,31 @@ there unhooks the keyboard silently. So `_TrayTicker` is a daemon thread at
 that two threads reach it. It is stopped and **joined** before the idle tooltip is written,
 or a tick in flight would land after it and freeze a finished recording's time there.
 
+**One row, since 2026-08-29: `[mic] REC 00:04.2`.** The owner's ask — put the microphone
+on the same line as the timer. It used to be two rows, the text with the glyph on a
+reserved strip beneath it. `live_size` reserves the glyph's *column* now instead of that
+strip, `live_text_left` says where the text begins and `glyph_top` centres the glyph on
+the row; the glyph itself is untouched (same four regions, same clip, same per-DPI cache).
+The window is 40 px tall at 96 dpi instead of 66, and wider by the glyph plus one gap.
+What did not change is the invariant: the space is reserved whether or not there is a
+level to draw, so neither the window nor the text inside it moves when the first sample
+lands a tick or two in.
+
+**And it follows the pointer now (2026-08-29), which it never did before.** The owner's
+ask: the recording line was placed once, wherever the mouse happened to be at key-down,
+and stayed there for the whole recording. `_follow` runs on each live tick, and the
+distinction it draws is the one the "frozen geometry" rule below was always actually
+about — it **moves** the window and never resizes it. A box that changes width when the
+counter goes `9.9s` → `10.1s` is unreadable; a box that follows the mouse is not. Crossing
+onto a monitor at another scale is the single exception, and it reuses `WM_DPICHANGED`'s
+own numbers rather than inventing a second rule. Nothing happens at all while the pointer
+is still — the common case mid-dictation, since you are talking, not moving the mouse —
+and when it has moved the cost on the keyboard hook's thread is **23 µs median, 115 µs
+max** over 300 calls (`GetCursorPos` + `MonitorFromPoint` + `GetDpiForMonitor` +
+`GetMonitorInfo` + `SetWindowPos`) against that thread's 300 ms ceiling; the resolve half
+alone is 4.3 µs, so the early return is nearly free. Only the live line follows: an
+ordinary `show()` line has no tick of its own to hang it on.
+
 **The geometry is measured once and never again.** `show_live` takes a `label_template` and
 a `value_template`, measures the window against them, places it once, and thereafter only
 `InvalidateRect`s — no `SetWindowPos`, no re-place, no following the mouse. A window that
@@ -844,7 +1105,28 @@ two faces and the same string is a different width in each: `"00:00.0"` measures
 Segoe UI and 56 px in Consolas at 11 pt/96 dpi, so a single template would size the box
 wrong by ~10 px whichever font it was measured in. An integration test pins this directly —
 it collects `GetWindowRect` on every pump iteration and asserts a single value while the
-value's width, the label, the bar and the alert colour all change underneath.
+value's width, the label, the bar and the alert colour all change underneath. The single
+exception to "never again" is `WM_DPICHANGED`, which is the opposite case rather than a
+hole in the rule: when the scale under the window changes, *holding* the pixel size is
+what would change the size on screen.
+
+**Measure for the monitor the window is going to, never the one it is leaving.** This is
+BACKLOG item 23, reported from ordinary use as "the `REC` line sometimes shows only the
+bottom half of its digits", and it is a real bug this project shipped. The OSD window is
+created once at (0, 0) and thereafter follows the pointer, so `dpi_for_window` answers for
+*wherever the previous line happened to be* — and this machine has a 144-dpi 4K display
+next to a 96-dpi 1080p one (`EnumDisplayMonitors` + `GetDpiForMonitor`, checked). Measure
+at 96, place on the 144-dpi monitor, and the client comes out 201×40 where the layout
+needs 299×60; the old two-row `live_text_bottom` then subtracted a 15 px pad and a 39 px
+glyph strip out of that 40 px height and returned **-14**, an inverted band, and
+`DT_VCENTER` placed the 30 px line fourteen rows above the top edge of the window — which
+is precisely "only the bottom half of the digits". `StatusWindow._target_monitor()`
+resolves the pointer, its monitor and that monitor's DPI (`winapi.dpi_for_monitor`,
+`GetDpiForMonitor`, with a `system_dpi()` fallback rather than a bare 96) *before*
+anything is measured, and hands `_place` the point and monitor it already has, so
+measuring and painting cannot disagree by construction. Reproduced deliberately in both
+directions by warping the cursor across the two monitors rather than waited for; three
+tests, each checked to fail without its own half of the fix.
 
 **The two-font split is honest about being unproven.** Item 2 decided the value should be
 drawn in a monospace face (`OSD_FONT_MONO`, Consolas — it ships with Windows, Cascadia Mono
@@ -892,6 +1174,82 @@ leave ordinary speech barely moving the needle. New constants: `REC_TICK_MS` (10
 `OSD_FONT_MONO`, `SILENCE_WARNING_MS` (5000). Still not built, and still worth doing:
 item 13's microphone-glyph-shaped fill, which needs a bitmap mask or stacked shapes because
 GDI has no cheap vector fill-clip.
+
+### An alert is a red banner, and "nothing recognised" is one of them (2026-08-29)
+The owner's report, about the warning the section above describes: it was on screen for
+minutes and they never saw it. Two things were wrong, and they are different problems.
+
+**Salmon text is not a warning.** Both `show(..., error=True)` and a live frame's `alert`
+used to change only `SetTextColor`, on the same charcoal background as every ordinary
+status line. The OSD is a 40 px tooltip near the pointer, read out of the corner of the eye
+by someone who is talking and looking somewhere else; the background is the only part of it
+large enough to register that way. So an alerting line now fills the whole client rect with
+`cfg.OSD_BG_ALERT` and draws `cfg.OSD_FG_ON_ALERT` on it — one brush more (`_alert_brush`,
+built once and destroyed in `WM_DESTROY`, because `_on_paint` runs on the keyboard hook's
+own thread ten times a second and a per-tick GDI object is both a cost and a leak waiting
+to happen), and `alert` resolved in `_on_paint` *before* the `FillRect` that has to know
+it. `OSD_FG_ERROR` is deleted rather than kept: it is unreadable on the new background, so
+leaving it in the file would only invite a future line to use it. Verified by four
+integration tests that read the window's own **corner** pixels — the one region no glyph,
+bar or reserved column can reach.
+
+**And the case that cost the minutes never went near that warning.** The log for
+2026-08-29 23:31:48–23:32:02 shows three takes in a row where VAD removed 100% of the
+audio: the microphone was live enough to clear `MIN_RMS` (rms 0.0029 against 0.0002 on the
+one raw capture that survived the ring, in bursts, 53% of its 100 ms windows at exactly
+0.0), so `SilenceTracker` — which needs five *continuous* seconds under the threshold —
+never started a run, and `_finish`'s end-of-recording check passed too. The honest fix is
+not to make either of those smarter: BACKLOG item 12 is explicit that this must stay a
+level check and never become a speech detector, because "quiet speech" and "dead mic" are
+only told apart at that threshold. It is to make the *result* loud. `App._transcribe`'s
+empty-transcript branch was a grey 1.8 s "Silence — nothing recognised"; it is now a red
+banner naming the microphone and the seconds just thrown away, up for
+`cfg.NOTHING_HEARD_MS` (9 s, against 1.2–1.8 s for an ordinary line and 5 s for "No audio
+captured"). What is still not solved, deliberately: a device delivering bursts of quiet
+noise produces no *live* warning at all, only this after-the-fact one — one wasted
+utterance instead of several.
+
+### A dead input is not always a silent one — the second tracker, and the sweep behind it (2026-08-31)
+The paragraph above ends "what is still not solved, deliberately", and the next morning
+produced the input that made solving it necessary: `logs/raw_captures/ptt_20260831_100154_1.raw.wav`,
+12.6 s dictated into a Bluetooth speaker's microphone endpoint that was delivering a **flat
+59 Hz mains floor** — rms 0.004, peak 0.044, nine times as much spectral energy below
+300 Hz as in the whole speech band — and no voice at all. rms 0.004 is **20× `MIN_RMS`**, so
+`SilenceTracker`'s run was cleared on every tick; its longest continuous sub-threshold
+stretch was 1.0 s against the 5.0 s the warning needs. Twelve seconds, no warning, and the
+red banner from the day before only afterwards.
+
+**The negative result is the load-bearing one.** Four sliding-window rules — loudest
+window, max-to-min spread, 90/10 spread, peak-over-median — were backtested against all 248
+archived dictations plus one real and seven synthetic dead inputs, and **every one of them
+put a real dictation on the wrong side of the real dead capture**. They fail for one
+reason: during a pause in a real dictation the input *is* just the noise floor, so five
+seconds of it carry no information at all. Do not re-propose a sliding-window level rule
+for this; the measurement is in BACKLOG item 12 with the table.
+
+**What separates is a different question, asked latching rather than sliding**: has this
+input, *at any point since the recording began*, been as loud as a microphone with somebody
+talking into it? A pause proves nothing, but the speech before it already did. On the same
+corpus the gap is real and empty — the quietest archived dictation long enough to warn at
+all peaks at **−28.3 dBFS**, the dead capture peaks at **−43.1 dBFS** — and
+`cfg.MIN_SPEECH_RMS = 0.01` (−40 dBFS, 50× `MIN_RMS`) sits 11.7 dB below the first and
+3.1 dB above the second, with **1 of 249** recordings showing a spurious warning (9.9 s,
+self-cleared, and from the same evening as a demonstrably half-dead microphone). The
+false-positive count is flat from −44 to −34 dBFS, so the threshold sits at the end of that
+plateau which keeps headroom on the side with 249 samples rather than the side with one.
+The mp3 round-trip the corpus is built from shifts the metric by −0.40 dB, checked against
+the one recording that exists in both forms.
+
+**`recorder.QuietInputTracker` is a sibling of `SilenceTracker`, not a replacement, and
+`App._rec_frame` ORs them** — both updated every tick, never short-circuited, since each
+verdict is a function of every sample it has been shown. Neither subsumes the other: an
+input that **dies halfway through** an utterance has already cleared the latch, and only
+the sliding below-`MIN_RMS` rule can still see it; an input that was never carrying the
+speaker never trips that rule at all. The log line names which one fired, because they say
+different things about the device. Everything item 12 fixed in 2026-08-24 still holds — it
+reports, it never cancels, and `_finish`'s `MIN_RMS` check stays authoritative. That
+constraint is what makes a threshold this close to speech affordable at all: being wrong
+costs a banner that clears itself, never a dictation.
 
 
 ### Archiving: two files per utterance, and the settings travel with the result
@@ -1092,18 +1450,15 @@ still a general, tested pure helper), and the column is renamed "Capture", with 
 text line above the runs table spelling out the distinction.
 
 **A new detached `ptt review` process was spawned on every tray click, no check for one
-already running.** `App._open_review()` now tracks the `subprocess.Popen` it last spawned
-(`self._review_proc`); a second click while it is still alive (`poll() is None`) finds the
-existing window by its fixed viewport title (`review.WINDOW_TITLE`, imported by app.py
-rather than duplicated as a literal) and brings it forward with `ShowWindow(SW_RESTORE)` +
-`SetForegroundWindow` (both already bound in `winapi.py`) instead of spawning a duplicate.
-Falls through to spawning fresh if the window can't be found (closed but the process
-hasn't exited, or Windows' foreground-lock rules silently block
-`SetForegroundWindow` — a known Windows limitation, not something to chase further from
-here). This is also most of what read as "pressing Run twice reloads the model": the two
-"clicks" were almost certainly in two different process lifetimes (window closed and
-reopened between them), not two clicks in one session — within one session `self._engine`
-was already being reused correctly.
+already running.** Fixed here by tracking the `subprocess.Popen` and bringing the existing
+window forward by title; **superseded on 2026-08-28**, when the window stopped closing at
+all and `App._reach_review` began asking the review process itself over
+`reviewipc.send_command` — the title lookup and `App._foreground_review_window` are gone
+(see "F2 shows the review window" above). What the diagnosis found still stands and is why
+that change was worth making: this was most of what read as "pressing Run twice reloads
+the model". The two "clicks" were almost certainly in two different process lifetimes
+(window closed and reopened between them), not two clicks in one session — within one
+session `self._engine` was already being reused correctly.
 
 **Review can now borrow the main app's *already-loaded* model instead of loading a second
 copy of large-v3 into VRAM, per the owner's explicit choice** (offered the cheaper
@@ -1177,7 +1532,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 622 tests, ~20 s
+uv run pytest                        # 813 tests, ~24 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone
@@ -1279,6 +1634,17 @@ on live speech.
   the three fixes, and note its consequence for the settings work: this is the second
   provably per-machine value after the microphone, so `LEAD_MS` belongs in the settings file
   rather than in `config.py`.
+- **The two shell-launched paths still flash a console for a moment.** `--hide-console`
+  hides the window as early as Python can reach — in `cli._run`, before `app` is imported
+  — so the autostart entry and `StartPushToTalk.cmd` show it for roughly the interpreter's
+  own startup rather than for the life of the app. A console *object* also stays attached
+  to the process afterwards (hidden, and kept alive by the trampoline parent, which is why
+  `FreeConsole` is not the tool — see the stray-console decision above). Removing the flash
+  entirely needs a genuinely GUI-subsystem launcher in the venv, which uv does not
+  currently produce: its `pythonw.exe` is the console trampoline, and a copied base
+  `pythonw.exe` cannot resolve `python313.dll` from `.venv\Scripts` (verified: exit 127,
+  "cannot open shared object file"). `ptt start` and the review window have no flash at
+  all, because they can pass `CREATE_NO_WINDOW` themselves.
 - **`F1` is swallowed globally**, so VS Code's "Go to Next Problem"/"Trigger Parameter
   Hints" and any app's own F1-as-Help stop working while it runs — the same tradeoff `F8`
   was before the 2026-08-20 change, moved rather than removed. Change `HOTKEY_REC` if that
@@ -1302,10 +1668,12 @@ on live speech.
 - **Not every device can be metered.** A Bluetooth headset on this machine fails to open
   under WDM-KS (`WdmSyncIoctl ... GLE 0x48F`) with COM initialised and everything else
   right; the chooser reports it in the window rather than pretending it is silent.
-- **F2's selection capture only recognises plain text.** If the foreground app answers
-  Ctrl+C with something other than `CF_UNICODETEXT` (an image, a rich-only format), it is
-  indistinguishable from "nothing was selected" — the rating still gets recorded, only the
-  correction is skipped. Not fixed; see the F1/F2 decision above.
+- **The review window's process survives a crash of PushToTalk.** It is ended by
+  `App._stop_review_process` on a clean quit; if the app is killed instead, the hidden
+  window stays behind with nothing left to raise it (its own F2 lives in the app that
+  died). It answers `ptt review` from a console, which raises it, and Task Manager ends
+  it. Deliberately not solved with a watchdog: the failure needs the app to die
+  abnormally *and* the review window to have been opened at least once.
 - Short acronyms in fast speech remain unreliable; extend `HOTWORDS` from `dataset/`
   misses.
 

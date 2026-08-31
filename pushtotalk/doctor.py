@@ -63,6 +63,9 @@ class Report:
 
 # ------------------------------------------------------------------ 1. layout
 def check_environment(report: Report, root: Path) -> None:
+    from .version import describe
+
+    report.ok(f"build {describe().line()}")
     report.ok(f"python {sys.version.split()[0]} at {sys.executable}")
     report.ok(f"project root {root}")
     # Both are project constraints, not preferences: a space breaks the quoting of the

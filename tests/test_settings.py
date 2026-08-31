@@ -462,13 +462,38 @@ def test_hotkey_rec_defaults_to_config(settings_file) -> None:
     assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
 
 
-def test_hotkey_mark_defaults_to_config(settings_file) -> None:
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+def test_hotkey_review_defaults_to_config(settings_file) -> None:
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
+
+
+def test_the_retired_hotkey_mark_key_is_still_honoured(settings_file) -> None:
+    """`hotkey_review` was `hotkey_mark` between 2026-08-20 and 2026-08-28. A file
+    written in that window must not go silently unread -- see _LEGACY_HOTKEY_KEYS."""
+    settings_file.write_text(json.dumps({"hotkey_mark": "Ctrl+Alt+K"}), encoding="utf-8")
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+
+
+def test_the_new_hotkey_key_wins_over_the_retired_one(settings_file) -> None:
+    settings_file.write_text(
+        json.dumps({"hotkey_mark": "Ctrl+Alt+K", "hotkey_review": "Ctrl+Alt+L"}),
+        encoding="utf-8")
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+L", settings.SETTINGS_SOURCE)
+
+
+def test_the_retired_key_is_never_written_back(settings_file) -> None:
+    """Read-only compatibility: the first save in the chooser retires it rather than
+    keeping two keys for one setting in step."""
+    settings_file.write_text(json.dumps({"hotkey_mark": "Ctrl+Alt+K"}), encoding="utf-8")
+    assert settings.set_hotkeys(hotkey_review="Ctrl+Alt+L")
+    saved = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert saved["hotkey_review"] == "Ctrl+Alt+L"
+    assert saved["hotkey_mark"] == "Ctrl+Alt+K"  # left alone, but no longer consulted
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+L", settings.SETTINGS_SOURCE)
 
 
 def test_hotkey_override_wins(settings_file) -> None:
-    assert settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
-    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.set_hotkeys(hotkey_review="Ctrl+Alt+K")
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_an_unparseable_hotkey_in_the_file_is_ignored(settings_file) -> None:
@@ -476,15 +501,15 @@ def test_an_unparseable_hotkey_in_the_file_is_ignored(settings_file) -> None:
     not raised, since the file only ever held a preference."""
     import json
 
-    settings_file.write_text(json.dumps({"hotkey_mark": "NotAKey"}), encoding="utf-8")
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    settings_file.write_text(json.dumps({"hotkey_review": "NotAKey"}), encoding="utf-8")
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_a_blank_hotkey_in_the_file_is_ignored(settings_file) -> None:
     import json
 
-    settings_file.write_text(json.dumps({"hotkey_mark": "   "}), encoding="utf-8")
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    settings_file.write_text(json.dumps({"hotkey_review": "   "}), encoding="utf-8")
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_set_hotkeys_rejects_an_unparseable_chord(settings_file) -> None:
@@ -498,33 +523,33 @@ def test_set_hotkeys_rejects_an_unknown_key(settings_file) -> None:
 
 
 def test_set_hotkeys_saves_several_keys_in_one_write(settings_file) -> None:
-    assert settings.set_hotkeys(hotkey_rec="F3", hotkey_mark="Ctrl+Alt+K")
+    assert settings.set_hotkeys(hotkey_rec="F3", hotkey_review="Ctrl+Alt+K")
     assert settings.effective_hotkey_rec() == ("F3", settings.SETTINGS_SOURCE)
-    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
 
 
 def test_same_key_different_modifiers_is_accepted(settings_file) -> None:
     """F1 and Ctrl+Alt+F1 legitimately coexist -- a chord on the same key as HOTKEY_REC
     intentionally wins over dictation when its modifiers are held (see config.py's
     comment on HOTKEY_REC)."""
-    assert settings.set_hotkeys(hotkey_rec="F1", hotkey_mark="Ctrl+Alt+F1")
+    assert settings.set_hotkeys(hotkey_rec="F1", hotkey_review="Ctrl+Alt+F1")
     assert settings.effective_hotkey_rec() == ("F1", settings.SETTINGS_SOURCE)
-    assert settings.effective_hotkey_mark() == ("Ctrl+Alt+F1", settings.SETTINGS_SOURCE)
+    assert settings.effective_hotkey_review() == ("Ctrl+Alt+F1", settings.SETTINGS_SOURCE)
 
 
 def test_a_real_duplicate_chord_across_two_keys_is_rejected(settings_file) -> None:
     """Compared as parsed Chord objects, not raw strings -- "Ctrl+Alt+M" and
     "Alt+Ctrl+M" collide even though the spec text differs."""
     with pytest.raises(ValueError):
-        settings.set_hotkeys(hotkey_rec="Ctrl+Alt+M", hotkey_mark="Alt+Ctrl+M")
+        settings.set_hotkeys(hotkey_rec="Ctrl+Alt+M", hotkey_review="Alt+Ctrl+M")
 
 
 def test_a_duplicate_against_an_unchanged_default_is_also_rejected(settings_file) -> None:
     """The check covers both *resulting* effective hotkeys, not just the one being
-    written in this call -- setting hotkey_mark to HOTKEY_REC's own (unchanged) default
+    written in this call -- setting hotkey_review to HOTKEY_REC's own (unchanged) default
     must be caught too."""
     with pytest.raises(ValueError):
-        settings.set_hotkeys(hotkey_mark=cfg.HOTKEY_REC)
+        settings.set_hotkeys(hotkey_review=cfg.HOTKEY_REC)
 
 
 def test_set_hotkeys_with_nothing_changed_is_a_no_op(settings_file) -> None:
@@ -532,16 +557,16 @@ def test_set_hotkeys_with_nothing_changed_is_a_no_op(settings_file) -> None:
 
 
 def test_clear_hotkeys_goes_back_to_config(settings_file) -> None:
-    settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
-    assert settings.clear_hotkeys("hotkey_mark")
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    settings.set_hotkeys(hotkey_review="Ctrl+Alt+K")
+    assert settings.clear_hotkeys("hotkey_review")
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_clear_hotkeys_with_no_keys_clears_both(settings_file) -> None:
-    settings.set_hotkeys(hotkey_rec="F3", hotkey_mark="Ctrl+Alt+K")
+    settings.set_hotkeys(hotkey_rec="F3", hotkey_review="Ctrl+Alt+K")
     assert settings.clear_hotkeys()
     assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)
-    assert settings.effective_hotkey_mark() == (cfg.HOTKEY_MARK, settings.CONFIG_SOURCE)
+    assert settings.effective_hotkey_review() == (cfg.HOTKEY_REVIEW, settings.CONFIG_SOURCE)
 
 
 def test_clear_hotkeys_rejects_an_unknown_key(settings_file) -> None:

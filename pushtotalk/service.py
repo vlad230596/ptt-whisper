@@ -31,11 +31,42 @@ RUN_VALUE = "PushToTalk"
 DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
 
+# ------------------------------------------------------ why not DETACHED_PROCESS
+# Every background launch here used to pass `DETACHED_PROCESS | CREATE_NO_WINDOW`, and
+# that combination is what put a console window on screen for the whole life of the app.
+# Measured on this machine, spawning the venv's pythonw.exe four ways and counting new
+# `ConsoleWindowClass` windows:
+#
+#     DETACHED_PROCESS | CREATE_NO_WINDOW   -> a visible console, titled with the
+#                                              interpreter's path, for as long as it runs
+#     CREATE_NO_WINDOW                      -> none
+#
+# The reason is `pythonw()` below: uv's venv `pythonw.exe` is a *console-subsystem*
+# trampoline that re-launches the base interpreter as a child -- and it launches base
+# `python.exe`, not base `pythonw.exe`. Creation flags are not inherited, so that
+# grandchild is a console program started with default flags. `DETACHED_PROCESS` leaves
+# the trampoline with no console at all, so Windows allocates the grandchild a brand new
+# one, with a window. `CREATE_NO_WINDOW` instead gives the trampoline a console that has
+# no window, the grandchild inherits *that*, and nothing is ever shown.
+#
+# `CREATE_NO_WINDOW` alone is as detached as `DETACHED_PROCESS` was for the purpose it
+# was there for: the child gets its own console rather than the parent's, so closing the
+# console `ptt start` was typed into does not send it a control event.
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def pythonw() -> Path:
-    """The windowed interpreter of the environment we are running in."""
+    """The windowed interpreter of the environment we are running in.
+
+    "Windowed" is the intent, not a guarantee. Under uv this path is a trampoline
+    compiled for the *console* subsystem which re-execs the base `python.exe` -- verified
+    here by reading the PE subsystem byte (3, not 2) and by watching the process tree:
+    `.venv/Scripts/pythonw.exe` -> the base interpreter under `uv/python/cpython-3.13-...`,
+    and the *console* `python.exe` at that, not its pythonw sibling.
+    So a caller must not assume launching this shows nothing; see the flag note above,
+    and `cli`'s `--hide-console` for the launches that cannot pass creation flags at all.
+    """
     candidate = Path(sys.prefix) / "Scripts" / "pythonw.exe"
     if candidate.is_file():
         return candidate
@@ -46,7 +77,13 @@ def pythonw() -> Path:
 
 
 def autostart_command() -> str:
-    return f'"{pythonw()}" -m pushtotalk run'
+    """What the Run key and the logon task are pointed at.
+
+    `--hide-console` is not decoration: neither mechanism can pass creation flags, so the
+    trampoline described in `pythonw()` gets a real console window from the shell. The
+    flag is the app hiding its own -- see `cli._hide_own_console`.
+    """
+    return f'"{pythonw()}" -m pushtotalk run --hide-console'
 
 
 # ------------------------------------------------------------------ discovery
@@ -63,6 +100,24 @@ def pid_of(hwnd: int) -> int:
 
 def is_running() -> bool:
     return find_instance() != 0
+
+
+def instance_build(hwnd: int | None = None) -> str:
+    """The build string the running instance published, or "" if it did not.
+
+    The instance writes it into its hidden tray window's text at startup (see
+    `tray.Tray`), so this is the build that is *actually running* -- which is not
+    necessarily the build in this checkout, and telling those two apart is the entire
+    reason the question gets asked. An instance started before this existed has the class
+    name there instead, which is what the `CLASS_NAME` comparison filters out.
+    """
+    hwnd = find_instance() if hwnd is None else hwnd
+    if not hwnd:
+        return ""
+    buffer = ctypes.create_unicode_buffer(256)
+    W.GetWindowTextW(hwnd, buffer, len(buffer))
+    text = buffer.value.strip()
+    return "" if text == CLASS_NAME else text
 
 
 _ELEVATED_ADVICE = ("it runs at a higher integrity level (started elevated); use an "
@@ -96,7 +151,7 @@ def start(timeout: float = 20.0) -> tuple[bool, str]:
     subprocess.Popen(
         [str(interpreter), "-m", "pushtotalk", "run"],
         cwd=str(PROJECT_ROOT),
-        creationflags=DETACHED_PROCESS | CREATE_NO_WINDOW,
+        creationflags=CREATE_NO_WINDOW,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,
     )
@@ -152,12 +207,39 @@ def restart() -> tuple[bool, str]:
     return start()
 
 
+def instance_started(hwnd: int | None = None) -> float | None:
+    """When the running instance's process was created, as a POSIX timestamp.
+
+    Asked of Windows (`GetProcessTimes`) rather than of anything the instance publishes,
+    so it is right for an instance started by a build that predates all of this -- which
+    is precisely the instance whose age is worth knowing. `None` when nothing is running
+    or the process refuses to be opened.
+    """
+    hwnd = find_instance() if hwnd is None else hwnd
+    if not hwnd:
+        return None
+    return W.process_start_time(pid_of(hwnd))
+
+
 def status() -> str:
+    from .version import describe, format_age
+
     hwnd = find_instance()
-    lines = []
+    lines = [f"this checkout: {describe().line()}"]
     if hwnd:
         pid = pid_of(hwnd)
         lines.append(f"running: yes (pid {pid})")
+        published = instance_build(hwnd)
+        lines.append("running build: "
+                     + (published or "unknown -- started by an older build"))
+        # The question this whole block exists for: five minutes ago, or three hours?
+        # The commit date cannot answer it -- it is the same across every restart of the
+        # same commit -- so it is not on this line at all.
+        started = instance_started(hwnd)
+        if started is not None:
+            when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started))
+            lines.append(f"started: {when} -- running "
+                         f"{format_age(time.time() - started)}")
         ok, why = reachable(pid)
         lines.append(f"controllable from here: {'yes' if ok else 'no -- ' + why}")
     else:

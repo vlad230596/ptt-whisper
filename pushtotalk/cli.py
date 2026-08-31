@@ -13,14 +13,68 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__
-
 # The parser needs this at build time, and model.py imports nothing heavier than pathlib
 # at module level -- huggingface_hub is pulled in inside the download call itself.
 from .model import DEFAULT_REPO as _DEFAULT_MODEL_REPO
 
 
-def _run(_args: argparse.Namespace) -> int:
+class _VersionAction(argparse.Action):
+    """`--version`, resolved when asked for rather than when the parser is built.
+
+    argparse's stock `action="version"` wants the string up front, and this one costs a
+    `git describe` -- which every `ptt stop` and `ptt status` would then pay for nothing.
+    Same reason `app` is imported inside `_run`.
+    """
+
+    def __init__(self, option_strings, dest, **kwargs):
+        kwargs.pop("nargs", None)
+        super().__init__(option_strings, dest, nargs=0, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        from .version import describe
+
+        print(describe().line())
+        parser.exit()
+
+
+def _hide_own_console() -> bool:
+    """Hide the console window Windows gave this process against its will.
+
+    Wanted by exactly the two launches that cannot pass `CREATE_NO_WINDOW` themselves --
+    the autostart Run key / logon task (`service.autostart_command`) and
+    `StartPushToTalk.cmd` -- because what the shell starts for them is the console-
+    subsystem trampoline described in `service.pythonw`, and a console window then stays
+    on screen for the life of the app.
+
+    Hiding, not `FreeConsole`. Measured: freeing it leaves the window standing, because
+    the trampoline parent is still attached to the same console (`GetConsoleProcessList`
+    reports two processes) and a console outlives any one of them detaching. Hiding the
+    window works on the first try and cannot fail into a dead app.
+
+    Opt-in via a flag rather than guessed at. The obvious heuristics do not survive
+    contact: stdout `isatty()` is *true* in the bad case, because the trampoline re-execs
+    the real interpreter with the new console's handles and the parent's `DEVNULL`
+    redirection is lost with it, and the attached-process count is 2 both here and for an
+    honest `ptt run` typed into cmd. A flag says which launch this is; nothing has to
+    infer it.
+
+    Returns whether a window was actually hidden, so `run --hide-console` in a real
+    console (where there is nothing to hide) is a no-op rather than a surprise.
+    """
+    from . import winapi as W
+
+    hwnd = W.GetConsoleWindow()
+    if not hwnd:
+        return False
+    return bool(W.ShowWindow(hwnd, W.SW_HIDE))
+
+
+def _run(args: argparse.Namespace) -> int:
+    # Before `app` is imported: the flash lasts until this line, and importing the audio
+    # and CUDA machinery first would stretch it by seconds.
+    if getattr(args, "hide_console", False):
+        _hide_own_console()
+
     from .app import main
 
     return main()
@@ -176,12 +230,20 @@ def _mic(args: argparse.Namespace) -> int:
 
 def _review(_args: argparse.Namespace) -> int:
     """The dataset review window, standalone: no model, no CUDA up front -- review.py
-    only constructs an Engine when "Re-run" is actually clicked."""
+    only constructs an Engine when "Run" is actually clicked.
+
+    Does not return when the window is closed: closing hides it and the process stays
+    alive so the next F2 shows a window that is already built (see review.py). If another
+    review process is already running, that one is raised and this returns instead.
+    """
     from . import review
 
     if not review.open_window():
-        print("a review window is already open")
-        return 1
+        # Not a failure: an already-running review process was raised instead of a second
+        # window being built (review.open_window's own handover), which is what was
+        # wanted anyway.
+        print("a review window is already open -- raised it")
+        return 0
     return 0
 
 
@@ -269,12 +331,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Push-to-talk dictation. Hold F1, speak, release.",
         epilog="With no command, `run` is assumed.",
     )
-    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--version", action=_VersionAction,
+                        help="print the build and exit")
     sub = parser.add_subparsers(dest="command")
 
-    sub.add_parser("run", help="run in the foreground (logs to the console)").set_defaults(
-        handler=_run
-    )
+    run = sub.add_parser("run", help="run in the foreground (logs to the console)")
+    run.add_argument("--hide-console", action="store_true",
+                     help="hide the console window this process was given -- for the "
+                          "autostart entry and StartPushToTalk.cmd, which cannot ask "
+                          "for a windowless launch themselves")
+    run.set_defaults(handler=_run)
     sub.add_parser("start", help="launch the background instance").set_defaults(
         handler=_start
     )

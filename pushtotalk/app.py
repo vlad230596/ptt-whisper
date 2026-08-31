@@ -29,21 +29,23 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from . import archive, asr, config as cfg, media, micui, paste, rating, recorder, review
+from . import archive, asr, config as cfg, media, micui, paste, recorder
 from . import reviewipc, service, settings, text
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
 from .osd import LiveFrame, StatusWindow
 from .tray import MenuItem, Tray
+from .version import describe, format_age
 
 log = logging.getLogger("pushtotalk")
 
 _MUTEX_NAME = "Local\\PushToTalk.SingleInstance"
 _ACTION_MIC_UI = "mic_ui"
 _ACTION_QUIT = "quit"
+# Show the review window (the tray item), and F2's show-or-hide version of the same --
+# see App._open_review/_toggle_review.
 _ACTION_REVIEW = "review"
-_ACTION_MARK = "mark"
-_ACTION_RATING_RESULT = "rating_result"
+_ACTION_REVIEW_TOGGLE = "review_toggle"
 # The review window asking, over reviewipc.py's loopback socket, to decode through this
 # process's already-loaded model -- see App._handle_review_decode/_run_review_decode.
 _ACTION_REVIEW_DECODE = "review_decode"
@@ -266,36 +268,25 @@ class App:
         # hook, so a settings.json change only takes effect on the next restart. Settings/
         # Review/Quit have no chord at all any more -- tray-click only, see run().
         self._hotkey_rec, _ = settings.effective_hotkey_rec()
-        self._hotkey_mark, _ = settings.effective_hotkey_mark()
+        self._hotkey_review, _ = settings.effective_hotkey_review()
         self._recorder = recorder.Recorder(self._mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER)
         self._media = media.MediaController(cfg.PAUSE_MEDIA_APPS)
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
         self._main_thread_id = 0
         self._osd: StatusWindow | None = None
         self._tray: Tray | None = None
-        self._rating: rating.RatingPopup | None = None
-        # The last utterance this process archived -- what F2 rates/corrects. Set at the
-        # end of _transcribe() right after archive.store() succeeds: cheaper and more
-        # reliable than re-globbing dataset/ for the newest file, and correct even if
-        # `ptt review` has been used in between. None until the first dictation this run.
-        self._last_entry: archive.Entry | None = None
-        # Handed from the rating popup's click callback (which runs on the same thread as
-        # the keyboard hook, see rating.py) to the worker via _ACTION_RATING_RESULT --
-        # writing the rating/correction is real file I/O, and this file's own rule is that
-        # slow work stays off the hook's thread, so the click handler only ever queues it.
-        self._pending_rating: tuple[archive.Entry, str | None, str] | None = None
-        # The `ptt review` process this App itself spawned, so a second "Review dataset"
-        # click while it is still running can bring the existing window forward instead
-        # of spawning a duplicate -- see _open_review. Only tracks what this App started;
-        # a `ptt review` run by hand from a console is a different process this has no
-        # handle to, same looseness claim_single_instance() already accepts for the main
-        # app.
+        # The `ptt review` process this App spawned, kept so it can be ended when this
+        # one quits: the review window now outlives being closed (it hides instead), so
+        # nothing else would ever stop it. Only tracks what this App started -- a
+        # `ptt review` run by hand from a console is a different process this has no
+        # handle to, the same looseness claim_single_instance() already accepts for the
+        # main app, and one that answers the same show/hide commands anyway.
         self._review_proc: subprocess.Popen | None = None
         # The review-IPC server (reviewipc.py), started in run() once the model is
         # loaded -- None if binding failed, which is non-fatal, live dictation must not
         # depend on it. Handed from the accept thread to the worker thread via
         # _pending_review_decode, the same stash-then-queue-a-marker pattern
-        # _pending_rating already uses below.
+        # _pending_review_decode already uses below.
         self._review_ipc: reviewipc.Server | None = None
         self._pending_review_decode: tuple | None = None
 
@@ -307,11 +298,23 @@ class App:
         # the middle of it can be rejected at the door instead of queued.
         self._busy = threading.Event()
         self._rec_started = 0.0
+        # Wall clock, not monotonic: the tray line prints "since 01:01" as well as the
+        # elapsed time. Named apart from `_ProgressTicker._started` and
+        # `_TrayTicker._started`, which are per-recording and monotonic.
+        self._app_started = time.time()
         # The live REC line's state, all of it reset by _start_recording() on the worker
         # thread and then read/written only by _rec_frame() on the OSD's own thread. The
         # two never overlap: live mode does not exist until show_live() at the very end of
         # _start_recording, and the next ordinary show() cancels it (see _show_recording).
+        # Two trackers, two different questions, ORed into one warning -- see their
+        # docstrings and BACKLOG item 12. `_silence` catches an input that goes quiet
+        # (including one that died halfway through an utterance, which `_quiet` cannot
+        # see once real speech has already cleared it); `_quiet` catches an input that
+        # was never carrying the speaker in the first place, which `_silence` cannot see
+        # when its noise floor sits above MIN_RMS.
         self._silence = recorder.SilenceTracker(cfg.MIN_RMS, cfg.SILENCE_WARNING_MS)
+        self._quiet = recorder.QuietInputTracker(cfg.MIN_SPEECH_RMS,
+                                                 cfg.SILENCE_WARNING_MS)
         self._silence_warned = False
         # None until the first real level sample of the current recording: no bar at all
         # rather than an empty one, which reads as a dead microphone (BACKLOG item 13).
@@ -393,15 +396,24 @@ class App:
         # "silent". The *bar* holds; the warning deliberately does not follow the same
         # rule -- see SilenceTracker.update on why a None starts a silence run even
         # though it can never clear one.
-        alert = self._silence.update(rms, now)
+        # Both are updated on every tick, never short-circuited: each one's verdict is
+        # a function of every sample it has been shown, so skipping one because the other
+        # already said "warn" would leave it with a hole in its own history.
+        went_silent = self._silence.update(rms, now)
+        never_loud = self._quiet.update(rms, now)
+        alert = went_silent or never_loud
         if alert and not self._silence_warned:
             # Once per recording, never once per tick: this exists so that a post-mortem
-            # in logs/pushtotalk.log shows the warning was on screen at all.
+            # in logs/pushtotalk.log shows the warning was on screen at all. Which of the
+            # two rules fired is in the line, because they mean different things about
+            # the device -- "it went quiet" against "it was never carrying you".
             self._silence_warned = True
             log.warning(
-                "nothing above rms %s for %.0fs of this recording from %r -- muted, "
-                "unplugged, or the wrong device? Recording continues regardless.",
-                cfg.MIN_RMS, cfg.SILENCE_WARNING_MS / 1000, self._mic,
+                "%s for %.0fs of this recording from %r -- muted, unplugged, or the "
+                "wrong device? Recording continues regardless.",
+                (f"nothing above rms {cfg.MIN_RMS}" if went_silent
+                 else f"nothing has reached rms {cfg.MIN_SPEECH_RMS} (speech level)"),
+                cfg.SILENCE_WARNING_MS / 1000, self._mic,
             )
         return (_REC_LABEL_SILENT if alert else _REC_LABEL,
                 format_elapsed(now - self._rec_started),
@@ -412,6 +424,12 @@ class App:
         if ticker is not None:
             ticker.stop()
 
+    def _build_line(self) -> str:
+        """The tray menu's top line, worked out each time the menu is opened."""
+        clock = time.strftime("%H:%M", time.localtime(self._app_started))
+        return (f"PushToTalk {describe().short()} — running "
+                f"{format_age(time.time() - self._app_started)} (since {clock})")
+
     def _tray_state(self, state: str) -> None:
         if self._tray is not None:
             self._tray.set_status(f"PushToTalk — {state}", active=state == "recording")
@@ -421,19 +439,35 @@ class App:
         W.set_dpi_aware()
         self._main_thread_id = W.GetCurrentThreadId()
         self._osd = StatusWindow()
-        self._rating = rating.RatingPopup()
+        build = describe()
         self._tray = Tray(
             "PushToTalk — starting",
             [
-                # No hotkey suffix any more: Settings/Review/Quit have no chord, tray
-                # click is the only way to reach them -- see config.py's HOTKEYS section.
+                # Which build is in the tray and how long it has been there, readable
+                # without a console. Greyed, so it is a label rather than a menu entry
+                # that does nothing when clicked -- see tray.MenuItem. A callable, not a
+                # string, because the menu is built once and shown for the life of the
+                # app: "running 3h 12m" has to be worked out when the menu opens, and
+                # it is the half of this line that actually answers "is this the
+                # instance I restarted a minute ago?" -- the commit date cannot, being
+                # identical across every restart of the same commit. `ptt status`
+                # answers the same question from a console, off the process creation
+                # time rather than this clock, so it works for older builds too.
+                MenuItem(self._build_line, lambda: None, enabled=False),
+                MenuItem("-", lambda: None),
+                # Settings and Quit have no chord -- tray click is the only way to reach
+                # them, so there is nothing to put in a suffix (see config.py's HOTKEYS
+                # section). Review does have one again since 2026-08-28, and says so: the
+                # menu is where someone looks to find out that F2 is the faster way.
                 MenuItem("Settings", lambda: self._actions.put(_ACTION_MIC_UI)),
-                MenuItem("Review dataset", lambda: self._actions.put(_ACTION_REVIEW)),
+                MenuItem(f"Review dataset ({self._hotkey_review})",
+                         lambda: self._actions.put(_ACTION_REVIEW)),
                 MenuItem("-", lambda: None),
                 MenuItem("Quit", lambda: self._actions.put(_ACTION_QUIT)),
             ],
             idle_icon=cfg.ICON_IDLE,
             active_icon=cfg.ICON_RECORDING,
+            window_text=f"PushToTalk {build.short()}",  # read back by `ptt status`
         )
 
         worker = threading.Thread(target=self._worker, name="worker", daemon=True)
@@ -443,9 +477,10 @@ class App:
 
         listener = HookListener(
             ptt_key=self._hotkey_rec,
-            commands={self._hotkey_mark: _ACTION_MARK},
+            commands={self._hotkey_review: _ACTION_REVIEW_TOGGLE},
             sink=self._enqueue,
         )
+        log.info("%s", build.line())
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
         self._status(f"Loading the model — hold {self._hotkey_rec} to dictate", 2500)
         self._tray_state(f"hold {self._hotkey_rec} to dictate")
@@ -473,8 +508,7 @@ class App:
             self._tray.destroy()
         if self._osd is not None:
             self._osd.destroy()
-        if self._rating is not None:
-            self._rating.destroy()
+        self._stop_review_process()
 
     def _load_model(self) -> None:
         try:
@@ -533,8 +567,7 @@ class App:
             _ACTION_MIC_UI: self._choose_microphone,
             _ACTION_QUIT: self._quit,
             _ACTION_REVIEW: self._open_review,
-            _ACTION_MARK: self._mark_last,
-            _ACTION_RATING_RESULT: self._apply_rating,
+            _ACTION_REVIEW_TOGGLE: self._toggle_review,
             _ACTION_REVIEW_DECODE: self._run_review_decode,
         }
         while True:
@@ -571,6 +604,7 @@ class App:
         # level (the bar would open at the volume of a recording that is already over).
         # Recorder.start() has already reset its own level window.
         self._silence.reset()
+        self._quiet.reset()
         self._silence_warned = False
         self._rec_level = None
         if cfg.PAUSE_MEDIA:
@@ -663,7 +697,20 @@ class App:
         clean = text.clean(segments)
         raw = text.join_segments(segments, drop_hallucinations=False)
         if not clean:
-            self._status("Silence — nothing recognised", 1800)
+            # A red banner, and up for long enough to be read. This is the other half of
+            # BACKLOG item 12 and the one the incident that reopened it actually hit: the
+            # microphone was live enough to clear MIN_RMS (so neither the live "no sound"
+            # warning nor _finish's end-of-recording check said anything) and VAD still
+            # threw away every millisecond of it. Three takes in a row came back here, the
+            # old grey 1.8 s line said "Silence -- nothing recognised", and the owner went
+            # on dictating into it for minutes. The line has to be as loud as the failure
+            # is expensive; the recording length is in it because "34s" is the part that
+            # says how much was just thrown away.
+            self._status(
+                f"Nothing heard in {elapsed_ms / 1000:.0f}s from {self._mic} — no speech "
+                "recognised. Check the microphone (tray menu -> Settings).",
+                cfg.NOTHING_HEARD_MS, error=True,
+            )
             return
 
         if cfg.KEEP_AUDIO:
@@ -677,9 +724,6 @@ class App:
             archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE, clean, raw,
                           duration_s=elapsed_ms / 1000, asr_ms=asr_ms,
                           asr_settings=self._engine.effective_options())
-            # None if store() failed partway (it never raises) -- F2 then reports
-            # "nothing to rate yet" instead of rating a file that does not exist.
-            self._last_entry = archive.entry_for(data_dir, stem)
 
         stats = (f"{len(clean)} chars | rec {elapsed_ms / 1000:.1f}s "
                  f"| asr {asr_ms / 1000:.1f}s")
@@ -747,9 +791,38 @@ class App:
         W.PostThreadMessageW(self._main_thread_id, W.WM_QUIT, 0, 0)
 
     # ------------------------------------------------------------------ dataset review
-    def _open_review(self) -> None:
-        """Launch `ptt review` as its own detached process, or bring an already-open one
-        forward instead of spawning a second.
+    def _reach_review(self, command: str) -> None:
+        """Send `command` ("show" or "toggle") to the review process, starting one if
+        there is none.
+
+        The review window is built once and then hidden rather than closed (see
+        review.py), so the common case here is a loopback message to a process that is
+        already up: the window appears immediately instead of paying a second for a fresh
+        process, its Dear PyGui context, the archive scan and the font. A refused
+        connection is not an error -- it is how this learns that there is no review
+        process yet.
+
+        `send_command` is called from the worker thread and blocks for at most
+        REVIEW_UI_TIMEOUT_SEC, which is deliberately short: nothing behind it decodes
+        anything, it only queues a flag for that process's render loop, so a slow answer
+        means it is wedged and spawning a fresh one is the better move.
+        """
+        response = reviewipc.send_command(
+            command, host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
+            timeout=cfg.REVIEW_UI_TIMEOUT_SEC)
+        if response is not None and response.get("ok"):
+            return
+        if self._review_proc is not None and self._review_proc.poll() is None:
+            # It is starting up (or wedged): its command server is not listening yet.
+            # Spawning a second one would leave two processes and one reachable window,
+            # so this waits for the next key press instead.
+            log.info("the review process is running but not answering yet; not spawning "
+                     "a second")
+            return
+        self._spawn_review()
+
+    def _spawn_review(self) -> None:
+        """Launch `ptt review` as its own detached process, which shows its own window.
 
         Not in-process: Dear PyGui allows exactly one live context per process (see
         micui.py's own docstring), and the settings window's chooser may already have one
@@ -757,51 +830,47 @@ class App:
         module-level "already open" lock scoped to *that* process -- running it here would
         risk two live DPG contexts at once, which has never been exercised and is not
         something to find out about live. So this reuses exactly the way service.start()
-        launches the main app: `service.pythonw()` for the windowed interpreter, detached
-        and with no console, `-m pushtotalk review` so it goes through the same CLI
-        argparse entry a console would use.
+        launches the main app: `service.pythonw()` for the windowed interpreter, with
+        `CREATE_NO_WINDOW` and no `DETACHED_PROCESS` -- see the flag note at the top of
+        service.py for why that pair is not interchangeable, and why this window used to
+        drag a console window on screen with it -- and `-m pushtotalk review` so it goes
+        through the same CLI argparse entry a console would use.
 
-        `self._review_proc` is what this App itself last spawned. A second click while
-        it is still alive (`poll() is None`) does not spawn a duplicate process -- and,
-        as a direct consequence, does not discard the `asr.Engine` that process may
-        already have loaded either, which is what repeated "Review dataset" clicks used
-        to look like: a full model reload every time the window was reopened.
+        Lazily, on the first F2 or tray click of this run: a machine that never opens the
+        review window never pays for the process. Every later open is the message in
+        `_reach_review` instead.
         """
-        if self._review_proc is not None and self._review_proc.poll() is None:
-            if self._foreground_review_window():
-                return
-            # The process is alive but its window is gone (still shutting down) or
-            # Windows' foreground-lock rules silently blocked SetForegroundWindow --
-            # fall through and spawn a fresh one rather than doing nothing at all.
         try:
             self._review_proc = subprocess.Popen(
                 [str(service.pythonw()), "-m", "pushtotalk", "review"],
                 cwd=str(service.PROJECT_ROOT),
-                creationflags=service.DETACHED_PROCESS | service.CREATE_NO_WINDOW,
+                creationflags=service.CREATE_NO_WINDOW,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, close_fds=True,
             )
+            log.info("review window: spawned pid %d", self._review_proc.pid)
         except Exception as exc:
             log.exception("could not launch the review window")
             self._status(f"Could not open the review window: {exc}", 5000, error=True)
 
-    @staticmethod
-    def _foreground_review_window() -> bool:
-        """Find the review window by its fixed viewport title and bring it forward.
+    def _stop_review_process(self) -> None:
+        """End the review process this App spawned, on the way out.
 
-        True only means a window was found -- Windows' foreground-lock rules can still
-        silently refuse to let a background process steal focus, and there is no
-        reliable way from here to tell that apart from success, so the caller does not
-        try to; a still-hidden window after this returns True is a known Windows
-        limitation, not a bug to chase further.
+        It hides rather than closes, so nothing else would ever stop it and it would
+        outlive the app that started it -- with a global hotkey that no longer reaches
+        anything. `terminate()` rather than a graceful command: there is no unsaved state
+        in that window (every correction, rating and decode is written when it is made),
+        and shutdown must not block on a process that may be mid-decode.
         """
-        hwnd = W.FindWindowW(None, review.WINDOW_TITLE)
-        if not hwnd:
-            return False
-        if W.IsIconic(hwnd):
-            W.ShowWindow(hwnd, W.SW_RESTORE)
-        W.SetForegroundWindow(hwnd)
-        return True
+        proc = self._review_proc
+        self._review_proc = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=cfg.REVIEW_UI_TIMEOUT_SEC)
+        except Exception:  # noqa: BLE001 -- shutdown must not fail over this
+            log.warning("the review process did not stop cleanly", exc_info=True)
 
     def _handle_review_decode(self, audio, overrides: dict) -> dict:
         """Called from the review-IPC accept thread (reviewipc.py) when the review
@@ -845,85 +914,23 @@ class App:
         finally:
             done.set()
 
-    # ------------------------------------------------------------------ rating (F2)
-    def _mark_last(self) -> None:
-        """The F2 flow: capture whatever is selected in the foreground app, if anything,
-        then show the rating popup for the last dictation this process archived.
+    # ------------------------------------------------------------------ F2
+    def _toggle_review(self) -> None:
+        """F2. Show the review window, or hide it if it is already in front.
 
-        Runs on the worker thread, like every other action -- the synthetic Ctrl+C and
-        the delay that follows it are exactly the kind of thing that would blow the
-        keyboard hook's 300 ms budget if it ran on the hook callback instead.
+        The decision is the review process's, not this one's: it is the only process that
+        can see whether its window is the foreground window at the moment the key was
+        pressed, and asking over the wire and then deciding here would be two round trips
+        and a race. If nothing answers, there is no review process yet and one is spawned
+        -- which shows its window on its own.
         """
-        if self._last_entry is None:
-            self._status("Nothing to rate yet", 1500)
-            return
-        entry = self._last_entry
-        captured = self._capture_selection()
-        if self._rating is None:
-            log.warning("F2 pressed before the rating popup was created")
-            return
-        self._rating.show(lambda token: self._on_rating_clicked(entry, captured, token))
+        self._reach_review("toggle")
 
-    def _capture_selection(self) -> str | None:
-        """Whatever was selected in the foreground app, or None if nothing was.
+    def _open_review(self) -> None:
+        """The tray's "Review dataset". Same path as F2 except that it never hides: a
+        deliberate click on a menu item is a request to see the window."""
+        self._reach_review("show")
 
-        A synthetic Ctrl+C, detected through the clipboard sequence number rather than by
-        assuming the target answered it: most applications leave the clipboard completely
-        alone when Ctrl+C fires with no selection, so "the sequence number did not move"
-        is the signal that there was nothing to capture. The clipboard is restored to
-        whatever it held before, unconditionally -- this is a peek, not a paste, so
-        whatever the user actually had copied must still be there afterwards, unlike the
-        main dictation path, which deliberately never restores (see paste.py).
-        """
-        try:
-            saved = paste.snapshot()
-        except paste.ClipboardBusy:
-            log.warning("clipboard busy; cannot capture a selection for F2")
-            return None
-        before = W.GetClipboardSequenceNumber()
-        try:
-            paste.send_ctrl_c()
-        except OSError:
-            log.exception("could not send the synthetic Ctrl+C for F2")
-            paste.restore(saved)
-            return None
-        time.sleep(cfg.MARK_COPY_DELAY_MS / 1000)
-        captured = None
-        if W.GetClipboardSequenceNumber() != before:
-            captured = paste.read_clipboard_text()
-        paste.restore(saved)
-        return captured
-
-    def _on_rating_clicked(
-        self, entry: archive.Entry, captured: str | None, token: str,
-    ) -> None:
-        """The rating popup's click callback -- runs on the popup's own thread (the
-        hook's, see rating.py), so this only ever queues the write for the worker rather
-        than doing file I/O here."""
-        self._pending_rating = (entry, captured, token)
-        self._actions.put_nowait(_ACTION_RATING_RESULT)
-
-    def _apply_rating(self) -> None:
-        if self._pending_rating is None:
-            return
-        entry, captured, token = self._pending_rating
-        self._pending_rating = None
-        try:
-            archive.write_rating(entry, token)
-        except Exception as exc:
-            log.exception("writing the rating for %s failed", entry.stem)
-            self._status(f"Could not save the rating: {exc}", 4000, error=True)
-            return
-        note = f"Rating saved: {token}"
-        if captured is not None and captured.strip():
-            original = archive.entry_text(entry) or None
-            # Same stripped-whitespace comparison archive.verdict() already uses to tell
-            # "confirmed" from "corrected" -- a selection that is only whitespace-different
-            # from the archived transcript is not a correction worth recording.
-            if original is not None and captured.strip() != original:
-                archive.write_correction(entry, captured)
-                note += " + correction saved"
-        self._status(note, 2500)
 
 
 def main() -> int:

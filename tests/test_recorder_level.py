@@ -13,7 +13,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pushtotalk import recorder
+from pushtotalk import config as cfg, recorder
 
 HOST_API_ORDER = ("Windows WASAPI", "Windows DirectSound", "MME")
 
@@ -220,3 +220,92 @@ def test_it_only_reports_and_never_cancels() -> None:
     deliberately has no surface for stopping a recording: update/reset, nothing else."""
     public = {name for name in vars(recorder.SilenceTracker) if not name.startswith("_")}
     assert public == {"update", "reset"}
+
+
+# ------------------------------------------------------------ QuietInputTracker
+# The other half of the warning, added 2026-08-31: an input whose noise floor sits *above*
+# MIN_RMS clears SilenceTracker on every tick and can be dictated into indefinitely. This
+# one asks whether anything in the recording has ever reached speech level, and latches.
+SPEECH_THRESHOLD = 0.01  # cfg.MIN_SPEECH_RMS
+
+
+def _quiet() -> recorder.QuietInputTracker:
+    return recorder.QuietInputTracker(SPEECH_THRESHOLD, WINDOW_MS)
+
+
+def test_a_quiet_input_warns_once_the_window_has_passed() -> None:
+    tracker = _quiet()
+    assert tracker.update(0.004, 100.0) is False   # the measured mains-hum floor
+    assert tracker.update(0.004, 104.9) is False
+    assert tracker.update(0.004, 105.0) is True
+
+
+def test_the_window_is_timed_from_the_first_sample_not_from_zero() -> None:
+    """`now` is a monotonic clock whose origin is arbitrary, so the first update is what
+    starts the clock -- not the value of `now` itself."""
+    tracker = _quiet()
+    tracker.update(0.0, 8_000_000.0)
+    assert tracker.update(0.0, 8_000_004.9) is False
+    assert tracker.update(0.0, 8_000_005.0) is True
+
+
+def test_one_loud_sample_clears_it_for_the_rest_of_the_recording() -> None:
+    """The whole reason this latches instead of sliding. A pause mid-sentence must not
+    raise a warning: the speech before it already proved the input is alive. Four sliding
+    candidates were backtested and all of them failed exactly here -- see BACKLOG item
+    12."""
+    tracker = _quiet()
+    tracker.update(0.05, 100.0)
+    assert tracker.update(0.0, 106.0) is False, "a pause after real speech warned"
+    assert tracker.update(0.0, 200.0) is False, "a long pause after real speech warned"
+
+
+def test_a_loud_sample_after_the_warning_clears_it() -> None:
+    """Someone who thinks for eight seconds before the first word sees the warning and
+    then sees it go -- it costs a spurious banner, never a lost dictation."""
+    tracker = _quiet()
+    assert tracker.update(0.001, 100.0) is False
+    assert tracker.update(0.001, 106.0) is True
+    assert tracker.update(0.08, 107.0) is False
+
+
+def test_a_level_exactly_at_the_threshold_counts_as_loud() -> None:
+    tracker = _quiet()
+    tracker.update(SPEECH_THRESHOLD, 100.0)
+    assert tracker.update(0.0, 106.0) is False
+
+
+def test_no_samples_at_all_still_warns() -> None:
+    """A stream that opens and delivers nothing never reaches the threshold either, so it
+    needs no special case the way SilenceTracker's `None` asymmetry did."""
+    tracker = _quiet()
+    assert tracker.update(None, 100.0) is False
+    assert tracker.update(None, 105.0) is True
+
+
+def test_a_missed_window_cannot_make_a_dead_input_look_live() -> None:
+    tracker = _quiet()
+    for tick in range(60):
+        loud = tracker.update(None if tick % 3 else 0.004, 100.0 + tick * 0.1)
+    assert loud is True
+
+
+def test_reset_forgets_both_the_clock_and_the_latch() -> None:
+    tracker = _quiet()
+    tracker.update(0.05, 100.0)          # this recording had speech
+    tracker.reset()
+    assert tracker.update(0.0, 106.0) is False, "the window restarted at the reset"
+    assert tracker.update(0.0, 111.0) is True, "the latch survived the reset"
+
+
+def test_it_only_reports_and_never_cancels_either() -> None:
+    public = {name for name in vars(recorder.QuietInputTracker)
+              if not name.startswith("_")}
+    assert public == {"update", "reset"}
+
+
+def test_the_two_thresholds_are_far_enough_apart_to_mean_different_things() -> None:
+    """A guard on the config, not on the class: if MIN_SPEECH_RMS were ever edited down
+    to MIN_RMS's neighbourhood the two trackers would collapse into one and the case this
+    was built for (a hum floor 20x above MIN_RMS) would go unwarned again."""
+    assert cfg.MIN_SPEECH_RMS > cfg.MIN_RMS * 10

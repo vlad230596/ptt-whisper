@@ -107,3 +107,87 @@ def test_serve_raises_when_the_port_is_already_taken() -> None:
     finally:
         holder.close()
         holder.thread.join(timeout=5.0)
+
+
+# ------------------------------------------------------------------ command channel
+# The opposite direction: app.py -> the review process, so F2 can raise a window that is
+# already built instead of paying for a new process. Same real-socket treatment as above.
+def _free_port() -> int:
+    """A port nothing is listening on -- bind, read it back, close."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def test_a_command_reaches_the_handler_and_its_answer_comes_back() -> None:
+    seen = []
+    server = reviewipc.serve_commands(
+        lambda command, payload: seen.append((command, payload)) or {"ok": True},
+        "127.0.0.1", 0)
+    try:
+        response = reviewipc.send_command(
+            "toggle", host="127.0.0.1", port=server.port, timeout=5.0)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+
+    assert response == {"ok": True}
+    assert len(seen) == 1
+    command, payload = seen[0]
+    assert command == "toggle"
+    assert payload["command"] == "toggle"
+
+
+def test_an_unknown_command_is_refused_without_reaching_the_handler() -> None:
+    """The wire is checked against COMMANDS on the server side too: a review process
+    from a different version must answer something rather than hang."""
+    calls = []
+    server = reviewipc.serve_commands(lambda c, p: calls.append(c) or {"ok": True},
+                                      "127.0.0.1", 0)
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5.0) as sock:
+            reviewipc._send(sock, {"command": "self-destruct"})
+            response = reviewipc._recv_header(sock)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response["ok"] is False
+    assert calls == []
+
+
+def test_send_command_rejects_an_unknown_command_before_connecting() -> None:
+    with pytest.raises(ValueError):
+        reviewipc.send_command("self-destruct", host="127.0.0.1", port=1, timeout=0.1)
+
+
+def test_no_review_process_listening_returns_none() -> None:
+    """How app.py learns there is nothing to talk to and one has to be spawned."""
+    assert reviewipc.send_command(
+        "show", host="127.0.0.1", port=_free_port(), timeout=2.0) is None
+
+
+def test_a_handler_exception_is_reported_not_raised() -> None:
+    def boom(command, payload):
+        raise RuntimeError("the render thread is gone")
+
+    server = reviewipc.serve_commands(boom, "127.0.0.1", 0)
+    try:
+        response = reviewipc.send_command(
+            "show", host="127.0.0.1", port=server.port, timeout=5.0)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response == {"ok": False, "error": "the render thread is gone"}
+
+
+def test_serve_commands_raises_when_the_port_is_already_taken() -> None:
+    """What tells a second `ptt review` that another one already owns the window."""
+    holder = reviewipc.serve_commands(lambda c, p: {"ok": True}, "127.0.0.1", 0)
+    try:
+        with pytest.raises(OSError):
+            reviewipc.serve_commands(lambda c, p: {"ok": True}, "127.0.0.1", holder.port)
+    finally:
+        holder.close()
+        holder.thread.join(timeout=5.0)

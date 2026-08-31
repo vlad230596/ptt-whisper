@@ -442,6 +442,61 @@ class SilenceTracker:
         self._since = None
 
 
+class QuietInputTracker:
+    """True once `window_ms` has passed and *nothing since this recording began* has
+    reached `threshold`.
+
+    `SilenceTracker` above asks "has the input gone quiet?" and answers it over a sliding
+    window. That question has a blind spot, found the hard way on 2026-08-31: an input
+    that is not dead but is not carrying the speaker either -- a Bluetooth speaker's
+    microphone endpoint delivering a flat 59 Hz mains floor at -48 dBFS, 20x above
+    `MIN_RMS` -- clears the sliding window on every single tick and can be dictated into
+    for twelve seconds without a word of warning. This class asks the other question:
+    has the input, at any point in this recording, been as loud as a microphone with
+    somebody talking into it?
+
+    **Latching, not sliding, and that distinction is the whole measurement.** Four
+    sliding-window candidates (loudest window, spread, robust spread, peak-over-median)
+    were backtested over the archive and every one of them overlapped real speech,
+    because during a pause in a real dictation the input *is* just the noise floor and
+    there is nothing in those five seconds to tell apart. Asked as "has it *ever* been
+    loud", the same corpus separates: over 249 archived dictations, one showed a spurious
+    warning. See BACKLOG item 12 for the full sweep.
+
+    So a pause mid-sentence cannot raise this -- the speech before it already proved the
+    input is alive -- and once it is cleared it stays cleared for the rest of the
+    recording. A `None` (no capture block in that window at all) is simply not a sample:
+    it cannot make the input look live, and it does not need to raise anything on its
+    own, because an input that delivers nothing never reaches `threshold` either.
+
+    It reports and nothing more, exactly like `SilenceTracker`: nothing here may cancel
+    or discard a recording. That constraint is why a level this close to speech is
+    acceptable at all -- the cost of being wrong is a red banner that clears itself the
+    moment a loud enough sample arrives, not a lost dictation.
+    """
+
+    def __init__(self, threshold: float, window_ms: float) -> None:
+        self._threshold = threshold
+        self._window_s = window_ms / 1000.0
+        self._started: float | None = None
+        self._was_loud = False
+
+    def update(self, level: float | None, now: float) -> bool:
+        """Feed one level sample (or `None`), return the verdict."""
+        if self._started is None:
+            # The first tick of the recording, ~one interval in. Timing the window from
+            # here rather than from a clock the caller would have to pass in separately.
+            self._started = now
+        if level is not None and level >= self._threshold:
+            self._was_loud = True
+        return not self._was_loud and now - self._started >= self._window_s
+
+    def reset(self) -> None:
+        """Forget everything -- the caller starts a new recording."""
+        self._started = None
+        self._was_loud = False
+
+
 class LevelMonitor:
     """An input stream opened purely to watch the needle move.
 

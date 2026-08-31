@@ -139,26 +139,40 @@ def test_the_app_reads_both_hotkeys_at_startup(app_with_settings: App) -> None:
     """Startup-only read, no live rebind -- see settings.py / CLAUDE.md."""
     app = app_with_settings
     assert app._hotkey_rec == cfg.HOTKEY_REC
-    assert app._hotkey_mark == cfg.HOTKEY_MARK
+    assert app._hotkey_review == cfg.HOTKEY_REVIEW
 
 
 def test_the_app_picks_up_a_hotkey_override_at_construction(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
     monkeypatch.delattr(cfg, "MIC", raising=False)
-    settings.set_hotkeys(hotkey_mark="Ctrl+Alt+K")
+    settings.set_hotkeys(hotkey_review="Ctrl+Alt+K")
     app = App()
-    assert app._hotkey_mark == "Ctrl+Alt+K"
+    assert app._hotkey_review == "Ctrl+Alt+K"
 
 
 # ------------------------------------------------------------------ dataset review
-def test_review_action_spawns_ptt_review_as_a_detached_subprocess(
+# The window is built once and then hidden rather than closed (review.py), so the common
+# path here is a loopback command to a process that is already up -- not a spawn. A
+# refused connection is what tells this App there is no review process yet.
+def _no_review_process(monkeypatch, module) -> None:
+    monkeypatch.setattr(module.reviewipc, "send_command", lambda *a, **kw: None)
+
+
+def test_review_is_spawned_as_a_separate_console_free_process_when_none_answers(
     app: App, monkeypatch,
 ) -> None:
-    """The tray item and the hotkey both land here. Must not run review.py in-process --
-    Dear PyGui allows only one live context per process, and the chooser may already have
-    one open (see app.py's _open_review docstring)."""
+    """Must not run review.py in-process -- Dear PyGui allows only one live context per
+    process, and the chooser may already have one open (see app.py's _spawn_review).
+
+    The flags are pinned too, and `DETACHED_PROCESS` must stay out of them: with it, the
+    console-subsystem trampoline that `service.pythonw()` really points at ends up
+    re-execing a console interpreter with no console to inherit, and Windows puts a
+    visible console window on screen for as long as the review window lives. See the
+    flag note at the top of service.py.
+    """
     import pushtotalk.app as app_module
 
+    _no_review_process(monkeypatch, app_module)
     popen = MagicMock()
     monkeypatch.setattr(app_module.subprocess, "Popen", popen)
     app._open_review()
@@ -167,17 +181,18 @@ def test_review_action_spawns_ptt_review_as_a_detached_subprocess(
     argv = args[0]
     assert argv == [str(service.pythonw()), "-m", "pushtotalk", "review"]
     assert kwargs["cwd"] == str(service.PROJECT_ROOT)
-    assert kwargs["creationflags"] == service.DETACHED_PROCESS | service.CREATE_NO_WINDOW
+    assert kwargs["creationflags"] == service.CREATE_NO_WINDOW
+    assert not kwargs["creationflags"] & service.DETACHED_PROCESS
     assert kwargs["stdin"] is app_module.subprocess.DEVNULL
     assert kwargs["stdout"] is app_module.subprocess.DEVNULL
     assert kwargs["stderr"] is app_module.subprocess.DEVNULL
     assert kwargs["close_fds"] is True
 
 
-def test_review_action_reports_a_spawn_failure_instead_of_raising(
-    app: App, monkeypatch,
-) -> None:
+def test_review_reports_a_spawn_failure_instead_of_raising(app: App, monkeypatch) -> None:
     import pushtotalk.app as app_module
+
+    _no_review_process(monkeypatch, app_module)
 
     def fail(*a, **kw):
         raise OSError("no such interpreter")
@@ -191,59 +206,70 @@ def test_review_action_reports_a_spawn_failure_instead_of_raising(
     assert messages[0][1].get("error") is True
 
 
-def test_review_action_brings_an_already_running_window_forward(
+def test_a_running_review_window_is_messaged_rather_than_respawned(
     app: App, monkeypatch,
 ) -> None:
-    """A second click while the process this App spawned is still running must not
-    start a duplicate -- it finds the window by its fixed title and fronts it."""
+    """The whole point of keeping the process alive: an answered command means the window
+    is already built, so nothing is spawned and no model that process loaded is lost."""
     import pushtotalk.app as app_module
 
-    proc = MagicMock()
-    proc.poll.return_value = None  # still running
-    app._review_proc = proc
+    sent = []
+
+    def send_command(command, **kwargs):
+        sent.append((command, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(app_module.reviewipc, "send_command", send_command)
     popen = MagicMock()
     monkeypatch.setattr(app_module.subprocess, "Popen", popen)
-    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 4242)
-    monkeypatch.setattr(app_module.W, "IsIconic", lambda hwnd: False)
-    shown = []
-    monkeypatch.setattr(app_module.W, "ShowWindow",
-                        lambda hwnd, cmd: shown.append((hwnd, cmd)))
-    fronted = []
-    monkeypatch.setattr(app_module.W, "SetForegroundWindow", fronted.append)
 
     app._open_review()
 
     popen.assert_not_called()
-    assert fronted == [4242]
-    assert shown == []  # not iconic -- no need to restore it first
+    assert sent[0][0] == "show"
+    assert sent[0][1]["port"] == cfg.REVIEW_UI_PORT
 
 
-def test_review_action_restores_a_minimized_window_before_foregrounding(
-    app: App, monkeypatch,
-) -> None:
+def test_f2_sends_toggle_while_the_tray_item_sends_show(app: App, monkeypatch) -> None:
+    """Only the review process can see whether its window is in front, so F2's
+    show-or-hide decision is made there, not here."""
     import pushtotalk.app as app_module
 
+    sent = []
+    monkeypatch.setattr(app_module.reviewipc, "send_command",
+                        lambda command, **kw: sent.append(command) or {"ok": True})
+
+    app._toggle_review()
+    app._open_review()
+
+    assert sent == ["toggle", "show"]
+
+
+def test_a_spawned_but_not_yet_listening_process_is_not_duplicated(
+    app: App, monkeypatch,
+) -> None:
+    """It is still starting up: its command server is not bound yet. Spawning a second
+    would leave two processes and one reachable window."""
+    import pushtotalk.app as app_module
+
+    _no_review_process(monkeypatch, app_module)
     proc = MagicMock()
-    proc.poll.return_value = None
+    proc.poll.return_value = None  # alive
     app._review_proc = proc
-    monkeypatch.setattr(app_module.subprocess, "Popen", MagicMock())
-    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 4242)
-    monkeypatch.setattr(app_module.W, "IsIconic", lambda hwnd: True)
-    shown = []
-    monkeypatch.setattr(app_module.W, "ShowWindow",
-                        lambda hwnd, cmd: shown.append((hwnd, cmd)))
-    monkeypatch.setattr(app_module.W, "SetForegroundWindow", lambda hwnd: None)
+    popen = MagicMock()
+    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
 
     app._open_review()
 
-    assert shown == [(4242, app_module.W.SW_RESTORE)]
+    popen.assert_not_called()
 
 
-def test_review_action_spawns_again_if_the_tracked_process_already_exited(
+def test_review_is_spawned_again_once_the_tracked_process_has_exited(
     app: App, monkeypatch,
 ) -> None:
     import pushtotalk.app as app_module
 
+    _no_review_process(monkeypatch, app_module)
     proc = MagicMock()
     proc.poll.return_value = 0  # already exited
     app._review_proc = proc
@@ -255,23 +281,36 @@ def test_review_action_spawns_again_if_the_tracked_process_already_exited(
     popen.assert_called_once()
 
 
-def test_review_action_spawns_again_if_the_running_process_has_no_window(
-    app: App, monkeypatch,
-) -> None:
-    """The process is alive (e.g. still shutting down) but its window is already gone --
-    must fall through to spawning a fresh one rather than silently doing nothing."""
-    import pushtotalk.app as app_module
-
+def test_quitting_ends_the_review_process_this_app_spawned(app: App) -> None:
+    """It hides rather than closes, so nothing else would ever stop it and it would
+    outlive the app whose hotkey reaches it."""
     proc = MagicMock()
     proc.poll.return_value = None
     app._review_proc = proc
-    popen = MagicMock()
-    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
-    monkeypatch.setattr(app_module.W, "FindWindowW", lambda cls, title: 0)
 
-    app._open_review()
+    app._stop_review_process()
 
-    popen.assert_called_once()
+    proc.terminate.assert_called_once()
+    assert app._review_proc is None
+
+
+def test_stopping_an_already_dead_review_process_does_nothing(app: App) -> None:
+    proc = MagicMock()
+    proc.poll.return_value = 0
+    app._review_proc = proc
+
+    app._stop_review_process()
+
+    proc.terminate.assert_not_called()
+
+
+def test_a_review_process_that_will_not_stop_does_not_break_shutdown(app: App) -> None:
+    proc = MagicMock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = OSError("still going")
+    app._review_proc = proc
+
+    app._stop_review_process()  # must not raise
 
 
 # ------------------------------------------------------------------ review-IPC (shared engine)
@@ -333,7 +372,7 @@ def test_review_decode_reports_a_transcribe_failure_without_raising(app: App) ->
     assert "cuda went away" in result_holder["error"]
 
 
-# ------------------------------------------------------------------ rating (F2)
+# ------------------------------------------------------------------ archiving a dictation
 class _FakeEngine:
     """Just enough of asr.Engine's surface for _transcribe() to run without CUDA."""
 
@@ -349,9 +388,11 @@ class _FakeEngine:
         return {"compute_type": "float16", "speech_pad_ms": 400}
 
 
-def test_last_entry_is_set_after_a_successful_transcribe(tmp_path, monkeypatch) -> None:
-    """What F2 rates/corrects -- set at the end of _transcribe(), right after
-    archive.store() succeeds, not by re-globbing dataset/ for the newest file."""
+def test_a_dictation_is_archived_as_exactly_two_files(tmp_path, monkeypatch) -> None:
+    """What the review window then finds when F2 shows it: an mp3 and one record with the
+    live decode and the settings that produced it. Nothing in app.py holds on to the
+    entry any more -- the review process rescans dataset/ and takes the newest, which is
+    also correct after a `ptt review` session in between."""
     monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
     # Must not touch the real logs/raw_captures ring on this machine -- see
     # config.py's RAW_CAPTURE_DIR.
@@ -363,100 +404,60 @@ def test_last_entry_is_set_after_a_successful_transcribe(tmp_path, monkeypatch) 
     app._engine = _FakeEngine()
     app._target_hwnd = 0
 
-    assert app._last_entry is None
     app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=1000.0)
 
-    assert app._last_entry is not None
-    assert app._last_entry.stem.startswith("ptt_")
-    assert archive.entry_text(app._last_entry) == "hello world"
+    entries = archive.list_entries(tmp_path)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry.stem.startswith("ptt_")
+    assert archive.entry_text(entry) == "hello world"
     # Two files per recording and no more -- the sidecars are gone (CLAUDE.md,
     # "Archiving"); the settings that produced this decode are in the record.
-    assert not (tmp_path / f"{app._last_entry.stem}.txt").exists()
-    record = archive.read_record(tmp_path, app._last_entry.stem)
+    assert not (tmp_path / f"{entry.stem}.txt").exists()
+    record = archive.read_record(tmp_path, entry.stem)
     assert archive.iter_decodes(record)[0]["source"] == "live"
     assert archive.iter_decodes(record)[0]["settings"]["compute_type"]
     assert archive.iter_decodes(record)[0]["asr_ms"] is not None
     assert record["duration_s"] == 1.0
 
 
-def test_mark_last_with_nothing_dictated_shows_nothing_to_rate(app: App) -> None:
-    """No dictation this run yet -- F2 must not open the popup for a stem that does not
-    exist."""
-    messages = []
-    app._status = lambda msg, *a, **kw: messages.append(msg)
-    app._rating = MagicMock()
-    app._mark_last()
-    assert messages and "Nothing to rate yet" in messages[0]
-    app._rating.show.assert_not_called()
+class _SilentEngine(_FakeEngine):
+    """Decodes to nothing -- the whole recording was thrown away."""
+
+    def transcribe(self, audio, on_start=None, on_progress=None):
+        super().transcribe(audio, on_start, on_progress)
+        return []
 
 
-def test_mark_last_captures_a_selection_and_shows_the_popup(app: App, monkeypatch) -> None:
-    import pushtotalk.app as app_module
-
-    entry = archive.Entry(stem="ptt_x", mp3=Path("ptt_x.mp3"), txt=Path("ptt_x.txt"),
-                          raw_txt=None, fixed_txt=None, timestamp=None)
-    app._last_entry = entry
-    monkeypatch.setattr(app, "_capture_selection", lambda: "captured text")
-    fake_popup = MagicMock()
-    app._rating = fake_popup
-
-    app._mark_last()
-
-    fake_popup.show.assert_called_once()
-    callback = fake_popup.show.call_args[0][0]
-    callback("ideal")  # what rating.py invokes once a button is actually clicked
-    assert app._pending_rating == (entry, "captured text", "ideal")
-    assert app._actions.get_nowait() == app_module._ACTION_RATING_RESULT
-
-
-def _rateable_entry(tmp_path):
-    """An archived recording with a record, the way store() leaves one -- what F2 rates.
-    No .mp3 bytes are needed: nothing on this path decodes the audio."""
-    (tmp_path / "ptt_x.mp3").write_bytes(b"x")
-    archive.append_decode(tmp_path, "ptt_x", archive.make_decode("original text"))
-    return archive.entry_for(tmp_path, "ptt_x")
-
-
-def test_apply_rating_writes_the_rating_and_a_differing_correction(tmp_path) -> None:
-    entry = _rateable_entry(tmp_path)
+def test_a_recording_that_recognised_nothing_puts_up_the_red_banner(
+        tmp_path, monkeypatch) -> None:
+    """BACKLOG item 12's other half, and the case the 2026-08-29 incident actually hit:
+    the input cleared MIN_RMS, so neither the live "no sound" warning nor _finish's
+    end-of-recording check said a word, and VAD still discarded every millisecond. The
+    old line was grey and 1.8 s; three of them in a row went unread and minutes of
+    dictation went with them. `error=True` is what makes the OSD paint a banner rather
+    than a status line (see osd.StatusWindow._on_paint), so it is the assertion here."""
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    shown = []
     app = App()
     app._osd = None
-    app._pending_rating = (entry, "corrected text", "bad")
+    app._model_ready.set()
+    app._engine = _SilentEngine()
+    monkeypatch.setattr(app, "_status",
+                        lambda msg, timeout=1500, **kw: shown.append((msg, timeout, kw)))
 
-    app._apply_rating()
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=34_000.0)
 
-    record = archive.read_record(tmp_path, "ptt_x")
-    assert record["rating"] == "bad"
-    assert record["correction"] == "corrected text"
-    assert app._pending_rating is None
-
-
-def test_apply_rating_does_not_write_a_correction_when_nothing_was_captured(
-    tmp_path,
-) -> None:
-    entry = _rateable_entry(tmp_path)
-    app = App()
-    app._osd = None
-    app._pending_rating = (entry, None, "ideal")
-
-    app._apply_rating()
-
-    record = archive.read_record(tmp_path, "ptt_x")
-    assert record["rating"] == "ideal"
-    assert record["correction"] is None
-
-
-def test_apply_rating_does_not_write_a_correction_identical_to_the_original(
-    tmp_path,
-) -> None:
-    entry = _rateable_entry(tmp_path)
-    app = App()
-    app._osd = None
-    app._pending_rating = (entry, "original text", "normal")
-
-    app._apply_rating()
-
-    assert archive.read_record(tmp_path, "ptt_x")["correction"] is None
+    message, timeout, kwargs = shown[-1]
+    assert kwargs["error"] is True, "a discarded utterance must be a banner, not a status"
+    assert timeout == cfg.NOTHING_HEARD_MS
+    # How much was just lost, and what to do about it -- the two things the old string
+    # said neither of.
+    assert "34s" in message
+    assert "Settings" in message
+    # Nothing was archived: there is no transcript to keep.
+    assert archive.list_entries(tmp_path) == []
 
 
 # ------------------------------------------------------------------ OSD RTF calibration
@@ -777,6 +778,92 @@ def test_the_silence_warning_is_logged_once_per_recording(app: App, caplog) -> N
     assert len(warnings) == 1
 
 
+# --------------------------------------------- the input that is quiet but not silent
+# 2026-08-31. `_HUM` is the measured shape of logs/raw_captures/ptt_20260831_100154_1: a
+# Bluetooth speaker's microphone endpoint delivering a flat 59 Hz mains floor and no voice
+# at all, twelve seconds of it. rms 0.004 is 20x cfg.MIN_RMS, so every one of those ticks
+# cleared SilenceTracker's run and the recording drew no warning whatsoever.
+_HUM = (0.004, 0.044)
+
+
+def test_rec_frame_warns_about_an_input_that_never_reaches_speech_level(app: App) -> None:
+    window = cfg.SILENCE_WARNING_MS / 1000
+    app._recorder = _ScriptedLevels([_HUM] * 200)
+    app._rec_started = 0.0
+
+    assert app._rec_frame(now=0.0)[3] is False, "it must not fire before the window"
+    assert app._rec_frame(now=window - 0.1)[3] is False
+    label, _value, progress, alert = app._rec_frame(now=window)
+    assert alert is True
+    assert label == app_module._REC_LABEL_SILENT
+    # The bar is drawn and non-zero -- that is exactly why this case needed a warning of
+    # its own: there *is* a level, it is just not a level anybody is talking at.
+    assert 0.0 < progress < 0.5
+    assert app._rec_frame(now=window + 7.0)[3] is True, "it must stay up while it lasts"
+
+
+def test_rec_frame_does_not_warn_about_a_pause_after_real_speech(app: App) -> None:
+    """The reason the second tracker latches instead of sliding. Four sliding-window
+    candidates were backtested over the archive and every one of them tripped here,
+    because a pause in a real dictation *is* just the noise floor -- see BACKLOG item
+    12."""
+    window = cfg.SILENCE_WARNING_MS / 1000
+    app._recorder = _ScriptedLevels([_SPEECH] + [_HUM] * 400)
+    app._rec_started = 0.0
+
+    app._rec_frame(now=0.0)                       # one loud tick, then quiet for a minute
+    assert app._rec_frame(now=window + 1)[3] is False
+    assert app._rec_frame(now=60.0)[3] is False
+
+
+def test_rec_frame_still_warns_when_the_input_dies_mid_recording(app: App) -> None:
+    """What the latching rule alone cannot see, and why SilenceTracker is kept rather
+    than replaced: speech has already cleared the latch, so only the sliding
+    below-MIN_RMS rule is left to notice the device going away."""
+    window = cfg.SILENCE_WARNING_MS / 1000
+    app._recorder = _ScriptedLevels([_SPEECH] + [_SILENT] * 400)
+    app._rec_started = 0.0
+
+    app._rec_frame(now=0.0)
+    assert app._rec_frame(now=1.0)[3] is False
+    assert app._rec_frame(now=1.0 + window)[3] is True
+
+
+def test_the_log_says_which_of_the_two_rules_fired(app: App, caplog) -> None:
+    """They mean different things about the device -- "it went quiet" against "it was
+    never carrying you" -- and the log line is the whole post-mortem trail."""
+    window = cfg.SILENCE_WARNING_MS / 1000
+    app._recorder = _ScriptedLevels([_HUM] * 200)
+    app._rec_started = 0.0
+
+    with caplog.at_level(logging.WARNING, logger="pushtotalk"):
+        app._rec_frame(now=0.0)
+        app._rec_frame(now=window)
+
+    line = " | ".join(r.getMessage() for r in caplog.records)
+    assert "speech level" in line
+    assert str(cfg.MIN_SPEECH_RMS) in line
+
+
+def test_a_new_recording_forgets_the_previous_one_s_speech(app: App, monkeypatch) -> None:
+    """The latch is per recording. If it survived into the next one, a session that had
+    ever produced speech would never warn again."""
+    window = cfg.SILENCE_WARNING_MS / 1000
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH] + [_HUM] * 400))
+    app._osd = MagicMock()
+    app._start_recording()
+    app._rec_started = 0.0
+    app._rec_frame(now=0.0)
+    assert app._rec_frame(now=window + 1)[3] is False, "the first recording had speech"
+
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_HUM] * 400))
+    app._recording = False
+    app._start_recording()
+    app._rec_started = 0.0
+    app._rec_frame(now=0.0)
+    assert app._rec_frame(now=window)[3] is True
+
+
 def _quiet_start(app: App, monkeypatch, recorder_stub: _ScriptedLevels) -> None:
     """_start_recording with nothing real behind it: no device, no media control, no
     foreground window to remember, no settings.json read."""
@@ -965,3 +1052,36 @@ def test_shutdown_stops_the_ticker_before_destroying_the_tray(
     app._osd = None
     app._shutdown()
     assert app._tray_ticker is None
+
+
+# ------------------------------------------------------------------ the tray build line
+# Built with `App.__new__`, not `App()`: `_build_line` needs two attributes and nothing
+# else, while a real App holds a thread pool, a recorder and a media controller. Three
+# more of those in one session was enough to make the paste tests' own window creation
+# fall over.
+def _line_for(age_seconds: float) -> str:
+    app = App.__new__(App)
+    app._app_started = time.time() - age_seconds
+    return app._build_line()
+
+
+def test_build_line_reports_the_version_and_how_long_this_run_has_been_up() -> None:
+    """The half that answers "is this the instance I restarted a minute ago?". The build
+    alone cannot: it is identical across every restart of the same commit, which is how
+    it first read as a stamp that never updates."""
+    from pushtotalk.version import describe
+
+    line = _line_for(11520)
+    assert describe().short() in line
+    assert "running 3h 12m" in line
+    assert "(since " in line
+
+
+def test_build_line_moves_as_the_run_ages() -> None:
+    """It is passed to the tray as a callable for exactly this reason -- the menu is
+    built once and shown for the life of the app."""
+    assert _line_for(60) != _line_for(7200)
+
+
+def test_app_started_is_wall_clock_so_the_line_can_print_a_time_of_day(app: App) -> None:
+    assert abs(app._app_started - time.time()) < 5

@@ -10,7 +10,9 @@ second event loop and no cross-thread UI marshalling to get wrong.
 `show_live()` is the same window driven by a repeating timer instead of one fixed string:
 the caller hands over a provider that this window polls on its own thread, which is what
 lets the recording display (elapsed counter, level meter, "no sound" warning) update
-without a second thread and without painting from one. Its geometry is frozen for the
+without a second thread and without painting from one. An alerting line -- `error=True`
+on `show()`, or a frame whose `alert` is set on `show_live()` -- repaints the *whole*
+window in `cfg.OSD_BG_ALERT`: a red banner, not red text on the usual charcoal. Its geometry is frozen for the
 whole run -- see the docstring there, and `live_size` below for the pure part of it.
 
 The two lines draw their `progress` fraction differently on purpose. `show()`'s is a
@@ -20,6 +22,14 @@ bottom -- built as a GDI *region* (see `glyph_rects` and `_build_glyph_region`) 
 as a bitmap mask, because a region is exactly the vector fill-clip primitive that was
 assumed not to exist: combine the shapes, select the result as the clip, and two `FillRect`
 calls over the glyph's bounding box paint the track and the filled part through it.
+
+A live line is **one row**: microphone, label, value, left to right (`live_size`,
+`live_text_left`, `glyph_top`). It was two rows -- the text with the glyph on a reserved
+strip beneath it -- until 2026-08-29.
+
+Everything is measured at the DPI of the monitor the window is about to be *placed* on,
+not the one it is currently on: see `_target_monitor`, and `WM_DPICHANGED` for the case
+where Windows rescales the window afterwards anyway.
 """
 
 from __future__ import annotations
@@ -37,7 +47,7 @@ log = logging.getLogger(__name__)
 
 _WM_SHOW = W.WM_APP + 1
 _WM_HIDE = W.WM_APP + 2
-_WM_LIVE = W.WM_APP + 4  # +3 is rating.py's; keeping them distinct keeps a trace readable
+_WM_LIVE = W.WM_APP + 4  # +3 was the rating popup's, removed 2026-08-28; not reused
 _TIMER_ID = 1
 # A second id, not a reuse of _TIMER_ID: the auto-hide timer is one-shot and the live tick
 # repeats, so sharing an id would let either one silently kill the other -- a KillTimer on
@@ -45,7 +55,8 @@ _TIMER_ID = 1
 _LIVE_TIMER_ID = 2
 _PADDING = 10  # px at 96 dpi
 _BAR_HEIGHT = 4  # px at 96 dpi -- the transcribe line's rectangle bar only
-_BAR_GAP = 6  # px at 96 dpi, between the text and the bar/glyph
+_BAR_GAP = 6  # px at 96 dpi, between the transcribe line's text and its bar
+_GLYPH_GAP = 6  # px at 96 dpi, between a live line's microphone and its label
 _LABEL_GAP = 6  # px at 96 dpi, between a live line's label and its value
 _CLASS_NAME = "PushToTalkOSD"
 
@@ -172,25 +183,51 @@ def live_size(label_px: tuple[int, int], value_px: tuple[int, int],
     """The window size for a live line, from the measured (width, height) in pixels of the
     widest label and the widest value it can produce.
 
-    The glyph's strip is reserved whether or not there is a fraction to draw in it: the
-    level meter only appears once a real level sample exists, a tick or two into a
-    recording, and a window that grew taller at that moment would jump on screen. The
-    strip is `_GLYPH_H`, not the transcribe bar's `_BAR_HEIGHT` -- a microphone is taller
-    than a 4 px rule -- but it is still reserved unconditionally, which is the invariant
-    that matters and the one this function has no way to break, having no `progress`
-    argument to consult.
+    One row: microphone, label, value, left to right. It was two -- the text above and the
+    glyph on a reserved strip below it -- until 2026-08-29; the owner asked for the
+    microphone on the same line as the counter, which is also what took the height of this
+    window from `text + gap + glyph` down to `max(text, glyph)`.
+
+    The glyph's space is reserved whether or not there is a fraction to draw in it, which
+    is the invariant the two-row version had and this one keeps -- only now it is reserved
+    horizontally. The level meter only appears once a real level sample exists, a tick or
+    two into a recording, and a window that grew at that moment would jump on screen. This
+    function has no way to break that, having no `progress` argument to consult.
     """
     pad = _PADDING * dpi // 96
-    width = label_px[0] + _LABEL_GAP * dpi // 96 + value_px[0] + 2 * pad
-    height = max(label_px[1], value_px[1]) + (_BAR_GAP + _GLYPH_H) * dpi // 96 + 2 * pad
+    glyph_w, glyph_h = glyph_box(dpi)
+    width = (glyph_w + _GLYPH_GAP * dpi // 96 + label_px[0] + _LABEL_GAP * dpi // 96
+             + value_px[0] + 2 * pad)
+    height = max(label_px[1], value_px[1], glyph_h) + 2 * pad
     return width, height
 
 
+def live_text_left(dpi: int) -> int:
+    """Where a live line's text band starts: past the padding and the glyph's reserved
+    column. Unconditional, matching `live_size` -- the text must not shift sideways when
+    the first level sample arrives and the microphone appears."""
+    return _PADDING * dpi // 96 + glyph_box(dpi)[0] + _GLYPH_GAP * dpi // 96
+
+
 def live_text_bottom(height: int, dpi: int) -> int:
-    """Where the text band of a live line `height` px tall ends and the glyph's reserved
-    strip begins. Unconditional, matching `live_size`: the text must not shift down when
-    the glyph appears."""
-    return height - _PADDING * dpi // 96 - (_BAR_GAP + _GLYPH_H) * dpi // 96
+    """Where the text band of a live line `height` px tall ends: the bottom padding, and
+    nothing else. Kept as a function rather than inlined because it is half of the round
+    trip with `live_size` that keeps the two in step, and the one place to look when the
+    band is suspected of being wrong."""
+    return height - _PADDING * dpi // 96
+
+
+def glyph_top(height: int, dpi: int) -> int:
+    """Where the glyph's box starts in a live line `height` px tall.
+
+    Centred on the row rather than sitting on the bottom padding: on one line the
+    microphone reads as part of the text, and a glyph shorter than the tallest face would
+    otherwise hang below the digits. The `max` is a floor, not a centring rule -- it only
+    matters if the window somehow came out shorter than the glyph, where the honest
+    outcome is a glyph clipped at the *bottom* (still recognisable, still filling from
+    where its foot should be) rather than one lifted off the padding.
+    """
+    return max(_PADDING * dpi // 96, (height - glyph_box(dpi)[1]) // 2)
 
 
 def _text_extent(hdc: int, text: str) -> tuple[int, int]:
@@ -213,9 +250,21 @@ class StatusWindow:
         self._glyphs: dict[int, int] = {}
         self._live: _LiveMode | None = None
         self._frame: LiveFrame | None = None
+        # Where the live line was last put, and what it was measured for. Only the pump
+        # thread touches these -- `_on_live_start`, `_follow` and `_on_dpi_changed` all
+        # run there -- so they need no lock, unlike `_live`/`_frame`.
+        self._live_size = (0, 0)
+        self._live_dpi = 0
+        self._live_point = (0, 0)
         self._proc = W.WNDPROC(self._wndproc)
         self._hwnd = self._create_window()
         self._bg_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_BG))
+        # The alert banner's background -- see `_on_paint`. A fourth brush rather than a
+        # colour picked at paint time, for the same reason the other three are brushes:
+        # `_on_paint` runs on the keyboard hook's own thread ten times a second while a
+        # recording is up, and creating and destroying a GDI object per tick is both a
+        # cost and a leak waiting for the one `DeleteObject` somebody forgets.
+        self._alert_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_BG_ALERT))
         self._track_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_PROGRESS_BG))
         self._fill_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_PROGRESS_FG))
 
@@ -319,11 +368,13 @@ class StatusWindow:
         * `value` is drawn right after it in `cfg.OSD_FONT_MONO`, so the part of the line
           that changes ten times a second sits in a fixed-advance face and its digits
           cannot shuffle sideways inside the fixed slot;
-        * `progress`, 0..1, fills the same bar the transcribe percentage uses; `None`
-          draws no bar at all, which is what the first ticks of a recording want -- there
-          is no level sample yet to show a fraction of, and a fake empty bar reads as a
-          dead microphone;
-        * `alert` draws the text in `cfg.OSD_FG_ERROR` instead of `cfg.OSD_FG`.
+        * `progress`, 0..1, fills the microphone glyph at the left of the line from the
+          bottom; `None` draws no microphone at all, which is what the first ticks of a
+          recording want -- there is no level sample yet to show a fraction of, and a fake
+          empty meter reads as a dead microphone. Its column is reserved either way, so
+          nothing shifts when the first sample lands;
+        * `alert` turns the whole line into a red banner -- `cfg.OSD_BG_ALERT` behind
+          `cfg.OSD_FG_ON_ALERT`, not merely a different text colour. See `_on_paint`.
 
         **`provider()` runs on this window's message-pump thread, which is the keyboard
         hook's thread.** It must be fast and must not block: Windows silently unhooks a
@@ -340,7 +391,9 @@ class StatusWindow:
         resized, because a window that changes width when the counter goes from 9.9s to
         10.1s, or that jumps when the label grows, is worse than no counter at all. The
         cost of that is that content wider than the templates is clipped rather than
-        making room for itself.
+        making room for itself. The one exception is `WM_DPICHANGED`, which is the
+        opposite case: there, holding the pixel size is what would change the size on
+        screen.
 
         Safe to call from any thread: like `show()`, it stores state and posts a message,
         so the timer and every other Win32 call still happen on the pump thread.
@@ -387,12 +440,30 @@ class StatusWindow:
             W.ReleaseDC(self._hwnd, hdc)
         return live_size(label_px, value_px, dpi)
 
-    def _place(self, width: int, height: int) -> tuple[int, int]:
+    def _target_monitor(self) -> tuple[W.POINT, int, int]:
+        """Where this window is about to go, and at what scale: the pointer, its monitor,
+        and that monitor's DPI.
+
+        Resolved *before* anything is measured, which is the whole point. `dpi_for_window`
+        answers for the monitor the window is on now -- and the OSD is created once, at
+        (0, 0), and thereafter follows the pointer, so on a machine whose monitors run
+        different scaling that is the DPI of wherever the *previous* line happened to be.
+        Measuring at that scale and then moving the window somewhere else left the size
+        and the painting disagreeing: with the paint DPI the higher of the two, a live
+        line's text band came out shorter than its own text and `DT_VCENTER` centred the
+        line at a negative y, so only the bottom half of the digits was on screen. That is
+        BACKLOG item 23, reported from ordinary use and fixed here by asking the monitor
+        the window is going to rather than the one it is leaving.
+        """
         point = W.POINT()
         W.GetCursorPos(ctypes.byref(point))
+        monitor = W.MonitorFromPoint(point, W.MONITOR_DEFAULTTONEAREST)
+        return point, monitor, W.dpi_for_monitor(monitor)
+
+    def _place(self, width: int, height: int, point: W.POINT,
+               monitor: int) -> tuple[int, int]:
         info = W.MONITORINFO()
         info.cbSize = ctypes.sizeof(W.MONITORINFO)
-        monitor = W.MonitorFromPoint(point, W.MONITOR_DEFAULTTONEAREST)
         if not W.GetMonitorInfoW(monitor, ctypes.byref(info)):
             return point.x + 16, point.y + 20
         work = info.rcWork
@@ -421,6 +492,9 @@ class StatusWindow:
                 W.KillTimer(hwnd, _TIMER_ID)
                 W.ShowWindow(hwnd, W.SW_HIDE)
                 return 0
+            if msg == W.WM_DPICHANGED:
+                self._on_dpi_changed(hwnd, wparam, lparam)
+                return 0
             if msg == W.WM_PAINT:
                 self._on_paint(hwnd)
                 return 0
@@ -437,6 +511,7 @@ class StatusWindow:
                 self._mono_fonts.clear()
                 self._glyphs.clear()
                 W.DeleteObject(self._bg_brush)
+                W.DeleteObject(self._alert_brush)
                 W.DeleteObject(self._track_brush)
                 W.DeleteObject(self._fill_brush)
                 return 0
@@ -455,9 +530,9 @@ class StatusWindow:
         if not text:
             W.ShowWindow(hwnd, W.SW_HIDE)
             return
-        dpi = W.dpi_for_window(hwnd)
+        point, monitor, dpi = self._target_monitor()
         width, height = self._measure(text, dpi, progress is not None)
-        x, y = self._place(width, height)
+        x, y = self._place(width, height, point, monitor)
         W.SetWindowPos(hwnd, W.HWND_TOPMOST, x, y, width, height, W.SWP_NOACTIVATE)
         W.ShowWindow(hwnd, W.SW_SHOWNOACTIVATE)
         W.InvalidateRect(hwnd, None, True)
@@ -471,19 +546,51 @@ class StatusWindow:
             live = self._live
         if live is None:  # cancelled between show_live() and this message arriving
             return
-        dpi = W.dpi_for_window(hwnd)
+        point, monitor, dpi = self._target_monitor()
         width, height = self._measure_live(live, dpi)
         # The first frame is fetched before the window is shown, so live mode never
         # flashes an empty box for one interval -- and a provider that is broken from the
         # start costs nothing on screen at all.
         if not self._poll(hwnd, live, repaint=False):
             return
-        x, y = self._place(width, height)
+        x, y = self._place(width, height, point, monitor)
+        self._live_size, self._live_dpi = (width, height), dpi
+        self._live_point = (point.x, point.y)
         W.SetWindowPos(hwnd, W.HWND_TOPMOST, x, y, width, height, W.SWP_NOACTIVATE)
         W.ShowWindow(hwnd, W.SW_SHOWNOACTIVATE)
         W.InvalidateRect(hwnd, None, True)
         W.KillTimer(hwnd, _TIMER_ID)  # a live line has no auto-hide of its own
         W.SetTimer(hwnd, _LIVE_TIMER_ID, live.interval_ms, None)
+
+    def _on_dpi_changed(self, hwnd: int, wparam: int, lparam: int) -> None:
+        """Windows has rescaled this window; re-measure the live line at the new DPI.
+
+        The second half of the BACKLOG item 23 fix, and the one case where re-measuring a
+        live line mid-run is right rather than the jitter `show_live` refuses to allow: a
+        window whose scale has changed under it needs a different number of pixels to be
+        the *same* size, so leaving the geometry frozen here is what would make it move.
+        It cannot happen during an ordinary recording anyway -- the OSD is click-through
+        and never dragged, so this arrives only when the display's own scaling changes or
+        when `SetWindowPos` has just carried the window to another monitor, and in the
+        second case `_target_monitor` has already measured for where it landed and this
+        recomputes the same numbers.
+
+        The position Windows suggests (lparam) is honoured and only the size recomputed:
+        the suggestion is where the window has to be to stay on the new monitor, which is
+        exactly what `_place` was trying to achieve.
+        """
+        with self._lock:
+            live = self._live
+        if live is None:
+            return
+        dpi = wparam & 0xFFFF or W.dpi_for_window(hwnd)
+        width, height = self._measure_live(live, dpi)
+        self._live_size, self._live_dpi = (width, height), dpi
+        suggested = ctypes.cast(lparam, ctypes.POINTER(W.RECT))
+        x, y = (suggested[0].left, suggested[0].top) if lparam else (0, 0)
+        flags = W.SWP_NOACTIVATE | (W.SWP_NOMOVE if not lparam else 0)
+        W.SetWindowPos(hwnd, W.HWND_TOPMOST, x, y, width, height, flags)
+        W.InvalidateRect(hwnd, None, True)
 
     def _on_live_tick(self, hwnd: int) -> None:
         with self._lock:
@@ -491,7 +598,45 @@ class StatusWindow:
         if live is None:
             W.KillTimer(hwnd, _LIVE_TIMER_ID)  # a tick queued before the cancel landed
             return
-        self._poll(hwnd, live, repaint=True)
+        if self._poll(hwnd, live, repaint=True):
+            self._follow(hwnd, live)
+
+    def _follow(self, hwnd: int, live: _LiveMode) -> None:
+        """Keep the live line under the pointer for as long as it is up.
+
+        The owner's ask, 2026-08-29: the recording line was placed once, where the pointer
+        happened to be when the key went down, and then stayed there for the whole
+        recording, however far the mouse went afterwards. It follows now.
+
+        This moves the window and does not resize it, which is the distinction the frozen
+        geometry has always actually been about -- a box that changes width when the
+        counter goes `9.9s` -> `10.1s` is unreadable, a box that follows the mouse is not.
+        The one thing that *does* re-measure here is crossing onto a monitor at another
+        scale, where holding the pixel size would change the size on screen; that is the
+        same exception `WM_DPICHANGED` is, arrived at from the other direction, and it
+        reuses the same two fields rather than inventing a second rule.
+
+        Nothing happens at all while the pointer is still, which is the common case during
+        a dictation -- you are talking, not moving the mouse. When it has moved, the cost
+        on the keyboard hook's own thread is **23 us median, 115 us max**, measured here
+        over 300 calls (`GetCursorPos` + `MonitorFromPoint` + `GetDpiForMonitor` +
+        `GetMonitorInfo` + `SetWindowPos`), against that thread's 300 ms ceiling. The
+        resolve half alone is 4.3 us, so the early return is nearly free.
+
+        Under `OSD_POSITION = "bottom-right"` there is nothing to chase: the line is
+        pinned to a corner of whichever monitor the pointer is on, so only a *monitor*
+        change moves it -- which `_place` already decides from the same three inputs, so
+        this needs no branch for it.
+        """
+        point, monitor, dpi = self._target_monitor()
+        if (point.x, point.y) == self._live_point and dpi == self._live_dpi:
+            return
+        self._live_point = (point.x, point.y)
+        if dpi != self._live_dpi:
+            self._live_size, self._live_dpi = self._measure_live(live, dpi), dpi
+        width, height = self._live_size
+        x, y = self._place(width, height, point, monitor)
+        W.SetWindowPos(hwnd, W.HWND_TOPMOST, x, y, width, height, W.SWP_NOACTIVATE)
 
     def _poll(self, hwnd: int, live: _LiveMode, *, repaint: bool) -> bool:
         """One provider call. False means live mode is over and its timer is gone."""
@@ -528,7 +673,16 @@ class StatusWindow:
         try:
             rect = W.RECT()
             W.GetClientRect(hwnd, ctypes.byref(rect))
-            W.FillRect(hdc, ctypes.byref(rect), self._bg_brush)
+            # The banner. `error` on a static line and `alert` on a live one are the
+            # same signal to the person watching -- "this is not the normal course of
+            # things" -- so they paint the same way, and the whole window changes colour
+            # rather than just its text. Salmon-on-charcoal was what both used to be, and
+            # it is not enough: the owner dictated three takes that recognised nothing
+            # with the OSD in view the whole time and read it as an ordinary status line.
+            # Resolved before the fill, because the fill is the part that has to know.
+            alert = frame[3] if frame is not None else error
+            W.FillRect(hdc, ctypes.byref(rect),
+                       self._alert_brush if alert else self._bg_brush)
             dpi = W.dpi_for_window(hwnd)
             if frame is not None:
                 self._paint_live(hdc, rect, dpi, frame)
@@ -540,7 +694,7 @@ class StatusWindow:
                 text_bottom -= bar_h + _BAR_GAP * dpi // 96
             old = W.SelectObject(hdc, self._font(dpi))
             W.SetBkMode(hdc, W.TRANSPARENT)
-            W.SetTextColor(hdc, W.rgb(cfg.OSD_FG_ERROR if error else cfg.OSD_FG))
+            W.SetTextColor(hdc, W.rgb(cfg.OSD_FG_ON_ALERT if error else cfg.OSD_FG))
             inner = W.RECT(pad, pad, rect.right - pad, text_bottom)
             W.DrawTextW(hdc, text, -1, ctypes.byref(inner),
                         W.DT_LEFT | W.DT_WORDBREAK | W.DT_NOPREFIX)
@@ -552,9 +706,10 @@ class StatusWindow:
     def _paint_live(self, hdc: int, rect: W.RECT, dpi: int, frame: LiveFrame) -> None:
         label, value, progress, alert = frame
         pad = _PADDING * dpi // 96
-        band = W.RECT(pad, pad, rect.right - pad, live_text_bottom(rect.bottom, dpi))
+        band = W.RECT(live_text_left(dpi), pad, rect.right - pad,
+                      live_text_bottom(rect.bottom, dpi))
         W.SetBkMode(hdc, W.TRANSPARENT)
-        W.SetTextColor(hdc, W.rgb(cfg.OSD_FG_ERROR if alert else cfg.OSD_FG))
+        W.SetTextColor(hdc, W.rgb(cfg.OSD_FG_ON_ALERT if alert else cfg.OSD_FG))
         old = W.SelectObject(hdc, self._font(dpi))
         # Measured before it is drawn, so the value follows the label as it is on this
         # tick rather than the widest one the template allows for -- a plain "REC" would
@@ -586,9 +741,10 @@ class StatusWindow:
                      progress: float | None) -> None:
         """The recording line's level: a microphone filling from the bottom.
 
-        Nothing at all until a real level sample exists (`progress is None`) -- the strip
-        stays reserved by `live_size` regardless, so the window does not grow when the
-        first sample lands. Otherwise the cached region becomes the clip and two
+        Nothing at all until a real level sample exists (`progress is None`) -- the column
+        stays reserved by `live_size` regardless, so the window does not grow and the text
+        does not shift when the first sample lands. Otherwise the cached region becomes
+        the clip and two
         `FillRect`s over the glyph's bounding box do the work: the track colour over the
         whole glyph, the fill colour over its bottom fraction. The clip is what makes the
         second rectangle look like the bottom of a microphone instead of a rectangle.
@@ -605,10 +761,9 @@ class StatusWindow:
         rgn = self._glyph(dpi)
         if not rgn:
             return
-        pad = _PADDING * dpi // 96
         width, height = glyph_box(dpi)
-        left = pad
-        top = rect.bottom - pad - height
+        left = _PADDING * dpi // 96
+        top = glyph_top(rect.bottom, dpi)
         # The region is cached at the origin and moved into place for the duration of the
         # paint, then moved back -- one region per DPI, not one per window position, and
         # `OffsetRgn` is cheaper than rebuilding it. The finally is not decoration: an

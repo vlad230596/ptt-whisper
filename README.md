@@ -11,8 +11,8 @@
 
 Hold **F1**, speak, release. The text appears at the caret in whatever window you were
 looking at when you started talking — usually about half a second after you let go. Press
-**F2** afterwards to rate that dictation, or to fix a bad paste in place, select the
-correction, and record it in one keystroke.
+**F2** to show the review window on that dictation — replay it, rate it, fix the text, or
+decode it again under different settings — and F2 again to hide it.
 
 Whisper `large-v3` via faster-whisper, resident in VRAM, running on your own GPU. Nothing
 is uploaded, nothing is logged anywhere but this folder, and the whole thing keeps working
@@ -128,10 +128,12 @@ microphone](#choosing-the-microphone).
 ## Features
 
 - **Push-to-talk on a global hotkey**, hold-to-record, with an on-screen status line and a
-  tray icon that changes while recording. While the key is held the status line counts
-  the seconds and shows the microphone's live level as a bar, so a dead or muted input
-  is visible within a second or two instead of after the whole utterance -- and if the
-  level stays flat for five seconds it says so in words as well. It never cancels the
+  tray icon that changes while recording. While the key is held the status line reads
+  `[mic] REC 00:04.2` -- a little microphone that fills from the bottom with the input's
+  live level, beside the counter -- so a dead or muted input is visible within a second
+  or two instead of after the whole utterance, and if the level stays flat for five
+  seconds it says so in words as well. The line sits next to the pointer and follows it
+  while you speak. It never cancels the
   recording on that signal: quiet speech and a dead microphone are only told apart at
   a threshold, and a wrong guess would throw away a real dictation.
   The tray tooltip counts the same seconds, for when the status line is not where you
@@ -153,12 +155,12 @@ microphone](#choosing-the-microphone).
   — nothing plays on unheard. On by default (`PAUSE_MEDIA`); `PAUSE_MEDIA_APPS` narrows it
   to chosen players, and **`ptt devices`** prints the live session list with the ids to put
   in it.
-- **Instant feedback on the last dictation (F2).** Fix a bad paste in place, select the
-  correction, press F2: a small popup (Идеально / Нормально / Плохо) records a rating and,
-  if something was selected and it differs from what was archived, the correction too —
-  through the same mechanism `ptt review`/`ptt fix` use. Works with nothing selected too;
-  it just records the rating. See [Rating and correcting a
-  dictation](#rating-and-correcting-a-dictation).
+- **The review window, one key away (F2).** The dictation came out wrong: press F2 and it
+  is on screen, already selected, ready to be replayed, rated (Идеально / Нормально /
+  Плохо), corrected, or decoded again under different settings. F2 again hides it. The
+  window is built once and hidden rather than closed, so every appearance after the first
+  takes about a tenth of a second instead of the couple of seconds a fresh process costs.
+  See [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive).
 - **A settings window** (the tray menu's "Settings"), with a "Microphone" tab — one entry
   per physical jack rather than one per host API, saying which devices are silent,
   clipping, or refuse to open at all, and taking effect without a restart — plus "Model"
@@ -180,8 +182,8 @@ microphone](#choosing-the-microphone).
   word by word — red for what was removed, green for what was added, grey for what both
   agree on, so a lost full stop reads as one red mark instead of a wall of changed text.
   `ptt fix` is the console equivalent for the ten seconds right after a bad paste.
-- **622 tests**, including ones that build a real window and inject real keystrokes and
-  clicks into it, so focus handling, Ctrl+V/Ctrl+C and the rating popup are covered rather
+- **722 tests**, including ones that build a real window and inject real keystrokes and
+  clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
 ## Running it
@@ -202,6 +204,7 @@ ptt review                   # browse dataset/, replay, re-decode under new sett
 ptt fix                      # mark the most recent dictation correct, or open it to correct
 ptt fix --ok                 # mark it correct as-is, no editor
 ptt run                      # foreground, logs on the console
+ptt --version                # which build this checkout is
 ```
 
 `StartPushToTalk.cmd` and `Dev.cmd` still work and do the same as `ptt start` / `ptt run`.
@@ -219,6 +222,42 @@ ptt setup                    # re-run the install; changes nothing outside the p
 ptt setup --skip-model       # ...without touching models\
 ptt doctor                   # environment, packages, gpu, model, microphone, icons
 ```
+
+### Which build is running
+
+Nothing here is a version you maintain by hand. It comes from the git tag --
+`git describe --tags --always --dirty` in a checkout, and the tag baked in by
+`git archive` for a downloaded release, so `v1.2.3`, `v1.2.3-4-gabc1234` and
+`471ab98-dirty` are all things you may see.
+
+Next to it, wherever a *running* instance is being described, is **how long that instance
+has been up** -- the half that changes when you restart, and so the half that tells you
+whether the app in the tray is the one you just relaunched. The commit date is a separate
+thing, labelled as such: it does not move between restarts of the same commit.
+
+* The **first line of the tray menu**, greyed out, worked out each time you open the menu:
+
+  ```
+  PushToTalk 471ab98-dirty — running 3h 12m (since 20:22)
+  ```
+
+* **`ptt status`**:
+
+  ```
+  this checkout: PushToTalk 471ab98-dirty (commit 2026-08-27 09:41) [git]
+  running: yes (pid 16004)
+  running build: PushToTalk 471ab98-dirty
+  started: 2026-08-29 23:43:50 -- running 4s
+  ```
+
+  `this checkout` and `running build` are separate lines because an instance left running
+  from before your last edit is exactly the case worth catching. The start time is read
+  from Windows, not from anything the app publishes, so it is right even for an instance
+  started by an older build.
+
+* **`ptt --version`** and **`ptt doctor`**, which print the build with its commit date.
+* The **settings window's title bar**, and the first line of `logs\pushtotalk.log` for
+  each run.
 
 `ptt doctor` is the first thing to try when dictation stops working; it prints what it
 found at each step rather than a verdict. [deploy/DEPLOY.md](deploy/DEPLOY.md) has the
@@ -245,12 +284,12 @@ always works, since it comes from your own input.
 | Hotkey | What it does |
 | --- | --- |
 | **F1** (hold) | Record; release to transcribe and paste |
-| **F2** | Rate the last dictation, and record a correction if you selected one — see [Rating and correcting a dictation](#rating-and-correcting-a-dictation) |
+| **F2** | Show the review window on the newest dictation; press it again to hide it — see [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive) |
 
-Settings, Review dataset and Quit have no hotkey at all — they are tray-menu clicks only,
-which was always true regardless of whether a chord happened to also be bound. The tray
-menu still says **Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review
-dataset** (`ptt review`, as its own process).
+Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
+true regardless of whether a chord happened to also be bound. The tray menu still says
+**Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review dataset**, which
+shows the same window F2 does.
 
 `ptt devices` replaces the old device-list/media-session hotkey, and there is no test
 mode any more -- both were console-era debugging aids the chooser and the `dataset/`
@@ -317,40 +356,32 @@ immediately, same as the microphone. The window says which applies after you sav
 Developed against an RTX 5080, where `float16` is mandatory (see [Built
 on](#built-on)) — a machine with a different GPU is exactly what this section is for.
 
-A third tab, **"Hotkeys"**, shows the two bindings that still have a chord — dictate, and
-rate the last dictation (F2, see [Rating and correcting a
-dictation](#rating-and-correcting-a-dictation)) — pre-filled from whichever of
+A third tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
+or hide the review window (F2, see [Reviewing and correcting the
+archive](#reviewing-and-correcting-the-archive)) — pre-filled from whichever of
 `settings.json` or `config.py` is in force, editable, and validated the same way a chord
 typed at the keyboard would be (`hotkeys.parse_chord`), including a check that the two
 do not end up on the same key *and* the same modifiers (`Ctrl+Alt+M` and `Alt+Ctrl+M`
 collide; `F1` and `Ctrl+Alt+F1` do not — the latter is the documented, intentional
 exception where a chord on `HOTKEY_REC`'s own key wins over dictation whenever its
-modifiers are held). Settings, Review dataset and Quit have no chord to show here any
-more — they are tray-menu clicks only. Unlike the ASR fields,
+modifiers are held). Settings and Quit have no chord to show here — they are tray-menu
+clicks only. Unlike the ASR fields,
 there is no live half here: every save is restart-only, because the keyboard hook is
 built once when PushToTalk starts and there is no live teardown/reinstall of it — the
 window says so on every successful save.
 
-## Rating and correcting a dictation
-
-Press **F2** any time after a dictation to rate it: dictate, notice the paste has an
-error, fix it in place in whatever app you're in, select the corrected text, press F2. A
-small popup appears with three choices — **Идеально / Нормально / Плохо** — shown whether
-or not anything happened to be selected. If something was selected, it is captured (a
-synthetic Ctrl+C, told apart from "nothing selected" by the clipboard's own change
-counter, then the clipboard is put back exactly as it was — this is a read, not a paste,
-so whatever you actually had copied is still there afterwards) and, if it differs from
-the original transcript, saved as the correction — the same field of `<stamp>.json` that
-`ptt review`/`ptt fix` write, alongside the rating for whichever button you clicked. If
-nothing was selected, the click just records the rating. F2 rates
-whichever dictation this run of PushToTalk made most recently; if you haven't dictated
-anything yet this run, it says so instead of opening the popup.
-
 ## Reviewing and correcting the archive
 
-**`ptt review`** opens a standalone window over `dataset/`. The top half is the archive:
-search the dictations by their text, select one to see everything recorded about it, and
-replay its audio. The table shows the verdict, any F2 rating, how many decodes are on
+**F2**, the tray's **Review dataset** and **`ptt review`** all show the same window over
+`dataset/`. F2 is the fast path: it selects the newest dictation, and pressing it again
+hides the window. Closing it — the X, Escape, or the **Hide** button — hides it too: the
+process stays alive, so the next F2 takes about a tenth of a second instead of the couple
+of seconds building it costs, and it ends when PushToTalk does.
+
+The top half is the archive: search the dictations by their text, select one to see
+everything recorded about it, and replay its audio. Rate the selected recording right
+there — **Идеально / Нормально / Плохо**, written into its `<stamp>.json`. The table
+shows the verdict, the rating, how many decodes are on
 file, character count, recording duration, real ASR decode time, and a flag ("!" for the
 exact unpunctuated/all-caps shape this project has been chasing, "[raw]" when the
 hallucination filter dropped something).
@@ -397,9 +428,8 @@ as-is; `ptt fix <stamp>` targets a specific one; `ptt fix` with neither seeds a
 in which case it is left alone) and opens it in the default editor — save it there to
 record the correction. That scratch file is the one exception to "exactly two files per
 recording": `os.startfile` hands the editor a path and returns, so there has to be a path
-whose contents an ordinary Ctrl+S turns into a correction.
-F2 above is the same idea reachable without leaving the keyboard, for right after a paste
-rather than a later session.
+whose contents an ordinary Ctrl+S turns into a correction. F2 is the same idea without
+the console, for right after a bad paste rather than in a later session.
 
 None of this is a fine-tuning pipeline yet; it is the material one would need for one,
 and the browsing/correcting/re-running half of BACKLOG.md item 6. The other half —
@@ -421,8 +451,8 @@ run before and after a change to `HOTWORDS` or the model — is still open.
    the previous contents are not put back.
 7. The utterance is archived to `dataset/` as two files: the `.mp3` and one `.json`
    holding the transcript, the recording duration, the real ASR decode time, and the
-   exact settings that produced it. Pressing F2 afterwards records your rating, and your
-   correction if you selected one, into the same file. The JSON keeps a *list* of
+   exact settings that produced it. Pressing F2 puts that recording on screen, where a
+   rating or a correction goes into the same file. The JSON keeps a *list* of
    decodes, so the same recording can be re-decoded later under different settings
    without losing what is already there. There is nothing else on disk per recording:
    exactly the `.mp3` and the `.json`. Recordings archived in the older multi-file format
@@ -480,11 +510,6 @@ step-over stop working while this runs, and so does any app's own F1-as-Help. Ch
 `HOTKEY_REC`; see the note above about it being a poor default (the same tradeoff `F8`
 used to be).
 
-**F2's selection capture only recognises plain text.** If the foreground app answers
-Ctrl+C with something other than plain text (an image, a rich-only format), it looks
-exactly like "nothing was selected" — the rating is still recorded, only the correction is
-skipped.
-
 **Elevated windows need the elevated autostart.** An ordinary process cannot install a
 hook that sees input destined for a higher-integrity window.
 
@@ -506,13 +531,13 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 372 tests, ~12 s
+uv run pytest                        # 798 tests, ~24 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
 
 The paste tests build their own window with an edit control and inject real keystrokes
-and clicks into it, so focus handling, Ctrl+V/Ctrl+C and the F2 rating popup are covered
+and clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered
 rather than assumed. `selftest.py` starts the actual program and presses F1 for real —
 the hook only ignores input carrying its own signature in `dwExtraInfo`, which is what
 makes that possible. Run it in a quiet room and keep your hands off the keyboard.
@@ -550,12 +575,13 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, verdicts, ratings, timing) |
 | `presets.py` | Named ASR override sets, shared by `ptt review` and `tools/sweep.py` |
 | `textdiff.py` | Word-level diff of two transcripts, for the review window's split view |
-| `review.py` | The dataset review window (`ptt review`): browse, replay, re-decode, split-screen diff, correct |
-| `rating.py` | The F2 popup: rate the last dictation, capture a correction |
+| `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode, split-screen diff, correct |
+| `reviewipc.py` | The loopback channel between app and window: borrow the loaded model, show/hide |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |
 | `cudalibs.py` | Loading the pip CUDA libraries so CTranslate2 can find them |
 | `cli.py` | The `ptt` commands |
+| `version.py` | Which build this is, resolved from the git tag rather than typed in |
 | `service.py` | Start/stop/status of the background instance, autostart entries |
 | `setup.py` | First-run install: model, icons, PATH, autostart |
 | `doctor.py` | Every check a fresh machine can fail, in the order the app hits them |

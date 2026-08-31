@@ -30,9 +30,38 @@ _FIRST_CMD = 0x1000
 
 @dataclass(slots=True)
 class MenuItem:
-    label: str
+    """One line of the tray menu.
+
+    `enabled=False` greys the line out: Windows then refuses to return it from
+    `TrackPopupMenu` at all, so such an item is a label and nothing else. That is what
+    the build line at the top of the menu is -- something to read, not something to
+    click -- and it is why a disabled item's `action` is never called.
+
+    `label` may be a callable, evaluated each time the menu is opened. The menu is built
+    once at startup and shown for the life of the app, so a plain string cannot carry
+    anything that moves -- and the one thing that line most needs to carry, how long this
+    instance has been running, moves every second.
+    """
+
+    label: str | Callable[[], str]
     action: Callable[[], None]
     checked: Callable[[], bool] | None = None
+    enabled: bool = True
+
+    def text(self) -> str:
+        """The label as it should appear right now.
+
+        A callable that raises must not take the tray menu down with it -- the menu is
+        the only way to reach Quit -- so a failure degrades to the marker below and the
+        rest of the menu still opens.
+        """
+        if not callable(self.label):
+            return self.label
+        try:
+            return self.label()
+        except Exception:
+            log.exception("tray menu label failed")
+            return "(unavailable)"
 
 
 class Tray:
@@ -42,8 +71,10 @@ class Tray:
         items: list[MenuItem],
         idle_icon: str | None = None,
         active_icon: str | None = None,
+        window_text: str | None = None,
     ) -> None:
         self._items = items
+        self._window_text = window_text or CLASS_NAME
         self._status_lock = threading.Lock()
         self._proc = W.WNDPROC(self._wndproc)
         self._hwnd = self._create_window()
@@ -93,7 +124,12 @@ class Tray:
         wc.lpszClassName = CLASS_NAME
         if not W.RegisterClassExW(ctypes.byref(wc)):
             W.raise_last_error("RegisterClassEx(tray)")
-        hwnd = W.CreateWindowExW(0, CLASS_NAME, CLASS_NAME, 0, 0, 0, 0, 0,
+        # The window *text* is not decoration here: it is how `ptt status` learns which
+        # build the running instance is, from a console, with no IPC and no PID file --
+        # `service.instance_build()` reads it back. The window is still found by its
+        # class name, which is what `service.find_instance()` matches on, so what goes in
+        # the text is free.
+        hwnd = W.CreateWindowExW(0, CLASS_NAME, self._window_text, 0, 0, 0, 0, 0,
                                  None, None, wc.hInstance, None)
         if not hwnd:
             W.raise_last_error("CreateWindowEx(tray)")
@@ -136,13 +172,16 @@ class Tray:
         menu = W.CreatePopupMenu()
         try:
             for index, item in enumerate(self._items):
-                if item.label == "-":
+                label = item.text()
+                if label == "-":
                     W.AppendMenuW(menu, W.MF_SEPARATOR, 0, None)
                     continue
                 flags = W.MF_STRING
                 if item.checked is not None and item.checked():
                     flags |= W.MF_CHECKED
-                W.AppendMenuW(menu, flags, _FIRST_CMD + index, item.label)
+                if not item.enabled:
+                    flags |= W.MF_GRAYED
+                W.AppendMenuW(menu, flags, _FIRST_CMD + index, label)
             point = W.POINT()
             W.GetCursorPos(ctypes.byref(point))
             # Required by TrackPopupMenu, or the menu never gets a chance to close.

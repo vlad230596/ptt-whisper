@@ -13,7 +13,7 @@ per-machine because they depend on the GPU installed, or are worth trying out li
 before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
 `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`, `audio_source` --
 one small group of its own, `raw_capture_keep`, and two hotkey overrides,
-`hotkey_rec`, `hotkey_mark`. `float16` is mandatory on this machine's RTX
+`hotkey_rec`, `hotkey_review`. `float16` is mandatory on this machine's RTX
 5080 (sm_120 has no int8
 kernels -- see config.py), but a different GPU may support int8 just fine, and
 hand-editing Python to change it on a second machine is exactly the friction this file
@@ -50,10 +50,12 @@ The two `hotkey_*` keys are a third restart tier of their own: `app.py` reads th
 startup to build the keyboard hook, so a change here needs a restart same as
 `compute_type`/`model_dir` do, but for a different reason -- there is no live
 teardown/reinstall of `WH_KEYBOARD_LL` (that is real, separate work, tracked in
-BACKLOG.md), not because the model is resident. Settings/Review/Quit dropped their own
-chords entirely (tray-click only, see app.py); the hotkeys tab that used to also expose
-`hotkey_mic`/`hotkey_quit`/`hotkey_review` shrank to match -- there is nothing left to
-override for actions that have no chord.
+BACKLOG.md), not because the model is resident. Settings and Quit have no chord at all
+(tray-click only, see app.py); the hotkeys tab that used to also expose
+`hotkey_mic`/`hotkey_quit` shrank to match -- there is nothing left to override for
+actions that have no chord. `hotkey_review` is F2, and since 2026-08-28 it opens (and
+hides) the review window rather than rating the last dictation, which is why the key it
+replaced -- `hotkey_mark` -- is still read as a fallback below.
 
 Two rules make the split debuggable rather than confusing:
 
@@ -112,11 +114,19 @@ _ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batc
 # validation (parse_chord + the cross-key duplicate check) has nothing to do with the
 # ASR one. Folding them into set_asr_override would blur a distinction that matters --
 # see the module docstring.
-_HOTKEY_KEYS = ("hotkey_rec", "hotkey_mark")
+_HOTKEY_KEYS = ("hotkey_rec", "hotkey_review")
 _HOTKEY_CFG_NAMES = {
     "hotkey_rec": "HOTKEY_REC",
-    "hotkey_mark": "HOTKEY_MARK",
+    "hotkey_review": "HOTKEY_REVIEW",
 }
+
+# `hotkey_review` was called `hotkey_mark` for the eight days F2 rated the last dictation
+# instead of opening the review window (2026-08-20 to 2026-08-28). A file written in that
+# window would otherwise go silently unread, which is the one thing this file must never
+# do -- so the old key is still honoured when the new one is absent, and says so in the
+# log. Read-only: `set_hotkeys` never writes it back, so the first save in the chooser
+# retires it.
+_LEGACY_HOTKEY_KEYS = {"hotkey_review": "hotkey_mark"}
 
 # Also parallel to _ASR_KEYS, and kept separate for the same shape of reason as
 # _HOTKEY_KEYS: `raw_capture_keep` never reaches Engine.transcribe(), it only tells
@@ -241,7 +251,13 @@ def _effective_str(
     key: str, cfg_name: str, *,
     valid: tuple[str, ...] | None = None, override: str | Path | None = None,
 ) -> tuple[str, str]:
-    value = load(override).get(key)
+    data = load(override)
+    value = data.get(key)
+    legacy = _LEGACY_HOTKEY_KEYS.get(key)
+    if value is None and legacy is not None and data.get(legacy) is not None:
+        log.info("%s is not set in %s; using the retired %s instead",
+                 key, path(override), legacy)
+        value = data.get(legacy)
     if isinstance(value, str) and value.strip():
         candidate = value.strip()
         if valid is None or candidate in valid:
@@ -464,7 +480,13 @@ def _effective_hotkey(key: str, cfg_name: str,
     """Same shape as `_effective_str`, but "valid" here means "parses as a chord" rather
     than "is one of a fixed list" -- there is no closed set of hotkey specs the way there
     is for compute_type or batch_mode."""
-    value = load(override).get(key)
+    data = load(override)
+    value = data.get(key)
+    legacy = _LEGACY_HOTKEY_KEYS.get(key)
+    if value is None and legacy is not None and data.get(legacy) is not None:
+        log.info("%s is not set in %s; using the retired %s instead",
+                 key, path(override), legacy)
+        value = data.get(legacy)
     if isinstance(value, str) and value.strip():
         candidate = value.strip()
         try:
@@ -483,12 +505,12 @@ def effective_hotkey_rec(override: str | Path | None = None) -> tuple[str, str]:
     return _effective_hotkey("hotkey_rec", "HOTKEY_REC", override)
 
 
-def effective_hotkey_mark(override: str | Path | None = None) -> tuple[str, str]:
-    return _effective_hotkey("hotkey_mark", "HOTKEY_MARK", override)
+def effective_hotkey_review(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_hotkey("hotkey_review", "HOTKEY_REVIEW", override)
 
 
 def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
-    """Validate and save whichever of hotkey_rec/hotkey_mark are passed, in one write.
+    """Validate and save whichever of hotkey_rec/hotkey_review are passed, in one write.
     View-and-restart only: nothing here touches the live keyboard hook, which app.py
     builds once at startup from these same two `effective_hotkey_*()` accessors -- see
     the module docstring and CLAUDE.md for why live re-registration is separate, open
@@ -508,7 +530,7 @@ def set_hotkeys(override: str | Path | None = None, **kwargs: Any) -> bool:
 
     accessors = {
         "hotkey_rec": effective_hotkey_rec,
-        "hotkey_mark": effective_hotkey_mark,
+        "hotkey_review": effective_hotkey_review,
     }
 
     values: dict[str, Any] = {}

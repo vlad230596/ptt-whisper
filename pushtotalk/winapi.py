@@ -18,8 +18,20 @@ kernel32 = WinDLL("kernel32", use_last_error=True)
 gdi32 = WinDLL("gdi32", use_last_error=True)
 shell32 = WinDLL("shell32", use_last_error=True)
 ole32 = WinDLL("ole32", use_last_error=True)
+# shcore is loaded on demand, unlike the five above: it holds exactly one function this
+# program calls (GetDpiForMonitor) and is not present at all before Windows 8.1, so a
+# failure to load it must degrade to `system_dpi()` rather than stop the import.
+_shcore_dll: WinDLL | None = None
+
+
+def _shcore() -> WinDLL:
+    global _shcore_dll
+    if _shcore_dll is None:
+        _shcore_dll = WinDLL("shcore", use_last_error=True)
+    return _shcore_dll
 
 ULONG_PTR = ctypes.c_size_t
+LONG_PTR = ctypes.c_ssize_t
 LRESULT = ctypes.c_ssize_t
 
 # Re-exported so callers need not import ctypes.wintypes themselves.
@@ -47,6 +59,10 @@ WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDOWN = 0x0201
 WM_MOUSEACTIVATE = 0x0021
+# Sent to a per-monitor-DPI-aware window when it lands on a monitor with a different
+# scale. wparam's low word is the new dpi; lparam points at the rectangle Windows
+# suggests for it. See osd.StatusWindow._on_dpi_changed.
+WM_DPICHANGED = 0x02E0
 MA_ACTIVATE = 1
 MA_NOACTIVATE = 3
 
@@ -64,10 +80,13 @@ WS_EX_LAYERED = 0x00080000
 WS_EX_NOACTIVATE = 0x08000000
 
 SW_HIDE = 0
+SW_SHOW = 5
 SW_SHOWNOACTIVATE = 4
 SW_RESTORE = 9
 
 SWP_NOACTIVATE = 0x0010
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 HWND_TOPMOST = -1
 
@@ -91,6 +110,7 @@ KEYEVENTF_SCANCODE = 0x0008
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
 MONITOR_DEFAULTTONEAREST = 2
+MDT_EFFECTIVE_DPI = 0  # GetDpiForMonitor: the scale the user actually chose
 
 NIM_ADD = 0
 NIM_MODIFY = 1
@@ -105,6 +125,7 @@ MF_STRING = 0x0000
 MF_SEPARATOR = 0x0800
 MF_CHECKED = 0x0008
 MF_UNCHECKED = 0x0000
+MF_GRAYED = 0x0001
 TPM_RIGHTBUTTON = 0x0002
 TPM_RETURNCMD = 0x0100
 
@@ -286,6 +307,12 @@ LoadImageW = _decl(user32, "LoadImageW", w.HANDLE, w.HINSTANCE, w.LPCWSTR,
                    w.UINT, ctypes.c_int, ctypes.c_int, w.UINT)
 DestroyIcon = _decl(user32, "DestroyIcon", w.BOOL, w.HICON)
 FindWindowW = _decl(user32, "FindWindowW", w.HWND, w.LPCWSTR, w.LPCWSTR)
+# The enumerating form: with a NULL parent it walks top-level windows, resuming after
+# `hwndChildAfter`. review.py needs it because FindWindowW returns whichever window with
+# that title Windows finds first, and a stale review process from an older build has the
+# same title as this one's -- see review.py's _find_own_window.
+FindWindowExW = _decl(user32, "FindWindowExW", w.HWND,
+                      w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR)
 GetSystemMetrics = _decl(user32, "GetSystemMetrics", ctypes.c_int, ctypes.c_int)
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
@@ -300,6 +327,31 @@ BringWindowToTop = _decl(user32, "BringWindowToTop", w.BOOL, w.HWND)
 IsWindow = _decl(user32, "IsWindow", w.BOOL, w.HWND)
 IsWindowVisible = _decl(user32, "IsWindowVisible", w.BOOL, w.HWND)
 IsIconic = _decl(user32, "IsIconic", w.BOOL, w.HWND)
+
+# Subclassing someone else's window: replace its WNDPROC, keep the old one, and chain to
+# it for everything not handled. review.py uses exactly this and nothing else does -- Dear
+# PyGui owns its viewport's window, and intercepting WM_CLOSE there is what turns the
+# title bar's X into "hide" instead of "exit the process" without forking Dear PyGui or
+# polling for a window that has already gone. `...Ptr` is the 64-bit form; the returned
+# value is the previous WNDPROC and must be passed to CallWindowProc, never to
+# DefWindowProc, or the real window procedure is skipped.
+#
+# **The A forms, not the W ones, and that is not a typo.** `SetWindowLongPtrW` on a window
+# whose procedure is currently ANSI does not merely install a procedure: it *converts the
+# window to Unicode*, and Windows then stops translating WM_CHAR for it the way its owner
+# expects. Dear PyGui's viewport window is an ANSI window (`IsWindowUnicode` is false on a
+# freshly created one, measured), so subclassing it with the W form silently broke every
+# non-Latin character typed into it -- "Привет" arrived as "Ïðèâåò", the cp1251 bytes read
+# back as Latin-1 codepoints. The A form leaves the window ANSI and the characters intact.
+# Verified across all four setter/chain combinations plus comctl32's `SetWindowSubclass`
+# (which uses the W form internally and is broken the same way): the *setter* is what
+# decides, and only the two A-setter variants keep Cyrillic working.
+GWLP_WNDPROC = -4
+SetWindowLongPtrA = _decl(user32, "SetWindowLongPtrA", LONG_PTR,
+                          w.HWND, ctypes.c_int, LONG_PTR)
+CallWindowProcA = _decl(user32, "CallWindowProcA", LRESULT,
+                        LONG_PTR, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+IsWindowUnicode = _decl(user32, "IsWindowUnicode", w.BOOL, w.HWND)
 AttachThreadInput = _decl(user32, "AttachThreadInput", w.BOOL, w.DWORD, w.DWORD, w.BOOL)
 GetWindowThreadProcessId = _decl(user32, "GetWindowThreadProcessId", w.DWORD,
                                  w.HWND, POINTER(w.DWORD))
@@ -307,6 +359,9 @@ GetWindowTextW = _decl(user32, "GetWindowTextW", ctypes.c_int,
                        w.HWND, w.LPWSTR, ctypes.c_int)
 GetCurrentThreadId = _decl(kernel32, "GetCurrentThreadId", w.DWORD)
 GetModuleHandleW = _decl(kernel32, "GetModuleHandleW", w.HMODULE, w.LPCWSTR)
+# 0 when this process has no console at all. Non-zero does not mean the window is
+# visible -- CREATE_NO_WINDOW gives a process a console whose window never shows.
+GetConsoleWindow = _decl(kernel32, "GetConsoleWindow", w.HWND)
 
 # ------------------------------- input --------------------------------------
 SendInput = _decl(user32, "SendInput", w.UINT, w.UINT, POINTER(INPUT), ctypes.c_int)
@@ -324,8 +379,10 @@ GetClipboardFormatNameW = _decl(user32, "GetClipboardFormatNameW", ctypes.c_int,
                                 w.UINT, w.LPWSTR, ctypes.c_int)
 RegisterClipboardFormatW = _decl(user32, "RegisterClipboardFormatW", w.UINT, w.LPCWSTR)
 # Bumped by Windows every time the clipboard's *content* changes (not on every open/close),
-# which is what lets rating.py's F2 flow tell a real Ctrl+C copy apart from "nothing was
-# selected, so Ctrl+C did nothing" -- the latter leaves this number exactly where it was.
+# which is what lets a synthetic-Ctrl+C selection peek tell a real copy apart from "nothing
+# was selected, so Ctrl+C did nothing" -- the latter leaves this number exactly where it
+# was. Unused since F2 stopped capturing selections (2026-08-28); kept with
+# paste.send_ctrl_c/read_clipboard_text, which are tested primitives, not app policy.
 GetClipboardSequenceNumber = _decl(user32, "GetClipboardSequenceNumber", w.DWORD)
 GlobalAlloc = _decl(kernel32, "GlobalAlloc", w.HGLOBAL, w.UINT, ctypes.c_size_t)
 GlobalFree = _decl(kernel32, "GlobalFree", w.HGLOBAL, w.HGLOBAL)
@@ -382,7 +439,7 @@ NULLREGION = 1
 GetCursorPos = _decl(user32, "GetCursorPos", w.BOOL, POINTER(w.POINT))
 MonitorFromPoint = _decl(user32, "MonitorFromPoint", w.HANDLE, w.POINT, w.DWORD)
 GetMonitorInfoW = _decl(user32, "GetMonitorInfoW", w.BOOL, w.HANDLE, POINTER(MONITORINFO))
-# Used by rating.py's hit test -- POINT is passed by value, matching the real Win32
+# POINT is passed by value, matching the real Win32
 # signature (BOOL PtInRect(const RECT*, POINT)).
 PtInRect = _decl(user32, "PtInRect", w.BOOL, POINTER(w.RECT), w.POINT)
 
@@ -412,6 +469,18 @@ GetSidSubAuthority = _decl(advapi32, "GetSidSubAuthority", POINTER(w.DWORD),
                            w.LPVOID, w.DWORD)
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+# 1601-01-01 to 1970-01-01, in the 100 ns ticks FILETIME counts.
+_EPOCH_DELTA_100NS = 116444736000000000
+
+
+class FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", w.DWORD), ("dwHighDateTime", w.DWORD)]
+
+
+GetProcessTimes = _decl(kernel32, "GetProcessTimes", w.BOOL, w.HANDLE,
+                        POINTER(FILETIME), POINTER(FILETIME), POINTER(FILETIME),
+                        POINTER(FILETIME))
 TOKEN_QUERY = 0x0008
 _TOKEN_INTEGRITY_LEVEL = 25
 SECURITY_MANDATORY_MEDIUM_RID = 0x2000
@@ -458,6 +527,32 @@ def process_integrity_level(pid: int) -> int | None:
             CloseHandle(token)
     finally:
         CloseHandle(handle)
+
+
+def process_start_time(pid: int) -> float | None:
+    """When that process was created, as a POSIX timestamp, or None.
+
+    Asked of Windows rather than of anything the process publishes about itself, so it
+    answers for an instance started by an older build too -- which is exactly the
+    instance whose age you want to know.
+
+    `GetProcessTimes` reports creation in UTC 100-nanosecond ticks since 1601-01-01;
+    `_EPOCH_DELTA_100NS` is the offset to the Unix epoch.
+    """
+    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created, exited, kernel, user = (FILETIME() for _ in range(4))
+        if not GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                               ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+    finally:
+        CloseHandle(handle)
+    ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+    if not ticks:
+        return None
+    return (ticks - _EPOCH_DELTA_100NS) / 1e7
 
 
 def current_integrity_level() -> int | None:
@@ -529,6 +624,27 @@ def dpi_for_window(hwnd: int) -> int:
         return fn(hwnd) or 96
     except (AttributeError, OSError):
         return 96
+
+
+def dpi_for_monitor(monitor: int) -> int:
+    """Effective DPI of `monitor`, for a window that is not on it yet.
+
+    `dpi_for_window` answers for the monitor a window is on *now*, which is the wrong
+    question whenever the size has to be decided before the move -- the OSD measures
+    itself, then places itself under the pointer, which may be on a monitor at another
+    scale (see `osd.StatusWindow._on_live_start`). Falls back to the primary monitor's
+    DPI rather than to a bare 96: on a single-monitor 144-dpi machine that guess is right
+    and 96 would be wrong.
+    """
+    try:
+        fn = _decl(_shcore(), "GetDpiForMonitor", ctypes.c_long, w.HANDLE, ctypes.c_int,
+                   POINTER(w.UINT), POINTER(w.UINT))
+        x, y = w.UINT(), w.UINT()
+        if fn(monitor, MDT_EFFECTIVE_DPI, ctypes.byref(x), ctypes.byref(y)) == 0:
+            return x.value or system_dpi()
+    except (AttributeError, OSError):
+        pass
+    return system_dpi()
 
 
 def window_title(hwnd: int) -> str:

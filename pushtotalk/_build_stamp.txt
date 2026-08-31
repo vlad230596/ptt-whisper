@@ -1,0 +1,6 @@
+# Filled in by `git archive` -- see .gitattributes and version.py.
+# In a working copy these stay as the literal placeholders below, which is the signal
+# to ask git directly instead.
+describe: $Format:%(describe:tags)$
+commit: $Format:%H$
+date: $Format:%cI$

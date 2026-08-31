@@ -271,32 +271,52 @@ REVIEW_IPC_HOST = "127.0.0.1"
 REVIEW_IPC_PORT = 51873  # arbitrary high port, unregistered with IANA
 REVIEW_IPC_TIMEOUT_SEC = 120.0  # connect + one full decode; generous, decoding is slow
 
+# The second, opposite-direction channel on the same loopback-only terms: app.py -> the
+# review process, so F2 and the tray item can raise (or hide) a window that is already
+# built instead of paying for a new process every time -- see reviewipc.serve_commands
+# and review.py's own "the window is hidden, not closed" section. A different port from
+# REVIEW_IPC_PORT because the two servers live in *different processes*, and because a
+# refused connection here is exactly how app.py learns there is no review process to talk
+# to yet. The timeout is short on purpose: nothing behind it decodes anything, it only
+# sets a flag the render loop picks up on its next frame, so a slow answer means the
+# process is wedged and spawning a fresh one is the better move.
+REVIEW_UI_PORT = 51874
+REVIEW_UI_TIMEOUT_SEC = 2.0
+
+# How long the review window's render loop sleeps between frames while it is hidden.
+# Hidden rendering costs no measurable CPU (0% of a core over 2 s at 10 Hz, measured
+# 2026-08-28 -- a hidden swap chain presents to nothing), but it is also pointless: the
+# only reason to keep pumping at all is so the window answers Windows and picks up a
+# queued show command promptly. 100 ms is imperceptible on the show path and keeps the
+# process out of "not responding" territory.
+REVIEW_HIDDEN_TICK_MS = 100
+
 # ------------------------------- HOTKEYS ------------------------------------
 # Held to dictate. Suppressed while the app runs, so it never reaches the focused app.
 # CHANGED from "F8": the owner moved Settings/Review/Quit off global chords entirely (tray
-# click only, see below), which freed F2 for HOTKEY_MARK and made room to reconsider F8
-# too. F1 has exactly the same shape of caveat F8 had -- it is "Help" in a lot of software,
+# click only, see below), which freed F2 for a second hotkey and made room to reconsider
+# F8 too. F1 has exactly the same shape of caveat F8 had -- it is "Help" in a lot of software,
 # and is swallowed globally while this runs -- a tradeoff made deliberately, not an
 # oversight. Change it in this file or in the chooser's "Hotkeys" tab if it collides with
 # something you use.
 HOTKEY_REC = "F1"
 
-# Held, released, whatever was selected in the foreground app at that moment is captured
-# (synthetic Ctrl+C, detected via the clipboard sequence number, then the clipboard is put
-# back exactly as it was -- this is a peek, not a paste) and offered against the *last*
-# dictation this process made: a three-button popup (Idealno/Normalno/Ploho) records a
-# rating, and a captured selection that differs from the archived transcript is saved as
-# the correction, through the exact same write path `ptt review`/`ptt fix` already use for
-# `.fixed.txt`. See rating.py. Not a chord: a bare key, same as HOTKEY_REC, because it is
-# meant to be reachable with the other hand still on the mouse mid-correction.
-HOTKEY_MARK = "F2"
+# Shows the review window, and hides it again if it is already in front -- the repair
+# bench for a dictation that came out wrong, one key away from the dictation that produced
+# it. CHANGED 2026-08-28: this key used to be HOTKEY_MARK, a three-button rating popup over
+# the last dictation; rating moved into the review window itself, where the recording can
+# actually be listened to and re-decoded before being judged. The window is kept alive and
+# hidden rather than closed (see review.py), so this is a show/hide, not a launch. Not a
+# chord: a bare key, same as HOTKEY_REC, because it is meant to be reachable with the other
+# hand still on the mouse mid-correction.
+HOTKEY_REVIEW = "F2"
 
-# There is deliberately no chord for Settings, Review or Quit any more. All three are still
-# one click away in the tray menu -- that never depended on a hotkey -- but the owner found
-# three more global chords for occasional actions not worth the risk of colliding with
-# something else on the machine, on top of HOTKEY_REC/HOTKEY_MARK. If a chord for one of
-# them is wanted back, add it the same way HOTKEY_MARK is declared here and wire it into
-# app.py's `commands` dict -- nothing in hotkeys.py assumes there are exactly two.
+# There is deliberately no chord for Settings or Quit. Both are still one click away in the
+# tray menu -- that never depended on a hotkey -- but the owner found extra global chords
+# for occasional actions not worth the risk of colliding with something else on the
+# machine. If a chord for one of them is wanted back, add it the same way HOTKEY_REVIEW is
+# declared here and wire it into app.py's `commands` dict -- nothing in hotkeys.py assumes
+# there are exactly two.
 
 MIN_REC_MS = 350  # ignore accidental taps shorter than this
 
@@ -324,6 +344,35 @@ MIN_RMS = 0.0002
 # or a pause before speaking does not trip it, short enough to beat losing the utterance.
 SILENCE_WARNING_MS = 5000
 
+# The other half of that warning, and a different question: not "has the input gone
+# quiet" but "has it ever been as loud as somebody talking into a microphone". A dead
+# input is not always a silent one -- the case that forced this (2026-08-31) was a
+# Bluetooth speaker's microphone endpoint delivering a flat 59 Hz mains floor at
+# -48 dBFS, i.e. rms 0.004: twenty times MIN_RMS, so the sliding window above cleared on
+# every tick and twelve seconds of dictation drew no warning at all.
+#
+# 0.01 rms (-40 dBFS) measured against the whole archive, as the loudest 100 ms window a
+# recording has produced so far (BACKLOG item 12 has the sweep and the rejected
+# alternatives):
+#   * the quietest real dictation long enough to warn at all peaks at -28.3 dBFS,
+#     11.7 dB above this;
+#   * the one real dead-input capture on file peaks at -43.1 dBFS, 3.1 dB below it;
+#   * 1 of 249 archived dictations would have shown a spurious warning, for 9.9 s of a
+#     75 s recording, and it self-cleared -- and that recording is from the same evening
+#     as a genuinely half-dead microphone, so it may not be spurious at all.
+# Anywhere from -44 to -34 dBFS gives that same single false positive, so this sits at
+# the end of the plateau that keeps the most headroom on the side with 249 samples
+# rather than the side with one.
+MIN_SPEECH_RMS = 0.01
+
+# How long the red "nothing heard" banner stays up after a recording that decoded to
+# nothing at all. Five times the 1.8 s the grey line it replaces used: this is the end of
+# an utterance that has just been thrown away, so the cost of it going unread is the whole
+# next utterance being dictated into the same dead input -- which is exactly what happened
+# on 2026-08-29, three takes running. An ordinary status line is 1.2-1.8 s and a failure
+# 5 s ("No audio captured ..."), which is the neighbourhood this belongs in.
+NOTHING_HEARD_MS = 9000
+
 # ------------------------------- PASTING ------------------------------------
 # The text belongs to the window that was focused when dictation started, not to
 # whatever is focused a couple of seconds later. The target window is remembered on
@@ -339,17 +388,11 @@ PASTE_DELAY = 120  # ms to let the target window consume Ctrl+V
 # previous contents instead of the dictation -- reproduced at a 900 ms stall and fixed by
 # not restoring at all. The dictation keeps the clipboard; see pushtotalk/paste.py.
 
-# ------------------------------- RATING (F2) ---------------------------------
-# HOTKEY_MARK's flow: a synthetic Ctrl+C, a wait for a normal app to actually respond to
-# it, then a read of whatever landed on the clipboard (or nothing, if the sequence number
-# never moved -- see paste.send_ctrl_c/read_clipboard_text and rating.py). Same
-# justification shape as PASTE_DELAY: long enough for a normal app's own Ctrl+C handler to
-# run before the clipboard is inspected, short enough that F2 still feels instant.
-MARK_COPY_DELAY_MS = 120
-
-# The rating popup (rating.py) hides itself if nothing is clicked -- a rating nobody acts
-# on must not linger on screen forever, the same reasoning as the OSD's own timeouts.
-MARK_POPUP_TIMEOUT_MS = 4000
+# There is deliberately no rating-popup setting any more. F2's three-button popup
+# (MARK_COPY_DELAY_MS, MARK_POPUP_TIMEOUT_MS, pushtotalk/rating.py) was removed on
+# 2026-08-28 when F2 became "open the review window": rating a dictation you cannot replay
+# or re-decode is a guess, and the review window can do both. The ratings themselves are
+# unchanged and still live in `<stem>.json` -- see archive.write_rating.
 
 # ------------------------------- MEDIA ------------------------------------
 # Pause whatever is playing while you dictate, then resume it. Uses the Windows media
@@ -380,7 +423,16 @@ OSD_MAX_WIDTH = 520  # px at 96 dpi, before word wrapping kicks in
 OSD_ALPHA = 235  # 0..255
 OSD_BG = (0x20, 0x20, 0x20)  # R, G, B
 OSD_FG = (0xF0, 0xF0, 0xF0)
-OSD_FG_ERROR = (0xFF, 0x8A, 0x80)
+# The alert banner: the *whole* window goes red, not just the text. Salmon text on the
+# ordinary dark background was what "no sound" and every error line used to be, and it
+# was measured against the thing that matters -- being noticed out of the corner of the
+# eye while you are talking at a microphone and looking somewhere else. It lost: the
+# owner dictated three takes into a device that recognised nothing, watched the OSD the
+# whole time, and read the line as an ordinary status. A background change is the only
+# part of a 40 px tooltip big enough to catch peripheral vision. Text goes near-white
+# for contrast, because the salmon this replaced is close to unreadable on it.
+OSD_BG_ALERT = (0x8B, 0x1A, 0x1A)
+OSD_FG_ON_ALERT = (0xFF, 0xF2, 0xF0)
 OSD_PROGRESS_BG = (0x40, 0x40, 0x40)  # the bar's empty track
 OSD_PROGRESS_FG = (0x4F, 0xC3, 0xF7)  # the filled portion
 

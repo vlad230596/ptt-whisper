@@ -1,6 +1,17 @@
-"""Local-loopback IPC so the review window (`ptt review`) can decode through the
-*already-loaded* model in a running PushToTalk instance instead of loading a second copy
-of large-v3 into VRAM every time it opens standalone.
+"""Local-loopback IPC between a running PushToTalk instance and the review window
+(`ptt review`), in both directions.
+
+**review -> app, the decode channel** (`serve`/`try_transcribe`): the review window
+decodes through the *already-loaded* model in a running PushToTalk instance instead of
+loading a second copy of large-v3 into VRAM every time it opens standalone.
+
+**app -> review, the command channel** (`serve_commands`/`send_command`): F2 and the tray
+item say "show yourself" to a review process that is already built and merely hidden,
+which is what makes the window appear instantly instead of costing a fresh process. A
+refused connection is also how `app.py` learns there is no review process yet and one has
+to be spawned -- so "nothing is listening" is a normal answer here too, not an error. The
+two servers live in different processes and so have different ports (config.py's
+REVIEW_IPC_PORT and REVIEW_UI_PORT).
 
 Try-then-fall-back on both sides, by design: review.py's own invariant is that it never
 *depends* on a background instance being alive (CLAUDE.md / review.py's module docstring,
@@ -34,7 +45,7 @@ import logging
 import socket
 import struct
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -145,6 +156,89 @@ def _handle_one(conn: socket.socket, engine_call: EngineCall) -> None:
         log.exception("review-ipc: engine_call failed")
         result = {"ok": False, "error": str(exc)}
     _send(conn, result)
+
+
+# ------------------------------------------------------------------ commands (review.py)
+# What `send_command` may ask for. "show" and "hide" say what they do; "toggle" leaves the
+# decision to the review process, which is the only one that can see whether its window is
+# in front right now -- F2 is a toggle, and asking over the wire "are you visible?" and
+# then deciding here would be two round trips and a race.
+COMMANDS = ("show", "hide", "toggle")
+
+# (command, payload dict) -> a JSON-serialisable response dict. review.py's implementation
+# only ever queues the command for its render thread and answers immediately: nothing the
+# UI does may happen on this thread (Dear PyGui is not thread-safe), and nothing the
+# caller wants to know has to wait for the frame that acts on it.
+CommandCall = Callable[[str, dict], dict]
+
+
+def serve_commands(command_call: CommandCall, host: str, port: int) -> Server:
+    """Bind, listen, and start the accept loop on a daemon thread. Raises `OSError`
+    synchronously on a failed bind, exactly like `serve` -- for review.py a taken port
+    means another review process already owns the window, which it handles by handing
+    over to that one rather than by starting a second."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+        sock.listen(_BACKLOG)
+    except OSError:
+        sock.close()
+        raise
+    thread = threading.Thread(target=_command_accept_loop, args=(sock, command_call),
+                              name="review-ui", daemon=True)
+    thread.start()
+    return Server(sock, thread)
+
+
+def _command_accept_loop(sock: socket.socket, command_call: CommandCall) -> None:
+    log.info("review-ui: listening on %s", sock.getsockname())
+    while True:
+        try:
+            conn, _addr = sock.accept()
+        except OSError:
+            log.info("review-ui: listening socket closed")
+            return
+        try:
+            _handle_one_command(conn, command_call)
+        except Exception:  # noqa: BLE001 -- one bad request must not kill the server
+            log.exception("review-ui: request failed")
+        finally:
+            conn.close()
+
+
+def _handle_one_command(conn: socket.socket, command_call: CommandCall) -> None:
+    header = _recv_header(conn)
+    command = str(header.get("command", ""))
+    if command not in COMMANDS:
+        _send(conn, {"ok": False, "error": f"unknown command {command!r}"})
+        return
+    try:
+        result = command_call(command, header)
+    except Exception as exc:  # noqa: BLE001 -- reported to the client, not raised here
+        log.exception("review-ui: command_call failed")
+        result = {"ok": False, "error": str(exc)}
+    _send(conn, result)
+
+
+def send_command(command: str, *, host: str, port: int, timeout: float,
+                 **payload: Any) -> dict | None:
+    """Ask a running review process to show or hide itself.
+
+    None means there is nothing listening (or it failed to answer) -- the caller's cue to
+    spawn a review process rather than an error to report. Never raises, same contract as
+    `try_transcribe`.
+    """
+    if command not in COMMANDS:
+        raise ValueError(f"unknown command {command!r}")
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            _send(sock, {"command": command, **payload})
+            response = _recv_header(sock)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log.info("review-ui: no review window listening (%s)", exc)
+        return None
+    return response
 
 
 # ------------------------------------------------------------------ client (review.py)

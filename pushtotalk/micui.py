@@ -45,6 +45,7 @@ from . import config as cfg
 from . import recorder
 from . import settings
 from . import winapi as W
+from .version import describe
 
 log = logging.getLogger(__name__)
 
@@ -73,17 +74,18 @@ _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
 
 _HK_REC = "hotkey_rec_input"
-_HK_MARK = "hotkey_mark_input"
+_HK_REVIEW = "hotkey_review_input"
 _HK_SOURCES = "hotkey_sources"
 _HK_HINT = "hotkey_hint"
 
 # Field order and the label shown next to each input -- also the iteration order for the
-# snapshot dict below, so a dict comprehension over it stays deterministic. Settings,
-# Review and Quit have no chord any more (tray-click only, see app.py/config.py), so this
-# shrank from four fields to two.
+# snapshot dict below, so a dict comprehension over it stays deterministic. Settings and
+# Quit have no chord any more (tray-click only, see app.py/config.py), so this shrank from
+# four fields to two; the second one was "Rate last dictation" until 2026-08-28, when F2
+# became "show or hide the review window" and rating moved into that window.
 _HOTKEY_FIELDS = (
     ("hotkey_rec", "Dictate (hold)"),
-    ("hotkey_mark", "Rate last dictation"),
+    ("hotkey_review", "Review window"),
 )
 
 # Which of the seven ASR settings need a restart to take effect (the resident model is
@@ -275,7 +277,7 @@ class _Chooser:
         # ASCII only in the title: the viewport title does not go through the font
         # below, and a non-ASCII character came back as mojibake in the title bar.
         dpg.create_viewport(
-            title="PushToTalk - settings",
+            title=f"PushToTalk {describe().short()} - settings",
             width=int(width * self._scale), height=int(height * self._scale),
             min_width=520, min_height=420, small_icon=icon, large_icon=icon,
         )
@@ -704,11 +706,11 @@ class _Chooser:
         is what a test exercises directly, same as _refresh_asr_snapshot."""
         self._hotkey_snapshot = {
             "hotkey_rec": settings.effective_hotkey_rec(),
-            "hotkey_mark": settings.effective_hotkey_mark(),
+            "hotkey_review": settings.effective_hotkey_review(),
         }
 
     _HOTKEY_TAGS = {
-        "hotkey_rec": _HK_REC, "hotkey_mark": _HK_MARK,
+        "hotkey_rec": _HK_REC, "hotkey_review": _HK_REVIEW,
     }
 
     def _build_hotkeys_section(self) -> None:
@@ -718,8 +720,8 @@ class _Chooser:
         dpg.add_separator()
         dpg.add_text("Hotkeys (this machine)")
         dpg.add_text(
-            "Settings, Review and Quit have no chord any more -- the tray menu always "
-            "works, hotkey or not. View and edit only for the two below: PushToTalk "
+            "Settings and Quit have no chord -- the tray menu always works, hotkey or "
+            "not. View and edit only for the two below: PushToTalk "
             "builds the keyboard hook once at startup, so a change here needs a restart "
             "of PushToTalk to take effect. There is no live re-registration of the hook.",
             color=(150, 150, 150), wrap=int(780 * self._scale),
@@ -744,14 +746,14 @@ class _Chooser:
             ),
         )
 
-    def _apply_hotkey_values(self, hotkey_rec: str, hotkey_mark: str) -> str:
+    def _apply_hotkey_values(self, hotkey_rec: str, hotkey_review: str) -> str:
         """Diff the two fields against the last-known snapshot, save only what changed,
         and return the hint text to show. Deliberately takes plain values rather than
         reading dpg itself, so it is testable without a context -- same shape as
         _apply_asr_values, but the success hint is unconditional: unlike the ASR tab's
         restart/live split, both of these need a restart, so there is only one message
         rather than two clauses to combine."""
-        current = {"hotkey_rec": hotkey_rec, "hotkey_mark": hotkey_mark}
+        current = {"hotkey_rec": hotkey_rec, "hotkey_review": hotkey_review}
         changed = {key for key, _label in _HOTKEY_FIELDS
                   if current[key] != self._hotkey_snapshot[key][0]}
         if not changed:
@@ -766,7 +768,7 @@ class _Chooser:
     def _on_hotkeys_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         dpg = self._dpg
         hint = self._apply_hotkey_values(
-            dpg.get_value(_HK_REC), dpg.get_value(_HK_MARK),
+            dpg.get_value(_HK_REC), dpg.get_value(_HK_REVIEW),
         )
         dpg.set_value(_HK_HINT, hint)
         self._show_hotkey_sources()
