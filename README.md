@@ -289,7 +289,14 @@ always works, since it comes from your own input.
 Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
 true regardless of whether a chord happened to also be bound. The tray menu still says
 **Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review dataset**, which
-shows the same window F2 does.
+shows the same window F2 does. There is a third item, **Cleanup text (experimental)** —
+the same window on its second tab, carrying whichever recording is selected. It asks a
+local language model to strip filler words and restore punctuation, loads that model when
+you open the tab and unloads it when the window hides. It is a bench, not a feature that
+edits your dictations: against a careful reference the best model measured got roughly two
+edits in five right, so nothing it produces is pasted anywhere by itself. Everything known
+about it is in [LOCAL_LLM.md](LOCAL_LLM.md); it needs a llama.cpp build and a `.gguf`
+installed before it will do anything.
 
 `ptt devices` replaces the old device-list/media-session hotkey, and there is no test
 mode any more -- both were console-era debugging aids the chooser and the `dataset/`

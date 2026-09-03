@@ -110,6 +110,44 @@ def wrap(pieces: list[tuple[str, str]], width: int) -> list[list[tuple[str, str]
     return lines
 
 
+def soft_wrap(text: str, width: int) -> str:
+    """`text` with newlines inserted so it reads as a paragraph in an editable box.
+
+    Dear PyGui's `add_input_text` has no `wrap` parameter -- ImGui's multiline input
+    scrolls sideways instead of wrapping, so a dictation with no newlines in it shows as
+    one endless line, which is what makes the box unusable rather than merely ugly.
+    (CLAUDE.md used to claim an `init_width_or_weight` fix for exactly this; that was a
+    hypothesis read off the installed package, and it is wrong -- there is no wrap flag to
+    set. Confirmed against `inspect.signature(dpg.add_input_text)`.)
+
+    So the wrapping is done to the string instead. It is *soft*: `unwrap` puts it back,
+    treating a single newline as one this function inserted and a blank line as a
+    paragraph break the author meant. A single newline typed by hand does not survive the
+    round trip, which is the price of a readable box and is fine for transcripts -- they
+    arrive as one paragraph.
+    """
+    width = max(int(width), 20)
+    out: list[str] = []
+    for paragraph in text.split("\n\n"):
+        wrapped: list[str] = []
+        line = ""
+        for word in paragraph.split():
+            if line and len(line) + 1 + len(word) > width:
+                wrapped.append(line)
+                line = word
+            else:
+                line = f"{line} {word}" if line else word
+        if line:
+            wrapped.append(line)
+        out.append("\n".join(wrapped))
+    return "\n\n".join(out)
+
+
+def unwrap(text: str) -> str:
+    """The inverse of `soft_wrap`: single newlines become spaces, blank lines stay."""
+    return "\n\n".join(" ".join(part.split()) for part in text.split("\n\n")).strip()
+
+
 def summary(pieces: list[tuple[str, str]]) -> str:
     """One line above the diff: how much actually moved.
 

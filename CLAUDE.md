@@ -45,7 +45,10 @@ below under *History*.
 | Media | winrt, SMTC session control | 3.2.x |
 | Runtime | CPython, managed by uv | 3.13.9 |
 
-No pywin32, no AutoHotkey, no external processes at run time.
+No pywin32, no AutoHotkey, no external processes on the dictation path. The one
+exception is deliberate and quarantined: the review window's experimental Cleanup
+tab runs a `llama-server` child while that tab is open -- see the decision below
+and LOCAL_LLM.md.
 
 ## Layout
 
@@ -393,11 +396,11 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only file outside `config.py` the app writes to — twelve keys now
+### `settings.json` is the only file outside `config.py` the app writes to — fifteen keys now
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
 settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
-overriding `MIC`) and now holds twelve: `mic`, eight ASR keys (`compute_type`,
+overriding `MIC`) and now holds fifteen: `mic`, eight ASR keys (`compute_type`,
 `model_dir`, `batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`,
 `audio_source`, for the reasons under "float16 is mandatory on this GPU..." above, "The
 review window ... and `HOTWORDS` had to become live first" below, and "audio_source /
@@ -1505,6 +1508,84 @@ supposed to word-wrap once the width is sane). Fixed with an explicit
 `init_width_or_weight=1` on both columns (equal 50/50 stretch, the standard idiom) so the
 table has a concrete width to compute from immediately. A layout-timing hypothesis from
 static reading of the installed package, not confirmed against the live GUI.
+
+**That hypothesis was wrong, and the real fix is in `textdiff` (2026-09-03).** Reported
+again from ordinary use — the box still edited as one endless line — and settled by
+asking the library instead of reading it: `inspect.signature(dpg.add_input_text)` has no
+`wrap` parameter at all, and ImGui's multiline input scrolls sideways rather than
+wrapping. There is nothing to set, so `init_width_or_weight=1` fixed a different problem
+(it does give the table a concrete width) and could not have fixed this one. The wrapping
+is now done to the *string*: `textdiff.soft_wrap` on the way into the widget and
+`textdiff.unwrap` on the way back out, with `_my_text` keeping the real text so diffs and
+saves are unaffected. It is applied on a programmatic set and deliberately not while
+typing, which would move the caret mid-keystroke. Its one cost is documented in the
+function: a single newline typed by hand does not survive the round trip, because soft and
+hard single newlines are indistinguishable — acceptable for transcripts, which arrive as
+one paragraph, and paragraph breaks (blank lines) do survive.
+
+### The review window's Cleanup tab is the one place an external process is allowed (2026-09-02)
+The owner asked for an experimental surface for the post-ASR cleanup layer: a second tab
+in the review window, reachable from the tray and from the recordings tab with the
+selected phrase already in it, model loaded on entering the tab and dropped on leaving or
+hiding. Built; `LOCAL_LLM.md` has every measurement behind the defaults.
+
+**It runs a `llama-server` child, which contradicts the stack rule above, and that was a
+forced choice rather than a convenience.** `llama-cpp-python` has no CPython 3.13 Windows
+CUDA wheel at any of the cu124/cu126/cu128 indexes, so in-process llama.cpp does not
+exist for this interpreter. CTranslate2 *is* in-process and needs no new dependency, but
+it decodes a 4B at ~22 tok/s against llama.cpp's ~91 on the same card and cannot read
+GGUF at all -- which would also turn "pick an installed model" into "convert it first".
+So the rule is broken narrowly: in the review process, which is already a separate
+process; only while that tab is open; never during a dictation. The child dies with the
+tab, with the window's hide, and with the process (`llmclean.LlmServer.stop`, called from
+`_hide` and from `run`'s `finally`).
+
+**The lifecycle is the feature, and it is verified on the live app, not assumed.** Sending
+the new `cleanup` command showed the window, switched tab and loaded the model -- one
+`llama-server`, GPU at 9048 MiB. A `hide` killed it: zero processes, 5266 MiB, and the
+window still answered a later `show`. That is what "unload on minimise" has to mean when
+the model is 2.5-8 GB of VRAM.
+
+**Three settings keys, in a fourth group of their own** (`settings._LLM_KEYS`:
+`llm_model`, `llm_models_dir`, `llamacpp_dir`), kept apart from `_ASR_KEYS` for the same
+reason `_CAPTURE_KEYS` and `_HOTKEY_KEYS` are: none of them reaches
+`Engine.transcribe()` or the keyboard hook. `llm_model` deliberately has **no** config.py
+default -- it names a multi-gigabyte file that has to be installed first, so "unconfigured"
+is a legitimate first-run state exactly as it is for the microphone. The two directory
+keys exist so a machine that already downloaded tens of gigabytes does not have to copy
+them next to the Whisper model.
+
+**The result is plain text; the diff is a view of it.** First pass showed only the
+coloured diff, and the owner's report was the decisive one: "I cannot copy the result,
+it copies as a diff." So the right-hand side is a read-only `add_input_text` by default --
+selectable, so Ctrl+C works natively -- with a `show diff` checkbox that swaps in the
+coloured version. The Copy button copies `_llm_output`, the model's own text, and
+deliberately not whatever the side is currently showing.
+
+**The Run bar reports real progress, which needed streaming.** First pass used the
+indeterminate sawtooth for the whole job, so a 500 ms cleanup swept end to end several
+times and read as broken. `LlmServer.clean(progress=...)` now streams and counts tokens,
+and the fraction is `tokens / input_tokens` capped at 0.99: a cleanup emits about what it
+was given, whereas the `n_predict` ceiling is nearly twice that and would leave the bar
+stuck near 50% on every success. The sawtooth survives only where there is genuinely
+nothing to measure -- loading a model, and a run before its first token.
+
+**The model's VRAM cost is shown next to it, as a difference.** `llmclean.gpu_used_mib()`
+runs `nvidia-smi` once before and once after a load; measured 3754 MiB for
+Qwen3-4B-2507-Q4_K_M. It is labelled "about" because anything else that allocated during
+that window lands in the difference, and it is measured per load, never per frame.
+
+**What the tab does not do:** save the prompt (edits apply to the next Run and are
+deliberately transient, like the recordings tab's per-call ASR overrides), write anything
+into `dataset/`, or touch the clipboard except through the explicit Copy button. Nothing
+it produces is pasted anywhere by itself -- against the golden reference the best model
+measured 42.2% deletion precision, so roughly three edits in five still disagree with a
+careful editor. This is a bench, not a feature that edits your dictations.
+
+**The install "+" uses plain `urllib`,** not `huggingface_hub`: that would have been the
+app's only reason to take the dependency. It accepts a local `.gguf`, an https URL, or the
+`owner/repo:file.gguf` form the model cards use, downloads to `<name>.part` and renames,
+so an interrupted download is never offered as an installed model.
 
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or

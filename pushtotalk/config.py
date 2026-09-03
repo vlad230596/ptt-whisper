@@ -283,6 +283,39 @@ REVIEW_IPC_TIMEOUT_SEC = 120.0  # connect + one full decode; generous, decoding 
 REVIEW_UI_PORT = 51874
 REVIEW_UI_TIMEOUT_SEC = 2.0
 
+# ---------------------------------------------------------------------------
+# The experimental post-ASR cleanup layer (review window -> Cleanup tab).
+# Nothing here touches dictation. See LOCAL_LLM.md for what was measured.
+# ---------------------------------------------------------------------------
+
+# GGUF files to choose from in the Cleanup tab's dropdown. Alongside the Whisper model
+# and gitignored for the same reason: these are gigabytes fetched from Hugging Face, not
+# something that travels with the source.
+LLM_MODELS_DIR = str(_ROOT / "models" / "llm")
+
+# Where llama-server.exe lives. Unzip a llama.cpp Windows CUDA release plus its matching
+# cudart archive here -- and pick the CUDA build by the *driver*, not by what looks
+# newest: a 560.x driver tops out at CUDA 12.6, so the cuda-12.4 asset is right and
+# cuda-13.3 would need 580+. Overridable per machine via `llamacpp_dir` in settings.json,
+# because a machine that already has the binaries elsewhere should not need a second copy.
+LLAMACPP_DIR = str(_ROOT / "llamacpp")
+
+LLM_HOST = "127.0.0.1"  # loopback only, same reasoning as REVIEW_IPC_HOST above
+
+# Context for the cleanup server. The longest archived dictation is 5232 characters, which
+# is ~1200 tokens on a Russian-efficient vocabulary and ~1600 on a stock one; 8192 leaves
+# room for the prompt, the answer and a margin without paying for a huge KV cache.
+LLM_CTX = 8192
+
+# Loading a 4B Q4 took 5-12 s in measurement, an 8B rather more, and a cold file cache
+# more again. Generous on purpose: the alternative to waiting is a spurious failure on the
+# first open of the tab.
+LLM_START_TIMEOUT_SEC = 180.0
+
+# One cleanup. Median measured 554 ms for a 4B Q4 and the worst archived record took 19.7
+# s; a slow model on a long record can be minutes, and this only ever bounds a hang.
+LLM_REQUEST_TIMEOUT_SEC = 300.0
+
 # How long the review window's render loop sleeps between frames while it is hidden.
 # Hidden rendering costs no measurable CPU (0% of a core over 2 s at 10 Hz, measured
 # 2026-08-28 -- a hidden swap chain presents to nothing), but it is also pointless: the

@@ -45,6 +45,10 @@ _ACTION_QUIT = "quit"
 # Show the review window (the tray item), and F2's show-or-hide version of the same --
 # see App._open_review/_toggle_review.
 _ACTION_REVIEW = "review"
+# The review window's Cleanup tab -- the experimental post-ASR layer. Same path as
+# _ACTION_REVIEW except that it also switches tab and carries the selected recording's
+# transcript across. See LOCAL_LLM.md; nothing here runs while dictating.
+_ACTION_CLEANUP = "cleanup"
 _ACTION_REVIEW_TOGGLE = "review_toggle"
 # The review window asking, over reviewipc.py's loopback socket, to decode through this
 # process's already-loaded model -- see App._handle_review_decode/_run_review_decode.
@@ -462,6 +466,8 @@ class App:
                 MenuItem("Settings", lambda: self._actions.put(_ACTION_MIC_UI)),
                 MenuItem(f"Review dataset ({self._hotkey_review})",
                          lambda: self._actions.put(_ACTION_REVIEW)),
+                MenuItem("Cleanup text (experimental)",
+                         lambda: self._actions.put(_ACTION_CLEANUP)),
                 MenuItem("-", lambda: None),
                 MenuItem("Quit", lambda: self._actions.put(_ACTION_QUIT)),
             ],
@@ -567,6 +573,7 @@ class App:
             _ACTION_MIC_UI: self._choose_microphone,
             _ACTION_QUIT: self._quit,
             _ACTION_REVIEW: self._open_review,
+            _ACTION_CLEANUP: self._open_cleanup,
             _ACTION_REVIEW_TOGGLE: self._toggle_review,
             _ACTION_REVIEW_DECODE: self._run_review_decode,
         }
@@ -930,6 +937,16 @@ class App:
         """The tray's "Review dataset". Same path as F2 except that it never hides: a
         deliberate click on a menu item is a request to see the window."""
         self._reach_review("show")
+
+    def _open_cleanup(self) -> None:
+        """The tray's "Cleanup text (experimental)".
+
+        The same one-process-owns-the-window path as Review, with one extra instruction
+        for the far end: switch to the Cleanup tab and bring the recording that is
+        selected there along, so the tab opens on the phrase rather than an empty box.
+        Loading the language model is the review process's business, on entering the tab.
+        """
+        self._reach_review("cleanup")
 
 
 
