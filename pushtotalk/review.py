@@ -119,6 +119,7 @@ import sounddevice as sd
 from . import archive
 from . import asr
 from . import config as cfg
+from . import llmclean
 from . import paste
 from . import presets
 from . import reviewipc
@@ -253,6 +254,47 @@ _DIFF_FALLBACK_CHARS = 150
 # Russian and Latin text. Only used to turn a pixel width into a wrap column, where being
 # a character or two conservative costs nothing.
 _DIFF_PX_PER_CHAR = 7.8
+
+# The tab bar, and the two tabs. The Cleanup tab is where the experimental second layer
+# lives; entering it loads a language model and leaving or hiding drops it.
+_TAB_BAR = "review_tab_bar"
+_TAB_RECORDINGS = "review_tab_recordings"
+_TAB_CLEANUP = "review_tab_cleanup"
+
+_C_MODEL = "review_c_model"
+_C_MODEL_HINT = "review_c_model_hint"
+_C_INSTALL = "review_c_install"
+_C_PROMPT_HEADER = "review_c_prompt_header"
+_C_PROMPT = "review_c_prompt"
+_C_RUN = "review_c_run"
+_C_PROGRESS = "review_c_progress"
+_C_STATUS = "review_c_status"
+_C_STATS = "review_c_stats"
+_C_SOURCE = "review_c_source"
+_C_OUT_HOST = "review_c_out_host"
+_C_OUT_TEXT = "review_c_out_text"
+_C_SHOW_DIFF = "review_c_show_diff"
+
+
+@dataclass
+class _LlmJob:
+    """One in-flight cleanup-tab job, and the only thing its worker shares with the
+    render thread. The worker writes fields and writes `done` last; the render thread
+    reads them once per frame. Same contract as `_Run` -- no lock, because a half-written
+    float shown for one frame of a progress bar is not worth one.
+    """
+    kind: str                       # "load" | "run" | "install"
+    model: str | None = None
+    text: str = ""
+    prompt: str = ""
+    spec: str = ""
+    started: float = 0.0
+    message: str = ""
+    fraction: float | None = None
+    result: object | None = None    # llmclean.Result
+    installed: str | None = None
+    error: str | None = None
+    done: bool = False
 
 
 def is_open() -> bool:
@@ -778,6 +820,21 @@ class _Review:
         self._scale = 1.0
         self._dpg = None
         self._tight = None  # theme: zero item spacing, for the diff's coloured runs
+        # --- the experimental Cleanup tab. Its model is a child llama-server, started on
+        # entering the tab and stopped on leaving it or hiding the window: see llmclean.
+        self._llm_models_dir = Path(settings.effective_llm_models_dir()[0])
+        self._llm = llmclean.LlmServer(
+            models_dir=self._llm_models_dir,
+            llamacpp_dir=settings.effective_llamacpp_dir()[0])
+        self._llm_model: str | None = None
+        self._llm_tab_active = False
+        self._llm_source = ""
+        self._llm_output = ""
+        self._llm_job: _LlmJob | None = None
+        self._llm_thread: threading.Thread | None = None
+        # Set when a hide arrives while a job is in flight -- the server is stopped on the
+        # poll after it finishes instead, so the worker fails in no new way.
+        self._llm_stop_pending = False
 
     # ------------------------------------------------------------------ lifecycle
     def run(self) -> None:
@@ -794,6 +851,7 @@ class _Review:
             while dpg.is_dearpygui_running() and not _close_requested.is_set():
                 self._drain_commands()
                 self._poll_run()
+                self._poll_llm()
                 dpg.render_dearpygui_frame()
                 if self._hidden:
                     # Nothing to animate and nobody looking: back off from vsync to a
@@ -804,6 +862,8 @@ class _Review:
         finally:
             if self._ui_server is not None:
                 self._ui_server.close()
+            self._llm_stop_pending = False
+            self._llm.stop()
             self._restore_wndproc()
             sd.stop()
             dpg.destroy_context()
@@ -901,6 +961,13 @@ class _Review:
                 self._hide()
             elif command == "show":
                 self._show()
+            elif command == "cleanup":
+                # "show, switch to the Cleanup tab, and bring the selected recording's
+                # transcript with you" -- the tray item's whole point.
+                self._show()
+                text = (archive.entry_text(self._selected) if self._selected is not None
+                        else self._llm_source)
+                self.set_cleanup_source(text)
             elif command == "toggle":
                 if self._is_in_front():
                     self._hide()
@@ -923,6 +990,10 @@ class _Review:
         sd.stop()  # nothing should keep playing to a window nobody can see
         W.ShowWindow(self._hwnd, W.SW_HIDE)
         self._hidden = True
+        # Hiding is what the X, Escape and the Hide button all do, so this is the one
+        # place that reliably means "nobody is looking": drop the language model rather
+        # than hold gigabytes of VRAM for it.
+        self._llm_shutdown("window hidden")
         log.info("review window hidden; the process stays alive for the next F2")
 
     def _show(self) -> None:
@@ -1016,58 +1087,14 @@ class _Review:
                 dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 0, 0)
 
         with dpg.window(tag=_MAIN):
-            with dpg.group(horizontal=True):
-                dpg.add_text("Search")
-                dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
-                                   callback=self._on_search_changed)
-                dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
-                # "Hide", not "Close": this window is kept alive and reused, and so are
-                # Escape and the title bar's X. Nothing in the UI ends the process any
-                # more -- it goes when PushToTalk does.
-                dpg.add_button(label="Hide", callback=self._on_hide_clicked)
-            dpg.add_spacer(height=6)
-            with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
-                pass
-
-            dpg.add_spacer(height=6)
-            dpg.add_separator()
-            with dpg.group(horizontal=True):
-                dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
-                dpg.add_button(label="Play", callback=self._on_play_clicked)
-                dpg.add_button(label="Stop", callback=self._on_stop_clicked)
-                # Rating lives here now rather than in a popup over the last dictation:
-                # this is the one screen where the recording can be replayed and
-                # re-decoded before it is judged. Writes through archive.write_rating,
-                # the same single path everything else uses.
-                dpg.add_text("Rating:", color=(150, 150, 150))
-                dpg.add_text("", tag=_RATING_LABEL)
-                for token, label in RATING_BUTTONS:
-                    dpg.add_button(label=label, user_data=token,
-                                   callback=self._on_rating_clicked)
-            dpg.add_text("Decodes -- tick A and B to compare any two",
-                         color=(150, 150, 150))
-            dpg.add_text(
-                "Capture = which file this decode read (archived mp3 vs the raw-capture "
-                "ring) -- separate from the Settings column's audio_source, which review "
-                "always forces to \"raw\" preprocessing and so never appears there.",
-                color=(150, 150, 150), wrap=int(1100 * self._scale))
-            with dpg.child_window(tag=_RUNS_HOST, height=int(150 * self._scale)):
-                pass
-
-            dpg.add_spacer(height=4)
-            dpg.add_text("", tag=_DIFF_SUMMARY, color=(150, 150, 150))
-            self._build_panes()
-            with dpg.group(horizontal=True):
-                dpg.add_button(label="Save as Reference",
-                               callback=self._on_save_reference_clicked)
-                dpg.add_button(label="Mark correct as-is",
-                               callback=self._on_mark_correct_clicked)
-
-            dpg.add_spacer(height=4)
-            dpg.add_separator()
-            self._build_settings_panel()
-            dpg.add_text("", tag=_STATUS, color=(150, 150, 150),
-                         wrap=int(1100 * self._scale))
+            # A tab bar rather than one long scroll: the Cleanup tab is an experiment
+            # with its own model in VRAM and its own lifecycle, and mixing it into the
+            # recordings screen would mean loading a language model to look at a table.
+            with dpg.tab_bar(tag=_TAB_BAR, callback=self._on_tab_changed):
+                with dpg.tab(label="Recordings", tag=_TAB_RECORDINGS):
+                    self._build_recordings_tab()
+                with dpg.tab(label="Cleanup (experimental)", tag=_TAB_CLEANUP):
+                    self._build_cleanup_tab()
 
         with dpg.handler_registry():
             dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_hide_clicked)
@@ -1077,6 +1104,67 @@ class _Review:
         self._install_close_hook()
         self._set_fields(default_field_values())
         self._populate_table()
+
+    def _build_recordings_tab(self) -> None:
+        """The original review screen, unchanged, now the first tab."""
+        dpg = self._dpg
+        with dpg.group(horizontal=True):
+            dpg.add_text("Search")
+            dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
+                               callback=self._on_search_changed)
+            dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
+            # "Hide", not "Close": this window is kept alive and reused, and so are
+            # Escape and the title bar's X. Nothing in the UI ends the process any
+            # more -- it goes when PushToTalk does.
+            dpg.add_button(label="Hide", callback=self._on_hide_clicked)
+        dpg.add_spacer(height=6)
+        with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
+            pass
+
+        dpg.add_spacer(height=6)
+        dpg.add_separator()
+        with dpg.group(horizontal=True):
+            dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
+            dpg.add_button(label="Play", callback=self._on_play_clicked)
+            dpg.add_button(label="Stop", callback=self._on_stop_clicked)
+            # Rating lives here now rather than in a popup over the last dictation:
+            # this is the one screen where the recording can be replayed and
+            # re-decoded before it is judged. Writes through archive.write_rating,
+            # the same single path everything else uses.
+            dpg.add_text("Rating:", color=(150, 150, 150))
+            dpg.add_text("", tag=_RATING_LABEL)
+            for token, label in RATING_BUTTONS:
+                dpg.add_button(label=label, user_data=token,
+                               callback=self._on_rating_clicked)
+        dpg.add_text("Decodes -- tick A and B to compare any two",
+                     color=(150, 150, 150))
+        dpg.add_text(
+            "Capture = which file this decode read (archived mp3 vs the raw-capture "
+            "ring) -- separate from the Settings column's audio_source, which review "
+            "always forces to \"raw\" preprocessing and so never appears there.",
+            color=(150, 150, 150), wrap=int(1100 * self._scale))
+        with dpg.child_window(tag=_RUNS_HOST, height=int(150 * self._scale)):
+            pass
+
+        dpg.add_spacer(height=4)
+        dpg.add_text("", tag=_DIFF_SUMMARY, color=(150, 150, 150))
+        self._build_panes()
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Save as Reference",
+                           callback=self._on_save_reference_clicked)
+            dpg.add_button(label="Mark correct as-is",
+                           callback=self._on_mark_correct_clicked)
+            # Explicit rather than clever: the Cleanup tab can pull the selection
+            # itself, but the direction people actually want is "I am looking at this
+            # phrase, take it there".
+            dpg.add_button(label="Send to Cleanup ->",
+                           callback=self._on_send_to_cleanup_clicked)
+
+        dpg.add_spacer(height=4)
+        dpg.add_separator()
+        self._build_settings_panel()
+        dpg.add_text("", tag=_STATUS, color=(150, 150, 150),
+                     wrap=int(1100 * self._scale))
 
     def _build_panes(self) -> None:
         """The two comparison panes, side by side, each with its own source combo.
@@ -1491,11 +1579,20 @@ class _Review:
         panes back in step -- the buffer is shown by one of two widgets and diffed against
         by the other pane, so nothing may update just one of the three."""
         self._my_text = text
+        # The widgets get a soft-wrapped copy and `_my_text` keeps the real one: an
+        # editable Dear PyGui field cannot wrap, so without this a transcript shows as one
+        # endless line. `_on_my_text_changed` unwraps on the way back. Deliberately not
+        # re-wrapped while typing, which would move the caret under the user's hands.
+        wrapped = textdiff.soft_wrap(text, self._mine_wrap_width())
         for tag in (_L_MINE, _R_MINE):
-            self._dpg.set_value(tag, text)
+            self._dpg.set_value(tag, wrapped)
         self._render_panes()
 
     # ------------------------------------------------------------------ settings panel
+    def _mine_wrap_width(self) -> int:
+        """Characters per line for the editable panes, from the left pane's real width."""
+        return max(40, self._pane_width_chars("left"))
+
     def _field_values(self) -> dict:
         return {key: self._dpg.get_value(tag) for key, tag in FIELD_TAGS.items()}
 
@@ -1575,7 +1672,7 @@ class _Review:
     def _on_my_text_changed(self, sender=None, app_data=None, user_data=None) -> None:
         """Typing in the editable pane. Repaints the *other* pane only -- redrawing the
         one being typed into would delete the widget mid-keystroke."""
-        self._my_text = app_data or ""
+        self._my_text = textdiff.unwrap(app_data or "")
         other = "right" if user_data == "left" else "left"
         self._render_summary()
         if self._pane_label(other) != MY_TEXT:
@@ -1883,6 +1980,452 @@ class _Review:
             self._status(f"could not read the raw capture: {exc}")
             return None, None
         return audio, "raw_capture"
+
+    # ------------------------------------------------------------------ cleanup tab
+    def _build_cleanup_tab(self) -> None:
+        """The experimental second layer: one transcript in, the model's version out.
+
+        Deliberately not wired to the recordings table's own Run button or its settings
+        panel. That one re-decodes *audio* under different ASR options; this one takes
+        text and asks a language model to clean it, which is a different experiment with a
+        different model in VRAM. Switching to this tab is what loads that model, and
+        hiding the window is what unloads it -- holding gigabytes for a tab nobody is
+        looking at is the one thing this must not do.
+        """
+        dpg = self._dpg
+        scale = self._scale
+        dpg.add_text(
+            "Experimental. Loads a local LLM when you open this tab and unloads it when "
+            "the window hides. Nothing here touches dictation.",
+            color=(150, 150, 150), wrap=int(1100 * scale))
+        dpg.add_spacer(height=4)
+
+        with dpg.group(horizontal=True):
+            dpg.add_text("Model")
+            dpg.add_combo([], tag=_C_MODEL, width=int(420 * scale),
+                          callback=self._on_llm_model_changed)
+            # "+" installs a new one. A .gguf path, an https URL or the owner/repo:file
+            # form the model cards use -- see llmclean.parse_install_spec.
+            dpg.add_button(label="+", width=int(26 * scale),
+                           callback=self._on_llm_install_clicked)
+            dpg.add_input_text(tag=_C_INSTALL, width=int(430 * scale),
+                               hint="owner/repo:file.gguf, an https URL, or a local .gguf")
+        dpg.add_text("", tag=_C_MODEL_HINT, color=(150, 150, 150),
+                     wrap=int(1100 * scale))
+
+        dpg.add_spacer(height=4)
+        # Under a fold, closed: it is long, it rarely changes, and it would otherwise push
+        # the two texts off the screen.
+        with dpg.collapsing_header(label="Prompt", tag=_C_PROMPT_HEADER,
+                                   default_open=False):
+            dpg.add_text(
+                "Prompt v2 of the six that were measured -- it won on every model it was "
+                "compared against. The <t></t> fence is not decoration: without it, 5 of "
+                "171 archived dictations were executed rather than cleaned, because they "
+                "are themselves instructions dictated at an agent. Edits apply to the "
+                "next Run and are not saved.",
+                color=(150, 150, 150), wrap=int(1060 * scale))
+            dpg.add_input_text(tag=_C_PROMPT, multiline=True, width=-1,
+                               height=int(150 * scale),
+                               default_value=llmclean.SYSTEM_PROMPT)
+
+        dpg.add_spacer(height=4)
+        with dpg.group(horizontal=True):
+            dpg.add_button(label="Run", tag=_C_RUN, width=int(90 * scale),
+                           callback=self._on_llm_run_clicked)
+            dpg.add_button(label="<- from selected recording",
+                           callback=self._on_llm_take_selected_clicked)
+            dpg.add_button(label="Copy result", callback=self._on_llm_copy_clicked)
+            dpg.add_text("", tag=_C_STATS, color=(150, 150, 150))
+        dpg.add_progress_bar(tag=_C_PROGRESS, width=-1, height=int(16 * scale),
+                             overlay="", show=False)
+        dpg.add_text("", tag=_C_STATUS, color=(150, 150, 150),
+                     wrap=int(1100 * scale))
+
+        dpg.add_spacer(height=4)
+        # Same table trick the recordings tab's panes use: two stretch columns keep the
+        # halves equal through a resize, and the explicit init_width_or_weight is what
+        # stops a width=-1 input resolving oversized on the first frame.
+        with dpg.table(header_row=True, resizable=True, borders_innerV=True,
+                       policy=dpg.mvTable_SizingStretchProp):
+            dpg.add_table_column(label="Source (editable)", init_width_or_weight=1)
+            dpg.add_table_column(label="Cleaned", init_width_or_weight=1)
+            with dpg.table_row():
+                dpg.add_input_text(tag=_C_SOURCE, multiline=True, width=-1,
+                                   height=int(330 * scale),
+                                   callback=self._on_llm_source_changed)
+                with dpg.group():
+                    # The result is plain text by default and the diff is a *view* of it.
+                    # A read-only input rather than coloured `add_text`, so the mouse can
+                    # select it and Ctrl+C works -- Dear PyGui will not let you select an
+                    # add_text, which is exactly why the coloured panes on the other tab
+                    # need a Copy button of their own.
+                    dpg.add_checkbox(label="show diff", tag=_C_SHOW_DIFF,
+                                     default_value=False,
+                                     callback=self._on_llm_show_diff_changed)
+                    dpg.add_input_text(tag=_C_OUT_TEXT, multiline=True, readonly=True,
+                                       width=-1, height=int(306 * scale))
+                    with dpg.child_window(tag=_C_OUT_HOST, width=-1,
+                                          height=int(306 * scale), show=False):
+                        pass
+
+        self._refresh_cleanup_models()
+
+    # -- model list --------------------------------------------------------
+    def _refresh_cleanup_models(self, *, select: str | None = None) -> None:
+        """Repopulate the dropdown from the models directory and settings.json."""
+        dpg = self._dpg
+        models = llmclean.installed_models(self._llm_models_dir)
+        chosen = select or self._llm_model
+        if chosen not in models:
+            saved, _source = settings.effective_llm_model()
+            chosen = saved if saved in models else (models[0] if models else "")
+        self._llm_model = chosen or None
+        dpg.configure_item(_C_MODEL, items=models, default_value=chosen or "")
+        dpg.set_value(_C_MODEL, chosen or "")
+        if not models:
+            self._llm_hint(
+                f"No .gguf in {self._llm_models_dir}. Install one with + -- for example "
+                "unsloth/Qwen3-4B-Instruct-2507-GGUF:Qwen3-4B-Instruct-2507-Q4_K_M.gguf "
+                "(2.5 GB), the fastest of the two that measured best. LOCAL_LLM.md has "
+                "the rest.")
+        else:
+            self._llm_hint(self._loaded_hint())
+
+    def _loaded_hint(self) -> str:
+        """What is loaded and roughly what it costs in VRAM.
+
+        "About", because the figure is a difference in total GPU memory across the load,
+        so anything else that allocated at the same moment lands in it. Measured once per
+        load, never per frame.
+        """
+        if not self._llm.is_running():
+            return "not loaded yet"
+        parts = [f"loaded: {self._llm.model}"]
+        mib = self._llm.vram_mib
+        if mib:
+            parts.append(f"about {mib / 1024:.1f} GB VRAM")
+        total = llmclean.gpu_used_mib()
+        if total:
+            parts.append(f"GPU {total / 1024:.1f} GB used in total")
+        return " -- ".join(parts)
+
+    def _llm_hint(self, message: str) -> None:
+        if self._dpg is not None:
+            self._dpg.set_value(_C_MODEL_HINT, message)
+
+    def _llm_status(self, message: str) -> None:
+        if self._dpg is not None:
+            self._dpg.set_value(_C_STATUS, message)
+        if message:
+            log.info("cleanup tab: %s", message)
+
+    # -- lifecycle tied to the tab and to hiding ---------------------------
+    def _on_tab_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Load the model on entering the Cleanup tab, drop it on leaving.
+
+        Dear PyGui hands the callback the newly selected tab's numeric id, so it is turned
+        back into the alias before comparing -- comparing ids would depend on build order.
+        """
+        dpg = self._dpg
+        if dpg is None:
+            return
+        try:
+            alias = dpg.get_item_alias(app_data) if app_data else ""
+        except Exception:
+            alias = ""
+        on_cleanup = alias == _TAB_CLEANUP
+        if on_cleanup == self._llm_tab_active:
+            return
+        self._llm_tab_active = on_cleanup
+        if on_cleanup:
+            self._llm_ensure_loaded()
+        else:
+            self._llm_shutdown("left the Cleanup tab")
+
+    def _llm_ensure_loaded(self) -> None:
+        """Start the server for the chosen model, off the render thread."""
+        if self._llm_job is not None:
+            return
+        if not self._llm_model:
+            self._refresh_cleanup_models()
+            if not self._llm_model:
+                self._llm_status("choose or install a model first")
+                return
+        if self._llm.is_running() and self._llm.model == self._llm_model:
+            return
+        self._start_llm_job(_LlmJob(kind="load", model=self._llm_model))
+
+    def _llm_shutdown(self, why: str = "") -> None:
+        """Stop the child server. Safe from the render thread and from `_hide`."""
+        if self._llm_thread is not None and self._llm_thread.is_alive():
+            # A load or a run is in flight. Stopping the server under it would only make
+            # the worker fail in a less readable way; the job is short and the window is
+            # already hidden, so let it finish and stop on its next poll.
+            self._llm_stop_pending = True
+            return
+        self._llm_stop_pending = False
+        if self._llm.is_running():
+            self._llm.stop()
+            if why:
+                self._llm_status(f"model unloaded -- {why}")
+            self._llm_hint("not loaded yet")
+
+    # -- the worker --------------------------------------------------------
+    def _start_llm_job(self, job: "_LlmJob") -> None:
+        self._llm_job = job
+        job.started = time.monotonic()
+        self._llm_thread = threading.Thread(
+            target=self._llm_worker, args=(job,), daemon=True,
+            name=f"llmclean-{job.kind}")
+        self._llm_thread.start()
+        dpg = self._dpg
+        if dpg is not None:
+            dpg.configure_item(_C_RUN, enabled=False)
+            dpg.configure_item(_C_PROGRESS, show=True, overlay="")
+
+    def _llm_worker(self, job: "_LlmJob") -> None:
+        """Runs off the render thread and never touches Dear PyGui -- it only writes
+        fields on `job`, and writes `done` last. Same split as `_run_worker`."""
+        try:
+            if job.kind == "install":
+                job.message = "downloading"
+
+                def progress(done: int, total: int) -> None:
+                    job.fraction = (done / total) if total else None
+                    job.message = (f"downloading {done / 1e9:.2f} of {total / 1e9:.2f} GB"
+                                   if total else f"downloading {done / 1e9:.2f} GB")
+
+                path = llmclean.install_model(job.spec, self._llm_models_dir,
+                                              progress=progress)
+                job.installed = path.name
+                job.message = f"installed {path.name}"
+            else:
+                if not (self._llm.is_running() and self._llm.model == job.model):
+                    job.message = f"loading {job.model}"
+                    job.fraction = None
+                    self._llm.start(job.model)
+                if job.kind == "run":
+                    job.message = "cleaning"
+
+                    def token(count: int, expected: int) -> None:
+                        # Capped below 1.0 the way the OSD's estimate is: a cleanup can
+                        # legitimately run past its input length, and a bar that claims
+                        # completion before the answer arrives is the lie to avoid.
+                        job.fraction = (min(0.99, count / expected) if expected
+                                        else None)
+                        job.message = f"cleaning -- {count} tokens"
+
+                    job.result = self._llm.clean(job.text, job.prompt, progress=token)
+        except llmclean.LlmError as exc:
+            job.error = str(exc)
+        except Exception as exc:                      # never take the window down
+            log.exception("cleanup tab: %s job failed", job.kind)
+            job.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            job.done = True
+
+    def _poll_llm(self) -> None:
+        """Once per rendered frame: reflect the worker's fields, finish the job."""
+        job = self._llm_job
+        dpg = self._dpg
+        if job is None or dpg is None:
+            return
+        elapsed = time.monotonic() - job.started
+        if not job.done:
+            if job.fraction is None:
+                # Nothing to measure yet: loading a model reports no progress, and a run
+                # reports none until its first token. A sawtooth says "alive, unknown";
+                # it is replaced by a real fraction the moment there is one, rather than
+                # sweeping end to end for the whole job.
+                dpg.configure_item(
+                    _C_PROGRESS, default_value=indeterminate(elapsed),
+                    overlay=f"{job.message} -- {elapsed:.0f}s")
+            else:
+                dpg.configure_item(_C_PROGRESS, default_value=job.fraction,
+                                   overlay=f"{job.message} -- {job.fraction * 100:.0f}%")
+            return
+
+        if self._llm_thread is not None:
+            self._llm_thread.join(timeout=5.0)
+        self._llm_thread = None
+        self._llm_job = None
+        dpg.configure_item(_C_PROGRESS, show=False, overlay="")
+        dpg.configure_item(_C_RUN, enabled=True)
+
+        if job.error:
+            self._llm_status(job.error)
+        elif job.kind == "install":
+            self._refresh_cleanup_models(select=job.installed)
+            settings_ok = True
+            try:
+                settings.set_llm_override(llm_model=job.installed)
+            except Exception:
+                settings_ok = False
+                log.exception("cleanup tab: could not remember the installed model")
+            self._llm_status(f"{job.message} in {elapsed:.0f}s"
+                             + ("" if settings_ok else " (not remembered in settings.json)"))
+        elif job.kind == "load":
+            self._llm_hint(self._loaded_hint())
+            self._llm_status(f"model loaded in {elapsed:.1f}s")
+        elif job.result is not None:
+            self._llm_output = job.result.text
+            self._render_cleanup_output()
+            stats = (f"{job.result.ms:.0f} ms · {job.result.out_tokens} tok"
+                     + (f" · {job.result.tok_per_s:.0f} tok/s" if job.result.tok_per_s
+                        else ""))
+            if job.result.streamed:
+                # The server's output parser refused the answer and it came back streaming
+                # instead -- which in measurement meant a degenerate decode. Worth saying.
+                stats += " · streamed fallback"
+            dpg.set_value(_C_STATS, stats)
+            self._llm_status("")
+
+        if self._llm_stop_pending:
+            self._llm_shutdown("window hidden")
+
+    # -- rendering ---------------------------------------------------------
+    def _render_cleanup_output(self) -> None:
+        """Show the cleaned text, and the diff only if the checkbox asks for it.
+
+        Plain is the default because the plain text is what the result *is* -- the diff is
+        a way of reading it. It goes into a read-only input so it can be selected and
+        copied like any other text; the coloured diff cannot be, which is what the Copy
+        button is for.
+        """
+        dpg = self._dpg
+        if dpg is None:
+            return
+        show_diff = bool(dpg.get_value(_C_SHOW_DIFF))
+        dpg.configure_item(_C_OUT_TEXT, show=not show_diff)
+        dpg.configure_item(_C_OUT_HOST, show=show_diff)
+        dpg.set_value(_C_OUT_TEXT,
+                      textdiff.soft_wrap(self._llm_output, self._mine_wrap_width()))
+        dpg.delete_item(_C_OUT_HOST, children_only=True)
+        if not show_diff or not self._llm_output:
+            return
+        pieces = textdiff.word_diff(self._llm_source, self._llm_output)
+        width = _DIFF_FALLBACK_CHARS
+        try:
+            available = dpg.get_item_rect_size(_C_OUT_HOST)[0]
+            if available:
+                width = max(20, int(available / _DIFF_PX_PER_CHAR))
+        except Exception:
+            pass
+        # Both halves: the source sits in an `add_input_text`, which cannot be coloured,
+        # so the deletions would otherwise be shown nowhere. Same case as `_render_pane`'s
+        # `"both"`.
+        for line in textdiff.wrap(textdiff.side(pieces, "both"), width):
+            group = dpg.add_group(horizontal=True, parent=_C_OUT_HOST)
+            if self._tight is not None:
+                dpg.bind_item_theme(group, self._tight)
+            for kind, chunk in line:
+                dpg.add_text(chunk, color=_DIFF_COLORS[kind], parent=group)
+
+    def _on_llm_show_diff_changed(self, sender=None, app_data=None,
+                                  user_data=None) -> None:
+        self._render_cleanup_output()
+
+    def set_cleanup_source(self, text: str, *, focus: bool = True) -> None:
+        """Put a transcript in the Source box, optionally switching to the tab.
+
+        This is what "go there with the phrase already in it" means: the tray item and the
+        recordings tab both come through here.
+        """
+        dpg = self._dpg
+        if dpg is None:
+            return
+        self._llm_source = textdiff.unwrap(text or "")
+        self._llm_output = ""
+        dpg.set_value(_C_SOURCE,
+                      textdiff.soft_wrap(self._llm_source, self._mine_wrap_width()))
+        dpg.set_value(_C_STATS, "")
+        self._render_cleanup_output()
+        if focus:
+            try:
+                dpg.set_value(_TAB_BAR, _TAB_CLEANUP)
+            except Exception:
+                log.exception("cleanup tab: could not switch to the tab")
+            if not self._llm_tab_active:
+                self._llm_tab_active = True
+                self._llm_ensure_loaded()
+
+    # -- handlers ----------------------------------------------------------
+    def _on_llm_source_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        # Unwrapped, because the box holds a soft-wrapped copy -- see textdiff.soft_wrap.
+        self._llm_source = textdiff.unwrap(self._dpg.get_value(_C_SOURCE) or "")
+
+    def _on_llm_model_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        chosen = (app_data or "").strip()
+        if not chosen or chosen == self._llm_model:
+            return
+        self._llm_model = chosen
+        try:
+            settings.set_llm_override(llm_model=chosen)
+        except Exception:
+            log.exception("cleanup tab: could not save the model choice")
+        # Swapping models means a different server: drop the old one first so two copies
+        # never sit in VRAM at once.
+        self._llm_shutdown("switching models")
+        if self._llm_tab_active:
+            self._llm_ensure_loaded()
+
+    def _on_llm_install_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        if self._llm_job is not None:
+            self._llm_status("busy -- wait for the current job to finish")
+            return
+        spec = (self._dpg.get_value(_C_INSTALL) or "").strip()
+        try:
+            llmclean.parse_install_spec(spec)
+        except llmclean.LlmError as exc:
+            self._llm_status(str(exc))
+            return
+        self._start_llm_job(_LlmJob(kind="install", spec=spec))
+
+    def _on_llm_run_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        if self._llm_job is not None:
+            self._llm_status("busy -- wait for the current job to finish")
+            return
+        self._llm_source = textdiff.unwrap(self._dpg.get_value(_C_SOURCE) or "")
+        if not self._llm_source.strip():
+            self._llm_status("nothing to clean -- the Source box is empty")
+            return
+        if not self._llm_model:
+            self._llm_status("choose or install a model first")
+            return
+        prompt = (self._dpg.get_value(_C_PROMPT) or "").strip() or llmclean.SYSTEM_PROMPT
+        self._start_llm_job(_LlmJob(kind="run", model=self._llm_model,
+                                    text=self._llm_source, prompt=prompt))
+
+    def _on_send_to_cleanup_clicked(self, sender=None, app_data=None,
+                                    user_data=None) -> None:
+        """Recordings -> Cleanup, carrying the selected recording's transcript."""
+        if self._selected is None:
+            self._status("select a recording first")
+            return
+        self.set_cleanup_source(archive.entry_text(self._selected))
+        self._status("sent to the Cleanup tab")
+
+    def _on_llm_take_selected_clicked(self, sender=None, app_data=None,
+                                      user_data=None) -> None:
+        if self._selected is None:
+            self._llm_status("no recording selected on the Recordings tab")
+            return
+        self.set_cleanup_source(archive.entry_text(self._selected), focus=False)
+
+    def _on_llm_copy_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        if not self._llm_output:
+            self._llm_status("nothing to copy yet")
+            return
+        try:
+            # `_llm_output` is the model's own text. Deliberately not whatever the right
+            # side is showing: with "show diff" ticked that would be the diff, which is
+            # the one thing nobody wants on the clipboard.
+            self._dpg.set_clipboard_text(self._llm_output)
+        except Exception as exc:  # noqa: BLE001 -- surfaced in the window
+            self._llm_status(f"could not copy: {exc}")
+            return
+        self._llm_status("cleaned text copied")
 
     def _status(self, message: str) -> None:
         self._dpg.set_value(_STATUS, message)

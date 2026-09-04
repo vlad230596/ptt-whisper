@@ -750,6 +750,30 @@ token-tagging alternative is now better supported than ever, because the guard c
 the precision ceiling are both consequences of asking a generative model to perform a
 deletion task.
 
+## The in-app Cleanup tab (2026-09-03)
+
+The findings above now have a surface inside the application: the review window grew a
+second tab, **Cleanup (experimental)**, reachable from the tray item of the same name or
+from the recordings tab's **Send to Cleanup →** button, which carries the selected
+recording's transcript across. Source on the left, the model's version on the right, the
+prompt under a fold, one Run button. `pushtotalk/llmclean.py` is the engine; CLAUDE.md has
+the decision and what it costs, including the fact that it runs a `llama-server` child and
+so is the one deliberate exception to the no-external-processes rule.
+
+What it needs before it does anything, on any machine:
+
+1. `llama-server.exe` and its cudart, unzipped into `llamacpp/` at the project root — the
+   same asset the section below describes, chosen by the driver's CUDA version. Somewhere
+   else is fine: point `llamacpp_dir` in `settings.json` at it.
+2. At least one `.gguf` in `models/llm/`, or `llm_models_dir` pointing where they already
+   are. The tab's **+** button installs one from a local path, an https URL or the
+   `owner/repo:file.gguf` form, so nothing has to be fetched by hand.
+
+Neither path travels with the repository (`models/` and `llamacpp/` are both gitignored,
+and so is `settings.json`), so a fresh checkout starts with the tab present and telling you
+what is missing. Measured on the reference machine: the model loads in 3.6 s, costs about
+3.7 GB of VRAM, and a cleanup of a typical dictation takes ~0.5 s.
+
 ## Running it on another machine
 
 Everything below is the part that is not derivable from the code. The harness itself is

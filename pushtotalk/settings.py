@@ -136,6 +136,15 @@ _LEGACY_HOTKEY_KEYS = {"hotkey_review": "hotkey_mark"}
 # setting has somewhere to go without inventing a fourth mechanism.
 _CAPTURE_KEYS = ("raw_capture_keep",)
 
+# And a fourth group, on the same reasoning again: these two reach neither
+# `Engine.transcribe()` nor the keyboard hook. They configure the *experimental* cleanup
+# layer in the review window's Cleanup tab -- which model to load and where
+# llama-server.exe lives -- and nothing on the dictation path reads them. `llm_model` has
+# no config.py default on purpose: there is no sensible one, since it names a multi-gigabyte
+# file that has to be installed first, and "nothing chosen yet" is a legitimate first-run
+# state exactly the way an unconfigured microphone is.
+_LLM_KEYS = ("llm_model", "llm_models_dir", "llamacpp_dir")
+
 
 def path(override: str | Path | None = None) -> Path:
     return Path(override) if override is not None else Path(cfg.SETTINGS_FILE)
@@ -472,6 +481,58 @@ def clear_capture_override(*keys: str, override: str | Path | None = None) -> bo
     if unknown:
         raise ValueError(f"not a settings.json capture key: {', '.join(sorted(unknown))}")
     return _clear_keys(keys or _CAPTURE_KEYS, override)
+
+
+# ------------------------------------------------------------------ experimental cleanup
+def effective_llm_model(override: str | Path | None = None) -> tuple[str | None, str]:
+    """Which .gguf the Cleanup tab should load, or (None, "unconfigured").
+
+    Unlike every other accessor here there is no config.py fallback -- see `_LLM_KEYS`.
+    Callers must treat None as a normal state and say so, not raise.
+    """
+    value = load(override).get("llm_model")
+    if isinstance(value, str) and value.strip():
+        return value.strip(), SETTINGS_SOURCE
+    if value is not None:
+        log.warning("ignoring llm_model=%r in %s: not a non-empty string",
+                    value, path(override))
+    return None, "unconfigured"
+
+
+def effective_llm_models_dir(override: str | Path | None = None) -> tuple[str, str]:
+    """Where the .gguf files live. Overridable because a machine that already downloaded
+    tens of gigabytes elsewhere should not have to copy them next to the Whisper model."""
+    return _effective_str("llm_models_dir", "LLM_MODELS_DIR", override=override)
+
+
+def effective_llamacpp_dir(override: str | Path | None = None) -> tuple[str, str]:
+    return _effective_str("llamacpp_dir", "LLAMACPP_DIR", override=override)
+
+
+def set_llm_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save the experimental-cleanup keys. Separate from the ASR family for
+    the reason `_LLM_KEYS` gives: nothing on the dictation path reads these."""
+    unknown = set(kwargs) - set(_LLM_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json cleanup key: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    for key in _LLM_KEYS:
+        if key not in kwargs:
+            continue
+        value = kwargs[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a non-empty string")
+        values[key] = value.strip()
+    if not values:
+        return True
+    return save(values, override)
+
+
+def clear_llm_override(*keys: str, override: str | Path | None = None) -> bool:
+    unknown = set(keys) - set(_LLM_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json cleanup key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _LLM_KEYS, override)
 
 
 # ------------------------------------------------------------------ hotkeys

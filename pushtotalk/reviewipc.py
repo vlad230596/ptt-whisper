@@ -163,7 +163,7 @@ def _handle_one(conn: socket.socket, engine_call: EngineCall) -> None:
 # decision to the review process, which is the only one that can see whether its window is
 # in front right now -- F2 is a toggle, and asking over the wire "are you visible?" and
 # then deciding here would be two round trips and a race.
-COMMANDS = ("show", "hide", "toggle")
+COMMANDS = ("show", "hide", "toggle", "cleanup")
 
 # (command, payload dict) -> a JSON-serialisable response dict. review.py's implementation
 # only ever queues the command for its render thread and answers immediately: nothing the

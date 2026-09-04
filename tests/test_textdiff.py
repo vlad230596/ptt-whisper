@@ -122,3 +122,48 @@ def test_the_halves_reconstruct_their_own_text() -> None:
     joined = lambda which: "".join(t for _, t in textdiff.side(pieces, which)).strip()
     assert joined("left").replace(" ", "") == base.replace(" ", "")
     assert joined("right").replace(" ", "") == other.replace(" ", "")
+
+
+# ------------------------------------------------------------------ soft wrapping
+#
+# `add_input_text` has no wrap parameter and ImGui's multiline input scrolls sideways
+# rather than wrapping, so a transcript with no newlines shows as one endless line. These
+# two functions are the workaround; the round trip is what makes it safe to apply on show
+# and undo on read.
+
+def test_soft_wrap_breaks_on_words_within_the_width() -> None:
+    text = "один два три четыре пять шесть семь восемь"
+    wrapped = textdiff.soft_wrap(text, 20)
+    assert all(len(line) <= 20 for line in wrapped.split("\n"))
+    assert wrapped.split("\n")[0] == "один два три четыре"
+
+
+def test_soft_wrap_then_unwrap_is_the_original_paragraph() -> None:
+    text = ("ну вот значит я хотел сказать что надо сделать кнопку красной "
+            "нет синей и еще добавить numpy в проект")
+    assert textdiff.unwrap(textdiff.soft_wrap(text, 30)) == text
+
+
+def test_paragraph_breaks_survive_the_round_trip() -> None:
+    """A blank line is a break the author meant; a single newline is one we inserted."""
+    text = "первый абзац из нескольких слов\n\nвторой абзац тоже"
+    assert textdiff.unwrap(textdiff.soft_wrap(text, 15)) == text
+
+
+def test_unwrap_collapses_a_hand_typed_single_newline() -> None:
+    """Documented cost of the trick: soft and hard single newlines are indistinguishable."""
+    assert textdiff.unwrap("одна строка\nвторая строка") == "одна строка вторая строка"
+
+
+def test_soft_wrap_leaves_a_word_longer_than_the_width_alone() -> None:
+    long_word = "непереносимоедлинноесловобезпробелов"
+    assert textdiff.soft_wrap(long_word, 20) == long_word
+
+
+def test_soft_wrap_of_empty_text_is_empty() -> None:
+    assert textdiff.soft_wrap("", 40) == ""
+    assert textdiff.unwrap("") == ""
+
+
+def test_soft_wrap_refuses_a_silly_width_instead_of_looping() -> None:
+    assert "\n" in textdiff.soft_wrap("один два три четыре пять шесть", 1)

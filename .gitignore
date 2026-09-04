@@ -225,6 +225,12 @@ __marimo__/
 # `ptt setup` downloads it; see deploy/DEPLOY.md.
 models/
 
+# The llama.cpp Windows CUDA release, unzipped: ~640 MB of binaries and cudart that come
+# from GitHub releases, not from here. Only the experimental Cleanup tab uses them, and
+# LOCAL_LLM.md says which asset to take. `llamacpp_dir` in settings.json can point
+# somewhere else instead.
+llamacpp/
+
 # Runtime output: the rotating log.
 logs/
 
