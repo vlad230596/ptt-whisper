@@ -68,8 +68,11 @@ procedure is subclassed and WM_CLOSE answered here (`_install_close_hook`), with
 hidden the render loop keeps running at `REVIEW_HIDDEN_TICK_MS` -- measured at no
 detectable CPU, because a hidden swap chain presents to nothing -- which is what keeps the
 window able to answer the next show command promptly. Every show rescans `dataset/`,
-clears the search box and selects the newest recording: F2 exists for the dictation that
-just came out wrong. Starting a second `ptt review` hands over to the first
+clears the search box, selects the newest recording -- lighting up its row, since a
+selectable's highlight is its own state and nothing but a click would otherwise set it --
+and scrolls every container back to the top, or the reused window opens still looking at
+wherever it was left and the selected row is the one off-screen above. F2 exists for the
+dictation that just came out wrong. Starting a second `ptt review` hands over to the first
 (`_hand_over_to_running_window`) rather than leaving two processes fighting over one
 command port.
 
@@ -137,6 +140,7 @@ WINDOW_TITLE = "PushToTalk - review"
 _open = threading.Lock()
 _close_requested = threading.Event()
 
+_MAIN = "review_main"
 _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
 _SELECTED_LABEL = "review_selected_label"
@@ -927,11 +931,13 @@ class _Review:
         W.ShowWindow(self._hwnd, W.SW_RESTORE if W.IsIconic(self._hwnd) else W.SW_SHOW)
         # paste.activate rather than a bare SetForegroundWindow: this process is not the
         # foreground one when F2 is pressed (whatever was being corrected is), and
-        # Windows refuses the plain call in exactly that case -- attaching to the target
-        # input queue is the standard way round it, and paste.py already does it, tested,
-        # for the paste target. A short timeout because this runs on the render thread:
-        # the window is visible either way, and waiting seconds to find out whether it
-        # also took focus would freeze it.
+        # Windows refuses the plain call in exactly that case -- it flashes the taskbar
+        # button instead, which is exactly what this window did until 2026-09-04, because
+        # the attach-to-the-input-queue dance in paste.activate was attaching the wrong
+        # queue for a target of our own. See paste.activate for the measurement. A short
+        # timeout because this runs on the render thread: the window is visible either
+        # way, and waiting seconds to find out whether it also took focus would freeze
+        # it.
         if not paste.activate(self._hwnd, timeout=_ACTIVATE_TIMEOUT_SEC):
             log.info("the review window was shown but did not take the foreground")
         self._hidden = False
@@ -946,7 +952,9 @@ class _Review:
         "newest" means.
 
         Skipped while a decode is in flight -- re-selecting would pull the settings, the
-        panes and the editable text out from under a Run that is still writing to them.
+        panes and the editable text out from under a Run that is still writing to them,
+        and so is the scroll reset with it: yanking the viewport away from a running Run
+        is the same surprise for the same reason.
         """
         if self._run is not None and not self._run.done:
             log.info("review window shown mid-decode; keeping the current selection")
@@ -957,6 +965,17 @@ class _Review:
         self._populate_table()
         if self._visible:
             self._select(0)  # archive.list_entries is newest first
+        # And put every scroll back to the top. This window is hidden and reused rather
+        # than rebuilt, so Dear PyGui still has last time's scroll offsets -- which meant
+        # F2 opened onto the middle of the settings panel with the recordings table
+        # scrolled past its own first row, the one row F2 exists to reach. Selecting the
+        # newest recording is not visible if the viewport is not looking at it.
+        self._scroll_to_top()
+
+    def _scroll_to_top(self) -> None:
+        for tag in (_MAIN, _TABLE_HOST, _RUNS_HOST):
+            if self._dpg.does_item_exist(tag):
+                self._dpg.set_y_scroll(tag, 0.0)
 
     def _load_font(self) -> None:
         """Segoe UI, or the built-in ASCII-only font and a note in the log -- same trap
@@ -996,7 +1015,7 @@ class _Review:
                 # (see textdiff.tokenize), not layout.
                 dpg.add_theme_style(dpg.mvStyleVar_ItemSpacing, 0, 0)
 
-        with dpg.window(tag="review_main"):
+        with dpg.window(tag=_MAIN):
             with dpg.group(horizontal=True):
                 dpg.add_text("Search")
                 dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
@@ -1053,7 +1072,7 @@ class _Review:
         with dpg.handler_registry():
             dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_hide_clicked)
 
-        dpg.set_primary_window("review_main", True)
+        dpg.set_primary_window(_MAIN, True)
         dpg.show_viewport()
         self._install_close_hook()
         self._set_fields(default_field_values())
@@ -1240,9 +1259,25 @@ class _Review:
     def _rating_cell_tag(index: int) -> str:
         return f"review_row_rating_{index}"
 
+    def _highlight_row(self, index: int) -> None:
+        """Light up row `index` and clear whichever row was lit before it.
+
+        A `dpg.add_selectable` owns its highlight: clicking one sets it and nothing ever
+        unsets it, so two clicked rows both stayed lit -- and a selection made in code
+        (F2's "select the newest") showed no highlight at all, which read as "it did not
+        select anything". Reads `self._selected_index`, so it has to run before the caller
+        moves that on.
+        """
+        dpg = self._dpg
+        for row in {self._selected_index, index} - {None}:
+            tag = self._row_tag(row)
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, row == index)
+
     def _select(self, index: int) -> None:
         dpg = self._dpg
         entry, text = self._visible[index]
+        self._highlight_row(index)  # before _selected_index moves off the old row
         self._selected = entry
         self._selected_index = index
         self._selected_audio = None  # decoded lazily by Play / Run

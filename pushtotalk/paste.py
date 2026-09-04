@@ -188,22 +188,35 @@ def activate(hwnd: int, timeout: float = 2.0) -> bool:
     """Bring `hwnd` to the foreground.
 
     A plain SetForegroundWindow is refused when the calling process is not the
-    foreground one; attaching to the target's input queue for the duration of the call
-    is the standard way around the foreground lock.
+    foreground one; attaching to an input queue for the duration of the call is the
+    standard way around the foreground lock.
+
+    Which queue is the whole trick, and getting it wrong is silent -- the call is
+    refused, Windows flashes the taskbar button instead, and nothing returns an error.
+    It is the **foreground** window's thread that has to be attached: that is the queue
+    holding the lock. Attaching only the target's thread does nothing when the target is
+    a window of our own -- `AttachThreadInput` fails outright on a thread attaching to
+    itself -- which is exactly the review window's case (see review.py's `_show`) and
+    was measured: two processes, one hogging the foreground, 0/1 for target-thread-only
+    against 5/5 (plus the hidden-then-shown case) for the foreground thread, ~60 ms to
+    take it. Both are attached here, since in the paste path the target belongs to a
+    third process and is not the foreground one either.
     """
     if W.GetForegroundWindow() == hwnd:
         return True
     if W.IsIconic(hwnd):
         W.ShowWindow(hwnd, W.SW_RESTORE)
     our_thread = W.GetCurrentThreadId()
-    target_thread = W.GetWindowThreadProcessId(hwnd, None)
-    attached = bool(W.AttachThreadInput(our_thread, target_thread, True))
+    threads = {W.GetWindowThreadProcessId(W.GetForegroundWindow(), None),
+               W.GetWindowThreadProcessId(hwnd, None)} - {our_thread, 0}
+    attached = [thread for thread in threads
+                if W.AttachThreadInput(our_thread, thread, True)]
     try:
         W.SetForegroundWindow(hwnd)
         W.BringWindowToTop(hwnd)
     finally:
-        if attached:
-            W.AttachThreadInput(our_thread, target_thread, False)
+        for thread in attached:
+            W.AttachThreadInput(our_thread, thread, False)
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

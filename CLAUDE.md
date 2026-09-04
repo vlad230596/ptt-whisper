@@ -52,7 +52,7 @@ No pywin32, no AutoHotkey, no external processes at run time.
 ```
 D:\Git\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             813 unit + integration tests, pytest  (all green)
+├─ tests\             815 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -676,13 +676,48 @@ exception is a decode in flight (`self._run` not done), where re-selecting would
 settings, the panes and the editable text out from under it — that logs and keeps the
 current selection.
 
+**Selecting it and *showing* it selected are two different things, and the first shipped
+without the second (fixed 2026-09-04).** Reported by the owner as the window opening
+without their last dictation in view. Two causes, both consequences of the window being
+hidden and reused rather than rebuilt:
+
+* **Dear PyGui keeps last time's scroll offsets.** The recordings table is the *first*
+  thing in a primary window that scrolls the settings panel and both diff panes below it,
+  so a show that keeps the previous offset selects row 0 and then looks at somewhere else
+  entirely. `_scroll_to_top()` puts `_MAIN`, `_TABLE_HOST` and `_RUNS_HOST` back to 0 at
+  the end of `_show_newest` — verified against a real Dear PyGui 2.3.1 context that
+  `set_y_scroll` takes on a primary window and a child window, including immediately
+  after the container is repopulated the way `_populate_table` does. It is skipped
+  mid-decode along with the selection, for the same reason: yanking the viewport away
+  from a running Run is the same surprise.
+* **A `dpg.add_selectable` owns its highlight.** Clicking one sets it and nothing ever
+  unsets it, so `_select(0)` from code lit nothing at all (and two clicked rows both
+  stayed lit). `_highlight_row()` sets the new row and clears the previous one; it reads
+  `self._selected_index`, so it runs before the caller moves that on.
+
 **Raising it uses `paste.activate`, not a bare `SetForegroundWindow`.** When F2 is pressed
 the review process is *not* the foreground one — whatever is being corrected is — and
 Windows refuses the plain call in exactly that case. `paste.activate()` already does the
-attach-to-the-target-input-queue dance, tested, for the paste target; it is called with a
-short timeout (`_ACTIVATE_TIMEOUT_SEC`, 0.3 s) because it runs on the render thread, and a
+attach-to-the-input-queue dance, tested, for the paste target; it is called with a short
+timeout (`_ACTIVATE_TIMEOUT_SEC`, 0.3 s) because it runs on the render thread, and a
 window that is visible but behind is a much smaller problem than one that stops painting.
-Confirmed on the live window: after a "show" the review window is the foreground window.
+
+**And it attached the wrong queue, so for a week F2 only flashed the taskbar button
+(fixed 2026-09-04).** The owner's report — "оно внизу моргает оранжевым, но не
+открывается" — is precisely what a refused `SetForegroundWindow` looks like, and there is
+no error anywhere to say so. `activate()` attached *the target's* thread, which for the
+review window raising its own window is **its own thread**, and `AttachThreadInput` fails
+outright on a thread attaching to itself: the foreground lock was never lifted. The queue
+that has to be attached is the **foreground window's**. Measured rather than reasoned
+about, with two processes and one of them hogging the foreground: attaching the target's
+thread alone raised the window **0/1**, attaching the foreground thread **5/5** plus the
+hidden-then-shown case, in ~60 ms. `activate()` now attaches both (a `set` minus our own
+thread and 0), since in the paste path the target belongs to a third process and is not
+the foreground one either, and the real function was re-run against the same harness to
+confirm it now takes the foreground where it previously did not. The earlier "confirmed
+on the live window" note was true of the run it was written from and not of the F2 case:
+a show while the review process happened to already be the foreground process returns at
+the first line and never reaches the dance at all.
 
 **A second `ptt review` hands over instead of building a second window.** Now that the
 window outlives being closed, two processes would fight over one command port and one
@@ -1532,7 +1567,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 813 tests, ~24 s
+uv run pytest                        # 815 tests, ~24 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone

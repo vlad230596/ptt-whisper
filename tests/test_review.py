@@ -245,6 +245,9 @@ class _FakeDpg:
         self.groups: list[str] = []
         self.themed: list[str] = []
         self.configured: dict[str, dict] = {}
+        # `_scroll_to_top` puts every scrolling container back to its first row on each
+        # show; the offsets are recorded so a test can assert that happened.
+        self.y_scroll: dict[str, float] = {}
         self.shown: dict[str, bool] = {}
         self.clipboard: str | None = None
 
@@ -305,6 +308,9 @@ class _FakeDpg:
 
     def set_clipboard_text(self, text: str) -> None:
         self.clipboard = text
+
+    def set_y_scroll(self, tag, value) -> None:
+        self.y_scroll[tag] = value
 
     def does_item_exist(self, tag) -> bool:
         return tag in self.values
@@ -1347,6 +1353,45 @@ def test_showing_selects_the_newest_recording_and_clears_the_search(
     assert review._hidden is False
     assert review._query == ""
     assert review._selected.stem == "ptt_20260819_130000_1"
+
+
+def test_showing_scrolls_every_container_back_to_the_top(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """The window is hidden and reused, so Dear PyGui still holds last time's scroll
+    offsets -- and the newest recording is the table's *first* row, so a show that keeps
+    a scrolled viewport selects a row nobody can see."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    review._hwnd = 4242
+    review._dpg = _FakeDpg({tag: 0 for tag in (review_module._MAIN,
+                                               review_module._TABLE_HOST,
+                                               review_module._RUNS_HOST)})
+    monkeypatch.setattr(review_module.W, "ShowWindow", lambda hwnd, cmd: None)
+    monkeypatch.setattr(review_module.W, "IsIconic", lambda hwnd: False)
+    monkeypatch.setattr(review_module.paste, "activate", lambda hwnd, timeout=0.0: True)
+
+    review._show()
+
+    assert review._dpg.y_scroll == {review_module._MAIN: 0.0,
+                                    review_module._TABLE_HOST: 0.0,
+                                    review_module._RUNS_HOST: 0.0}
+
+
+def test_select_lights_up_its_row_and_clears_the_previous_one(review, dataset_dir) -> None:
+    """A selectable owns its highlight: clicking one sets it and nothing unsets it, and
+    a selection made in code (F2's "select the newest") set none at all."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._populate_table()
+
+    review._select(1)
+    assert review._dpg.values[review._row_tag(1)] is True
+
+    review._select(0)
+    assert review._dpg.values[review._row_tag(0)] is True
+    assert review._dpg.values[review._row_tag(1)] is False
 
 
 def test_showing_restores_a_minimized_window(review, dataset_dir, monkeypatch) -> None:
