@@ -30,6 +30,12 @@ RUN_VALUE = "PushToTalk"
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NO_WINDOW = 0x08000000
+# The one launch in this project that *wants* a window: `ptt update --apply`, spawned
+# from the tray. It is a rare, user-initiated, multi-minute operation whose output comes
+# from git and uv, and a person watching it needs to see progress and any failure -- see
+# updater.spawn_apply and CLAUDE.md's update decision for why that is a documented
+# exception to the console work above rather than a regression of it.
+CREATE_NEW_CONSOLE = 0x00000010
 
 # ------------------------------------------------------ why not DETACHED_PROCESS
 # Every background launch here used to pass `DETACHED_PROCESS | CREATE_NO_WINDOW`, and
@@ -74,6 +80,33 @@ def pythonw() -> Path:
     if candidate.is_file():
         return candidate
     return Path(sys.executable)  # last resort: a console will flash
+
+
+def base_python() -> Path:
+    """The interpreter this venv was built *from*, outside the venv.
+
+    Wanted by exactly one caller, and for a mechanical reason: `ptt update --apply` runs
+    `uv sync`, and `uv sync` may have to replace files inside `.venv` -- the interpreter,
+    `python313.dll`, any loaded `.pyd`. A process running the venv's own python holds
+    those open, so the update would be syncing over its own feet. `sys.base_prefix`
+    points at the uv-managed CPython the venv was created from
+    (`.../uv/python/cpython-3.13-windows-x86_64-none/python.exe` here), and that
+    interpreter holds nothing in `.venv` at all.
+
+    It works because the update path needs **no third-party package**: `pushtotalk.cli`,
+    `config`, `settings`, `version` and `updater` are standard library only, and
+    `python -m pushtotalk` run with the project root as the cwd finds the package there.
+    Verified directly with the base interpreter on this machine, not assumed.
+
+    Falls back to `sys.executable` when there is no base interpreter to be found (a
+    non-venv install, or a layout uv has changed): a sync that has to fight for its own
+    files is still better than no update path at all, and `uv sync` usually has nothing
+    to change anyway.
+    """
+    candidate = Path(sys.base_prefix) / "python.exe"
+    if candidate.is_file() and candidate != Path(sys.executable):
+        return candidate
+    return Path(sys.executable)
 
 
 def autostart_command() -> str:

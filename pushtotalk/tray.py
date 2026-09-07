@@ -4,6 +4,11 @@ Worth having because the failure mode of a background hotkey app is silence -- i
 hook dies you want something to look at. The tooltip carries the current state and the
 right-click menu duplicates every hotkey command.
 
+Three icons, not two: idle, recording, and idle-with-an-update-badge. The third one is
+how "a new version exists" is visible without opening anything (see `set_update` and
+CLAUDE.md's update-check decision); recording still wins over it, because that is the
+question being asked while the key is held.
+
 Lives on the same thread and message loop as the hook and the OSD.
 """
 
@@ -41,12 +46,17 @@ class MenuItem:
     once at startup and shown for the life of the app, so a plain string cannot carry
     anything that moves -- and the one thing that line most needs to carry, how long this
     instance has been running, moves every second.
+
+    `enabled` may be a callable for the same reason and resolves the same way (see
+    `is_enabled`). The update line needs it: with no newer release it is a greyed
+    statement of fact, and the moment a check finds one the *same* item has to become
+    clickable, in a menu that was built before the answer existed.
     """
 
     label: str | Callable[[], str]
     action: Callable[[], None]
     checked: Callable[[], bool] | None = None
-    enabled: bool = True
+    enabled: bool | Callable[[], bool] = True
 
     def text(self) -> str:
         """The label as it should appear right now.
@@ -63,6 +73,21 @@ class MenuItem:
             log.exception("tray menu label failed")
             return "(unavailable)"
 
+    def is_enabled(self) -> bool:
+        """Whether the line is clickable right now.
+
+        A callable that raises degrades to *disabled* rather than to enabled: an item
+        whose own precondition could not be evaluated must not be clickable, and greying
+        it is the same outcome `text()` gives when a label fails.
+        """
+        if not callable(self.enabled):
+            return self.enabled
+        try:
+            return bool(self.enabled())
+        except Exception:
+            log.exception("tray menu enabled-check failed")
+            return False
+
 
 class Tray:
     def __init__(
@@ -71,6 +96,7 @@ class Tray:
         items: list[MenuItem],
         idle_icon: str | None = None,
         active_icon: str | None = None,
+        update_icon: str | None = None,
         window_text: str | None = None,
     ) -> None:
         self._items = items
@@ -85,6 +111,18 @@ class Tray:
             "idle": self._load_icon(idle_icon),
             "active": self._load_icon(active_icon),
         }
+        # The badged variant, and the one place where "fall back to the stock Windows
+        # icon" would be the wrong answer: the tray icon is the only always-visible sign
+        # this app is alive, so an unbuilt badge must cost the *badge*, not the
+        # microphone. Falls back to whatever "idle" resolved to -- which may itself
+        # already be the stock icon, in which case nothing changes either way.
+        self._icons["update"] = self._load_icon(update_icon,
+                                               fallback=self._icons["idle"])
+        # Set by set_update() from the update watchdog's thread. Not part of set_status()'s
+        # arguments because the two callers of that know nothing about each other: the
+        # recording ticker says "active", the worker says "idle", and neither should have
+        # to carry news it did not fetch.
+        self._update = False
         self._data = W.NOTIFYICONDATAW()
         self._data.cbSize = ctypes.sizeof(W.NOTIFYICONDATAW)
         self._data.hWnd = self._hwnd
@@ -96,11 +134,13 @@ class Tray:
         if not W.Shell_NotifyIconW(W.NIM_ADD, ctypes.byref(self._data)):
             W.raise_last_error("Shell_NotifyIcon(NIM_ADD)")
 
-    def _load_icon(self, path: str | None) -> int:
-        """The .ico if it is there, the stock application icon if it is not.
+    def _load_icon(self, path: str | None, *, fallback: int | None = None) -> int:
+        """The .ico if it is there, `fallback` (or the stock application icon) if not.
 
         A missing icon file must not stop the program from running -- it is cosmetic,
-        and `tools/make_icon.py` regenerates it.
+        and `tools/make_icon.py` regenerates it. `fallback` exists for the badged update
+        icon, which should degrade to the ordinary microphone rather than to a generic
+        Windows icon that would read as some other program entirely.
         """
         if path and Path(path).is_file():
             handle = W.LoadImageW(
@@ -114,6 +154,8 @@ class Tray:
             log.warning("could not load the icon %s", path)
         else:
             log.info("icon %s not found; run tools/make_icon.py", path)
+        if fallback is not None:
+            return fallback
         return W.LoadIconW(None, W.int_resource(W.IDI_APPLICATION))
 
     def _create_window(self) -> int:
@@ -154,8 +196,42 @@ class Tray:
         """
         with self._status_lock:
             self._data.szTip = text[:127]
-            self._data.hIcon = self._icons["active" if active else "idle"]
+            self._data.hIcon = self._icons[self._icon_key(active)]
             self._data.uFlags = W.NIF_TIP | W.NIF_ICON
+            W.Shell_NotifyIconW(W.NIM_MODIFY, ctypes.byref(self._data))
+
+    def _icon_key(self, active: bool) -> str:
+        """Which of the three icons the tray should be showing.
+
+        Recording wins over the update badge, and not by accident: the red microphone
+        answers "is it listening to me right now", which is the question being asked
+        while a key is held, and news about a release four hours old can wait the few
+        seconds until the badge comes back.
+        """
+        if active:
+            return "active"
+        return "update" if self._update else "idle"
+
+    def set_update(self, available: bool) -> None:
+        """Badge (or un-badge) the icon. Safe from any thread, same lock as `set_status`.
+
+        Called from the update watchdog's own daemon thread, which is neither the
+        keyboard hook's nor the worker's -- see `app._UpdateWatcher` for why it has to be
+        a thread with no latency budget: this ends in a `Shell_NotifyIcon`, a synchronous
+        IPC to explorer.exe with no ceiling of its own.
+
+        A no-op when the flag has not changed, so a check every four hours that finds the
+        same answer costs nothing at all. Returns nothing: there is no failure here worth
+        a caller's attention, an icon that did not change is an icon.
+        """
+        with self._status_lock:
+            if self._update == available:
+                return
+            self._update = available
+            self._data.hIcon = self._icons[self._icon_key(False)]
+            # Only the icon: the tooltip is whatever the last set_status() left, and
+            # rewriting it from here would need this to know the app's current state.
+            self._data.uFlags = W.NIF_ICON
             W.Shell_NotifyIconW(W.NIM_MODIFY, ctypes.byref(self._data))
 
     def destroy(self) -> None:
@@ -179,7 +255,7 @@ class Tray:
                 flags = W.MF_STRING
                 if item.checked is not None and item.checked():
                     flags |= W.MF_CHECKED
-                if not item.enabled:
+                if not item.is_enabled():
                     flags |= W.MF_GRAYED
                 W.AppendMenuW(menu, flags, _FIRST_CMD + index, label)
             point = W.POINT()
@@ -192,7 +268,11 @@ class Tray:
             W.DestroyMenu(menu)
         if chosen >= _FIRST_CMD:
             item = self._items[chosen - _FIRST_CMD]
-            item.action()
+            # Windows does not return a greyed item from TrackPopupMenu, so this is a
+            # belt to that brace -- cheap, and it keeps "a disabled item's action is never
+            # called" true of this function rather than only of the shell.
+            if item.is_enabled():
+                item.action()
 
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         try:

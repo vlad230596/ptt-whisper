@@ -8,6 +8,20 @@ Threads, and why there are exactly these:
   here: capture, inference, clipboard and focus work.
 * **loader** -- constructs the model and warms it up, so hotkeys are live immediately.
   Pressing the key during load records straight away and only the transcription waits.
+  Only exists under `model_policy = "always"`; the other two policies load on the worker
+  thread, when a dictation actually needs the model (see `_ensure_model`).
+* **update watchdog** -- a daemon that `git fetch`es and counts how far behind
+  `origin/main` this checkout is, once shortly after startup and then every
+  `update_check_hours`. It is a thread of its own for the same reason the two below are:
+  it does network I/O (a fetch, and on a no-`.git` install one HTTP GET), and the only
+  two threads it could otherwise have shared are the keyboard hook's (300 ms budget) and
+  the worker's (which must never be blocked behind a socket while a dictation waits). It
+  publishes an immutable `updater.Status` and nothing else.
+* **model-idle watchdog** -- a daemon that ticks every `cfg.MODEL_IDLE_TICK_SEC` and,
+  under `model_policy = "cached"`, *queues* an unload once the model has gone unused for
+  `model_idle_min`. It never touches the engine itself: the unload runs on the worker
+  thread like every other action, so it is serialised against every `Engine.transcribe()`
+  the same way a review decode already is.
 * **media** -- a single-slot executor, so pause and resume can never run out of order
   and leave your music paused forever.
 """
@@ -26,11 +40,13 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from . import archive, asr, config as cfg, media, micui, paste, recorder
-from . import reviewipc, service, settings, text
+from . import reviewipc, service, settings, text, updater
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
 from .osd import LiveFrame, StatusWindow
@@ -53,6 +69,19 @@ _ACTION_REVIEW_TOGGLE = "review_toggle"
 # The review window asking, over reviewipc.py's loopback socket, to decode through this
 # process's already-loaded model -- see App._handle_review_decode/_run_review_decode.
 _ACTION_REVIEW_DECODE = "review_decode"
+# The review window asking to paste a repaired string over the text this process last
+# pasted -- the closing half of F2's repair loop. Same stash-then-queue split as the
+# decode above, and for the same reason: the accept thread only moves bytes, the worker
+# thread does the pasting, so it is serialised against live dictation.
+# See App._handle_review_apply/_run_review_apply.
+_ACTION_REVIEW_APPLY = "review_apply"
+# The tray menu's update line was clicked: refuse with a reason, or spawn the separate
+# process that pulls, syncs and restarts -- see App._show_update.
+_ACTION_UPDATE = "update"
+# Drop the model out of VRAM. Queued by the idle watchdog (model_policy="cached") and
+# never run on it: it goes through the worker thread so it cannot land in the middle of a
+# decode -- see _IdleUnloader and App._unload_model.
+_ACTION_UNLOAD_MODEL = "unload_model"
 
 
 class _ProgressTicker:
@@ -182,6 +211,163 @@ class _TrayTicker:
                 return
 
 
+class _UpdateWatcher:
+    """`git fetch`es and counts how far behind the tracking branch this checkout is: once
+    shortly after startup, then every `update_check_hours`.
+
+    Same `threading.Event`-as-sleep-and-stop shape as `_TrayTicker`, `_ProgressTicker`
+    and `_IdleUnloader`, and a daemon thread for a reason that is one step stronger than
+    theirs: this one does **network** I/O -- `git fetch`, or on an install with no `.git`
+    one HTTP GET. Neither of the two threads that could have carried it can afford that
+    -- the keyboard hook's thread has Windows' 300 ms `LowLevelHooksTimeout` over it, and
+    the worker thread is the one a dictation queues behind. A fetch that takes
+    `UPDATE_FETCH_TIMEOUT_SEC` to fail on either of them would be a real cost for the
+    least important thing this program does.
+
+    It publishes and it never decides anything else. `on_status` gets an immutable
+    `updater.Status` -- the tray tooltip, the icon badge and the menu line are the app's
+    business, not this thread's. `on_news` is asked whether a banner may go up *now* and
+    answers False while a dictation is in flight; the tag is only recorded as announced
+    when it actually was, so a deferred banner comes back on the next tick rather than
+    being lost.
+
+    Three things it does before any request leaves the machine:
+
+    * **The answer is published first with no network at all.** On a checkout that is
+      not a cached guess but the *current* truth: `updater.cached_status()` reads the
+      behind/ahead counts straight out of `.git` in 42 ms, from whatever the last fetch
+      left there. A restart therefore never loses the badge, even for a moment. It is
+      published *without* announcing: nothing was discovered, this is what was already
+      known, and re-announcing at every startup is exactly the nagging this feature must
+      not become.
+    * **`update_check` is re-read on every tick**, so switching it off in settings.json
+      stops the next request without a restart -- and clears the badge, because leaving
+      one up would be indicating something the app is no longer allowed to verify.
+    * **`is_due` is asked before every fetch**, not just a timer. That is what makes a
+      restart cheap: an instance restarted six times in an afternoon fetches once -- and
+      because the counting half is local and free, each of those six restarts still shows
+      the right number.
+
+    The tick is coarse (`cfg.UPDATE_CHECK_TICK_SEC`, ten minutes) for the same reason
+    `_IdleUnloader`'s is: the thing being measured is hours. A tick that finds nothing due
+    costs one settings.json read and one read of the state file.
+    """
+
+    def __init__(self, on_status: Callable[[updater.Status], None],
+                 on_news: Callable[[updater.Status], bool],
+                 first_delay: float | None = None,
+                 tick: float | None = None) -> None:
+        self._on_status = on_status
+        self._on_news = on_news
+        self._first_delay = (cfg.UPDATE_FIRST_CHECK_SEC if first_delay is None
+                             else first_delay)
+        self._tick = cfg.UPDATE_CHECK_TICK_SEC if tick is None else tick
+        self._last: updater.Status | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="update")
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Signalled, not joined -- same as `_IdleUnloader.stop`. Nothing is written
+        after it that a tick in flight could land on top of, and shutdown must not wait
+        out a ten-minute sleep for a thread whose only job is a tray badge."""
+        self._stop.set()
+
+    def _run(self) -> None:
+        try:
+            self._offer(updater.cached_status(), announce=False)
+        except Exception:
+            log.exception("could not publish the last known update check")
+        if self._stop.wait(self._first_delay):
+            return
+        while True:
+            try:
+                self._tick_once()
+            except Exception:
+                # Never fatal: a dead watchdog costs a badge forever, and a live one that
+                # failed once costs nothing.
+                log.exception("the update check tick failed")
+            if self._stop.wait(self._tick):
+                return
+
+    def _tick_once(self) -> None:
+        enabled, _source = settings.effective_update_check()
+        if not enabled:
+            if self._last is not None and self._last.available:
+                self._offer(updater.Status(updater.UNKNOWN, self._last.build,
+                                           "the update check is switched off"),
+                            announce=False)
+            return
+        hours, _hours_source = settings.effective_update_check_hours()
+        if updater.is_due(updater.read_state(), hours):
+            self._offer(updater.check())
+        else:
+            # Nothing to fetch, but the *counts* are re-read anyway: they are local and
+            # free, and this checkout may have been pulled or committed to by hand since
+            # the last tick. It also gives a banner deferred by a dictation in flight
+            # another go -- `pending_announcement` is what keeps that from repeating once
+            # it has actually been shown.
+            self._offer(updater.cached_status())
+
+    def _offer(self, status: updater.Status, *, announce: bool = True) -> None:
+        self._last = status
+        self._on_status(status)
+        if not announce:
+            return
+        tag = updater.pending_announcement(status)
+        if tag and self._on_news(status):
+            updater.mark_announced(tag)
+
+
+class _IdleUnloader:
+    """Watches for the model going unused, under `model_policy = "cached"`.
+
+    The whole point of the "cached" policy is that a machine which dictates twice a day
+    does not hold 3.1 GB of VRAM between the two (see MODEL_POLICY in config.py). Something
+    has to notice the gap, and the two threads that could have -- the keyboard hook's and
+    the OSD's live tick -- are the two with the 300 ms `LowLevelHooksTimeout` budget over
+    them, so neither may grow a job that reads settings.json, let alone one that could end
+    up destroying a CUDA context. Hence a daemon thread of its own, the same
+    `threading.Event`-as-sleep-and-stop shape `_TrayTicker` and `_ProgressTicker` already
+    use.
+
+    It decides and queues; it never unloads. `on_idle` puts `_ACTION_UNLOAD_MODEL` on the
+    action queue and the *worker* thread does the work, which is what makes the unload
+    serialised against every `Engine.transcribe()` in the process -- the same property
+    that makes a review decode safe (see `App._handle_review_decode`). A tick that raises
+    is logged and the watchdog keeps going: an idle model left resident costs VRAM, a dead
+    watchdog thread costs it forever.
+
+    The tick is deliberately coarse (`cfg.MODEL_IDLE_TICK_SEC`, 30 s): the thing being
+    measured is fifteen *minutes*, so a finer tick would buy nothing and cost a
+    settings.json read for it.
+    """
+
+    def __init__(self, tick_sec: float, is_idle: Callable[[], bool],
+                 on_idle: Callable[[], None]) -> None:
+        self._tick = tick_sec
+        self._is_idle = is_idle
+        self._on_idle = on_idle
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="model-idle")
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Signalled, not joined -- unlike `_TrayTicker.stop`, nothing here is written
+        after it that a tick in flight could land on top of, and shutdown must not wait
+        up to a full tick for a thread whose only job is to save memory."""
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._tick):
+            try:
+                if self._is_idle():
+                    self._on_idle()
+            except Exception:
+                log.exception("the model-idle watchdog tick failed")
+
+
 def setup_logging() -> None:
     log_dir = Path(cfg.LOG_DIR)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -244,6 +430,78 @@ def format_elapsed(seconds: float) -> str:
     return f"{tenths // 600:02d}:{tenths // 10 % 60:02d}.{tenths % 10}"
 
 
+# --------------------------------------------------- F2 arms the last paste
+@dataclass(frozen=True)
+class _Pasted:
+    """One successful delivery: what went out, where, and which archive entry it was.
+
+    Only ever built for `paste.Outcome.OK` -- a dictation left on the clipboard because
+    the target was gone is not something a later F2 can go back and select.
+    """
+    text: str
+    hwnd: int
+    stem: str | None
+    at: float          # wall clock, for the log and the review window's own report
+
+
+def arm_refusal(last: _Pasted | None, *, foreground: int, target_alive: bool,
+                max_chars: int) -> str | None:
+    """Why F2 must not try to re-select the last paste, or None if it may.
+
+    Pure, and separated out because every branch here is a decision about someone else's
+    window rather than about this program:
+
+    * **Nothing pasted yet** (or the last delivery did not succeed) -- nothing to find.
+    * **The target window is gone.** Its handle may even have been reused by now, which
+      is exactly why this is checked before any key is injected.
+    * **Focus has moved on.** The keystrokes go to whatever is focused *now*, not to a
+      handle, so re-selecting means injecting into the wrong window -- and the one case
+      where that would be actively destructive is F2 pressed while the review window
+      itself is in front (the toggle that means "hide"), where the keys would land in
+      "My text". Rather than ask the review process whether it is in front and then race
+      the answer, this asks Windows the question that actually matters: is the window I
+      pasted into the one that will receive what I inject? A hide can never pass it.
+    * **Too long.** See config.py's SELECT_BACK_MAX_CHARS -- 2N+2 injected events at
+      ~2.8 ms each end to end, so this is a latency ceiling, not a correctness one.
+    """
+    if last is None or not last.text:
+        return "nothing has been pasted yet"
+    if not target_alive:
+        return "the window that was pasted into is gone"
+    if foreground != last.hwnd:
+        return "focus has moved since the paste"
+    if len(last.text) > max_chars:
+        return (f"the paste is {len(last.text)} characters, over the "
+                f"{max_chars}-character limit for re-selecting it")
+    return None
+
+
+def armed_payload(target: _Pasted, title: str) -> dict:
+    """What the review window is told about an armed target, on the show/toggle command.
+
+    Enough to describe honestly what Apply would overwrite -- which window, how much text
+    and which recording it came from -- plus the handle, so that window can grey Apply out
+    by itself once the target stops existing rather than only finding out on the click.
+    """
+    return {"armed": True, "target_hwnd": target.hwnd, "target_title": title,
+            "chars": len(target.text), "stem": target.stem}
+
+
+def unarmed_payload(reason: str) -> dict:
+    """The other half of `armed_payload`: nothing is armed, and why.
+
+    Sent rather than omitted, because "no payload at all" already means something else --
+    the tray's own Show, which leaves whatever the window knew alone (see
+    `review._drain_commands`).
+    """
+    return {"armed": False, "reason": reason}
+
+
+def copy_timeout_for(count: int) -> float:
+    """How long to wait for the verification copy of a `count`-character selection."""
+    return cfg.SELECT_BACK_COPY_TIMEOUT_SEC + count * cfg.SELECT_BACK_COPY_PER_CHAR_SEC
+
+
 def level_fraction(rms: float, floor_db: float | None = None) -> float:
     """An rms amplitude as a 0..1 bar fraction, on the same curve the microphone
     chooser's meter already draws (`micui._tick`): dBFS with `cfg.METER_FLOOR_DB` as the
@@ -263,7 +521,36 @@ class App:
     def __init__(self) -> None:
         self._actions: queue.Queue[str] = queue.Queue()
         self._engine = asr.Engine()
+        # "the model is loaded and usable right now" -- set by whichever load got there
+        # first (the startup preload under model_policy="always", or a lazy load on the
+        # worker thread under the other two), cleared again by _unload_model. Only
+        # _ensure_model's "wait for the preload" branch actually blocks on it; everything
+        # else asks the engine itself, which is the thing that can also become unloaded.
         self._model_ready = threading.Event()
+        # Set for exactly as long as the startup loader thread is running, so a dictation
+        # that arrives during it waits for that load instead of starting a second one --
+        # see _ensure_model.
+        self._preloading = threading.Event()
+        # Monotonic clock of the last thing that used the model (a load, a dictation, a
+        # review decode). Written on the worker/loader threads, read on the watchdog's;
+        # a float assignment is atomic enough for a fifteen-minute threshold. Initialised
+        # to "now" rather than 0.0: time.monotonic() is time since boot on Windows, so a
+        # zero would read as "idle for days" the moment a model appeared.
+        self._model_used = time.monotonic()
+        # Started in run() whatever the policy, because the policy is read fresh on every
+        # tick -- switching to "cached" at runtime must not need a restart to be watched.
+        self._idle_unloader: _IdleUnloader | None = None
+        # The newest answer from the update watchdog, or None until it publishes its
+        # first one (which it does from the state file, before any network, within
+        # milliseconds of run()). Written on the watchdog's thread and read on the main
+        # thread by the tray menu's label callable and by _tooltip -- a plain assignment
+        # of a frozen dataclass, the same argument `_model_used` makes: there is no
+        # window in which a reader sees half of it.
+        self._update: updater.Status | None = None
+        self._update_watcher: _UpdateWatcher | None = None
+        # What the tooltip last said this app was doing, so that news arriving from the
+        # watchdog can be folded into it without the watchdog having to know the state.
+        self._tray_status = "starting"
         # settings.json wins over config.py; keeping the source around means the log and
         # the device report can say which file the current microphone came from.
         self._mic, self._mic_source = settings.effective_mic()
@@ -293,6 +580,22 @@ class App:
         # _pending_review_decode already uses below.
         self._review_ipc: reviewipc.Server | None = None
         self._pending_review_decode: tuple | None = None
+        self._pending_review_apply: tuple | None = None
+
+        # --- F2's repair loop (see arm_refusal/armed_payload above and CLAUDE.md).
+        # The last *successful* paste, so F2 can go back and select it; None until one
+        # happens, and replaced by a later Apply's own paste so the loop can be run twice
+        # without another F2.
+        self._last_paste: _Pasted | None = None
+        # The same object once the selection has been verified byte for byte in the
+        # target window, i.e. what Apply is allowed to overwrite. Never set on a
+        # mismatch: a wrong selection standing in someone's document is the one outcome
+        # this whole path exists to avoid.
+        self._armed: _Pasted | None = None
+        # Whether that verified selection is still standing there. F2 leaves it standing
+        # (that is the visible half of the feature); a paste replaces and collapses it, so
+        # the next Apply has to select it again before it can verify anything.
+        self._selection_standing = False
 
         self._recording = False
         # Runs only while a recording does; see _TrayTicker for why it is not folded
@@ -435,8 +738,140 @@ class App:
                 f"{format_age(time.time() - self._app_started)} (since {clock})")
 
     def _tray_state(self, state: str) -> None:
+        self._tray_status = state
         if self._tray is not None:
-            self._tray.set_status(f"PushToTalk — {state}", active=state == "recording")
+            self._tray.set_status(self._tooltip(state), active=state == "recording")
+
+    def _tooltip(self, state: str) -> str:
+        """What the tray tooltip says: this app's state, plus the update news if there is
+        any.
+
+        The news is a suffix rather than a line of its own because a tooltip is one line
+        of at most 127 characters (`Tray.set_status` truncates), and because it must not
+        displace the state -- "recording" is the thing being looked for when someone
+        hovers the icon mid-dictation.
+        """
+        text = f"PushToTalk — {state}"
+        news = self._update.news() if self._update is not None else ""
+        return f"{text} — {news}" if news else text
+
+    # ------------------------------------------------------------------ update check
+    def _publish_update(self, status: updater.Status) -> None:
+        """The update watchdog's answer, landing on the tray. Runs on **its** thread.
+
+        Three surfaces, one call: the icon badge (`Tray.set_update`, which is a no-op when
+        the answer has not changed), the tooltip suffix, and -- for free -- the menu line,
+        which is a callable evaluated when the menu opens and therefore needs nothing but
+        the attribute below to be current.
+
+        The tooltip is left alone while a recording is running: `_TrayTicker` owns it for
+        those seconds and rewrites it every second anyway, so writing "PushToTalk —
+        recording" here without the elapsed time would only make it flicker backwards.
+        """
+        self._update = status
+        if self._tray is not None:
+            self._tray.set_update(status.available)
+        if not self._recording:
+            self._tray_state(self._tray_status)
+
+    def _announce_update(self, status: updater.Status) -> bool:
+        """One OSD line for a version not announced before. True if it actually went up.
+
+        Never over a dictation: the OSD is the recording line, the "Transcribing ..."
+        progress bar and the paste result, in that order, and none of them may be
+        replaced by news that has been true for hours and will still be true in ten
+        minutes -- which is when the watchdog offers it again (see `_UpdateWatcher`).
+
+        Not `error=True`. The red banner means something went wrong and was measured into
+        being loud for that (see CLAUDE.md's alert decision); a release existing is not a
+        failure, and spending the loudest thing on screen on it would make it mean less
+        the next time capture dies.
+        """
+        if self._recording or self._busy.is_set():
+            log.info("update: holding the banner, a dictation is in flight (%s)",
+                     status.news())
+            return False
+        self._status(f"PushToTalk update: {status.news()} — Update in the tray menu",
+                     cfg.UPDATE_BANNER_MS)
+        return True
+
+    def _update_line(self) -> str:
+        """The tray menu's update line, worked out each time the menu is opened.
+
+        Neutral when there is nothing to say, rather than absent: the menu is built once
+        for the life of the app, so the item cannot come and go -- what changes is the
+        text and whether it is clickable (`_update_available`, greyed otherwise). It
+        deliberately does not distinguish "up to date" from "ahead", "diverged" or
+        "could not tell" here; those are sentences, and `ptt update` is where sentences
+        go.
+
+        It reads as an *action* rather than as a report ("Update -- 3 commits behind",
+        not "3 commits behind"), because that is what clicking it does.
+        """
+        status = self._update
+        if status is None or not status.available:
+            return "No new version"
+        return f"Update — {status.news()}"
+
+    def _update_available(self) -> bool:
+        status = self._update
+        return status is not None and status.available
+
+    def _show_update(self) -> None:
+        """`_ACTION_UPDATE`: the update line was clicked. Runs on the worker thread.
+
+        The owner's ask, in their own words: *"я хочу кнопку обновить прямо из
+        приложения, то есть там где вот кликаю на правую кнопку мыши на контекст"* -- and
+        for how: `git pull --ff-only` + `uv sync` + restart.
+
+        What happens here is deliberately *only* the refusals and the spawn, in this
+        order:
+
+        1. **Never over a dictation.** A recording in flight or a transcription still
+           running (`_recording`, `_busy`) means an update would stop the app mid-word
+           and lose it. Refused, loudly, and said rather than queued -- queueing would
+           mean the app disappearing some seconds later for reasons the person had
+           stopped connecting to their click.
+        2. **No `.git`: open the releases page instead.** An unpacked release zip has
+           nothing to pull. The owner's own call -- *"если .git нет — просто открывает
+           страницу релиза"*.
+        3. **Anything else in the way is reported here**, in-process, *without spawning
+           anything and without stopping the instance*. `updater.blockers()` costs one
+           42 ms `git status` on this thread, and the alternative -- spawn a console that
+           refuses -- would be a window appearing and a refusal to read for the most
+           common case on the owner's own machine, a dirty tree.
+        4. **Only then spawn.** `updater.spawn_apply()` starts a separate process,
+           because this one is about to be stopped by it and cannot `uv sync` over its
+           own venv. This method returns to the action loop immediately.
+        """
+        if self._recording or self._busy.is_set():
+            log.info("update: refused, a dictation is in flight")
+            self._status("Not while dictating — try the update again in a moment",
+                         cfg.UPDATE_REFUSED_MS, error=True)
+            return
+        if not updater.is_git_checkout():
+            page = updater.releases_page()
+            log.info("update: no .git here, opening %s", page)
+            self._status(f"No .git — opening {page}", cfg.UPDATE_BANNER_MS)
+            try:
+                os.startfile(page)  # the default browser, no webbrowser import needed
+            except OSError:
+                log.exception("could not open %s", page)
+            return
+        state = updater.git_state()
+        reasons = updater.blockers(state)
+        if reasons:
+            log.info("update: refused -- %s", "; ".join(reasons))
+            self._status(f"Cannot update: {reasons[0]}", cfg.UPDATE_REFUSED_MS,
+                         error=True)
+            return
+        if not state.behind:
+            _verdict, detail = updater.compare_commits(state)
+            self._status(detail, 2500)
+            return
+        ok, message = updater.spawn_apply()
+        log.info("update: %s", message)
+        self._status(message, cfg.UPDATE_BANNER_MS, error=not ok)
 
     # ------------------------------------------------------------------ startup
     def run(self) -> int:
@@ -458,6 +893,18 @@ class App:
                 # answers the same question from a console, off the process creation
                 # time rather than this clock, so it works for older builds too.
                 MenuItem(self._build_line, lambda: None, enabled=False),
+                # Directly under the build identity, because it answers the next question
+                # about the same subject: which build is this, and is there a newer one.
+                # A callable label *and* a callable `enabled` -- the menu is built here,
+                # once, seconds before the first check has even been made, so both the
+                # text and whether the line does anything have to be resolved when the
+                # menu opens. Greyed and reading "No new version" until there is one; see
+                # App._update_line/_update_available and _show_update for what the click
+                # does: refuse with a reason, open the releases page, or spawn the
+                # separate process that pulls, syncs and restarts.
+                MenuItem(self._update_line,
+                         lambda: self._actions.put(_ACTION_UPDATE),
+                         enabled=self._update_available),
                 MenuItem("-", lambda: None),
                 # Settings and Quit have no chord -- tray click is the only way to reach
                 # them, so there is nothing to put in a suffix (see config.py's HOTKEYS
@@ -473,13 +920,35 @@ class App:
             ],
             idle_icon=cfg.ICON_IDLE,
             active_icon=cfg.ICON_RECORDING,
+            update_icon=cfg.ICON_UPDATE,
             window_text=f"PushToTalk {build.short()}",  # read back by `ptt status`
         )
 
         worker = threading.Thread(target=self._worker, name="worker", daemon=True)
         worker.start()
-        threading.Thread(target=self._load_model, name="loader", daemon=True).start()
+        # The one part of the model-lifetime policy a later settings.json edit cannot
+        # undo: whether this run preloaded. Everything else about the policy is read
+        # fresh (see _ensure_model/_model_is_idle), but by the time anyone changes the
+        # file, startup has either loaded the model or it has not.
+        policy, policy_source = settings.effective_model_policy()
+        log.info("model policy %r (from %s)", policy, policy_source)
+        if policy == "always":
+            self._preloading.set()
+            threading.Thread(target=self._load_model, name="loader", daemon=True).start()
+        # Started regardless of the policy, so switching to "cached" at runtime is
+        # watched without a restart -- the tick itself asks what the policy is, and
+        # returns immediately when there is no model resident to drop.
+        self._idle_unloader = _IdleUnloader(
+            cfg.MODEL_IDLE_TICK_SEC, self._model_is_idle,
+            lambda: self._actions.put_nowait(_ACTION_UNLOAD_MODEL))
         self._start_review_ipc()
+        # Last, and with a delay of its own before its first request (see
+        # cfg.UPDATE_FIRST_CHECK_SEC): nothing about the hotkey being live, the model
+        # loading or the tray appearing may wait on a socket to github.com. Started
+        # regardless of `update_check`, which the watchdog re-reads on every tick, so
+        # switching it on later needs no restart -- the same shape as _IdleUnloader and
+        # the model policy.
+        self._update_watcher = _UpdateWatcher(self._publish_update, self._announce_update)
 
         listener = HookListener(
             ptt_key=self._hotkey_rec,
@@ -488,7 +957,13 @@ class App:
         )
         log.info("%s", build.line())
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
-        self._status(f"Loading the model — hold {self._hotkey_rec} to dictate", 2500)
+        if policy == "always":
+            self._status(f"Loading the model — hold {self._hotkey_rec} to dictate", 2500)
+        else:
+            # Nothing is loading, and saying it was would be the first thing this line
+            # ever got wrong. The model arrives on the first dictation instead.
+            self._status(f"Ready — hold {self._hotkey_rec} to dictate "
+                         f"(the model loads when you do)", 2500)
         self._tray_state(f"hold {self._hotkey_rec} to dictate")
         try:
             with listener:
@@ -502,6 +977,10 @@ class App:
         if self._review_ipc is not None:
             self._review_ipc.close()
         micui.request_close()  # its thread is a daemon, but its audio stream is not
+        if self._idle_unloader is not None:
+            self._idle_unloader.stop()
+        if self._update_watcher is not None:
+            self._update_watcher.stop()
         self._stop_tray_ticker()  # before the Tray it writes to is destroyed below
         if self._recording:
             # No _osd.hide() to go with this: quitting mid-recording leaves the live line
@@ -517,10 +996,21 @@ class App:
         self._stop_review_process()
 
     def _load_model(self) -> None:
+        """The startup preload, on its own thread. Only runs under
+        `model_policy = "always"` -- the other two policies have no startup load at all
+        and reach `_ensure_model` on the worker thread instead.
+
+        `_preloading` is cleared in a `finally` rather than on the success path: a
+        dictation waiting on it has to be released whether the load worked or not, or a
+        failed load would strand the next `_ensure_model` on `_model_ready.wait()`
+        forever. Cleared *after* `_model_ready` is set, so a waiter never observes the
+        window where neither is true.
+        """
         try:
             took = self._engine.load()
             if cfg.WARMUP:
                 took += self._engine.warm_up()
+            self._touch_model()
             self._model_ready.set()
             self._status(
                 f"Ready — hold {self._hotkey_rec} to dictate (model {took:.1f}s)", 3000
@@ -530,13 +1020,125 @@ class App:
             log.exception("loading the model failed")
             self._status(f"Model failed to load: {exc}", 0, error=True)
             self._tray_state("model failed to load")
+        finally:
+            self._preloading.clear()
+
+    # ------------------------------------------------------------------ model lifetime
+    def _touch_model(self) -> None:
+        """Restart the idle clock. Called by every load and after every decode, live or
+        review -- "idle" means "nothing has used the model since", so the review window
+        borrowing it counts exactly as much as a dictation does."""
+        self._model_used = time.monotonic()
+
+    def _ensure_model(self) -> bool:
+        """Worker thread only. Make sure there is a model to decode with.
+
+        Three cases, and deliberately none of them branches on the policy -- the policy
+        decides who *starts* a load, not what to do once the audio has already been
+        recorded. Asking here would strand a dictation the moment someone edited
+        `model_policy` from "cached" to "always" in a running session: nothing would ever
+        preload, and this would wait for a preload that was never going to happen.
+
+        * already resident -- the common case under every policy, and free.
+        * a startup preload in flight -- wait for it. Starting a second load here would
+          put two copies of large-v3 into VRAM to answer one dictation.
+        * neither -- load it here and now, which is what "cached"/"per_dictation" mean.
+          Measured on the reference RTX 5080: 2.4-2.7 s with a warm file cache, and
+          deliberately *without* `warm_up()` (see WARMUP in config.py -- the warm-up does
+          not make the first decode cheaper, it only moves the cost in front of it, and
+          here someone is already waiting for their own words).
+
+        Returns whether there is a usable model. A load that raises is left to the
+        worker's own handler, which shows it: there is nothing useful to do with the
+        audio without a model, and swallowing it here would leave "Transcribing ..." on
+        screen over a decode that cannot happen.
+
+        One behaviour this quietly fixes: a *failed* startup preload used to leave
+        `_model_ready` unset forever, and `_transcribe`'s old `_model_ready.wait()` then
+        blocked the worker thread for the life of the process -- every later dictation
+        silently going nowhere. `_load_model` now clears `_preloading` in a `finally`, so
+        the wait ends, `False` comes back, and `transcribe()` raises where the worker can
+        report it.
+        """
+        if self._engine.ready:
+            return True
+        if self._preloading.is_set():
+            self._status("Waiting for the model to finish loading ...", 0)
+            self._model_ready.wait()
+            return self._engine.ready
+        self._status("Loading the model into VRAM ...", 0)
+        self._tray_state("loading the model")
+        took = self._engine.load()
+        self._touch_model()
+        self._model_ready.set()
+        log.info("model loaded on demand in %.1f s", took)
+        return True
+
+    def _model_is_idle(self, now: float | None = None) -> bool:
+        """The idle watchdog's whole decision, taken on the watchdog thread. `now` is an
+        argument so the arithmetic can be walked in tests without sleeping through
+        fifteen minutes -- the same shape `recorder.SilenceTracker` already uses.
+
+        Cheapest check first: `ready` is an attribute read and is False for the whole
+        time a "cached" machine is not dictating, so the usual tick costs nothing and
+        never opens settings.json at all. `_recording`/`_busy` keep it quiet across a
+        dictation in progress; they are belt and braces rather than the safety property,
+        since the unload runs on the worker thread and so cannot land inside a decode
+        either way.
+        """
+        if not self._engine.ready:
+            return False
+        policy, _source = settings.effective_model_policy()
+        if policy != "cached":
+            return False
+        if self._recording or self._busy.is_set():
+            return False
+        idle_min, _source = settings.effective_model_idle_min()
+        now = time.monotonic() if now is None else now
+        return now - self._model_used >= idle_min * 60
+
+    def _unload_model(self) -> None:
+        """The worker-thread half of the watchdog, and `_ACTION_UNLOAD_MODEL`'s handler.
+
+        Re-checks the policy because minutes can pass between the tick that queued this
+        and the worker reaching it, and an "always" arriving in settings.json during that
+        gap has to win. `Engine.unload()` never raises (see its docstring): a model that
+        will not go away costs VRAM, and nothing here may cost a dictation.
+        """
+        if not self._engine.ready:
+            return
+        policy, _source = settings.effective_model_policy()
+        if policy == "always":
+            log.info("not unloading: the model policy is %r now", policy)
+            return
+        if self._engine.unload():
+            self._model_ready.clear()
+            self._tray_state(f"hold {self._hotkey_rec} to dictate")
+
+    def _release_model_if_per_dictation(self) -> None:
+        """`per_dictation`'s unload, once a dictation (or a review decode) is completely
+        finished -- after the paste, never before it. The paste is the only part of this
+        anyone is actually waiting on, and even 0.04 s does not belong in front of it.
+        Swallows rather than raises for the same reason: the text is already in the
+        target window by the time this runs, so a failure here is a log line.
+        """
+        policy, _source = settings.effective_model_policy()
+        if policy != "per_dictation":
+            return
+        try:
+            self._unload_model()
+        except Exception:  # noqa: BLE001 -- the dictation already succeeded
+            log.exception("could not release the model after the dictation")
 
     def _start_review_ipc(self) -> None:
         """Start listening for the review window's "use the already-loaded model"
         requests (reviewipc.py). Safe to start before the model itself has finished
-        loading -- `_handle_review_decode` checks `self._engine.ready` per request and
-        declines (so the caller falls back to its own local model) rather than blocking
-        the accept thread on `_model_ready`.
+        loading -- `_handle_review_decode` declines a request that arrives while the
+        startup preload is still running (so the caller falls back to its own local
+        model) rather than blocking the accept thread on `_model_ready`. It no longer
+        declines merely because the model is *unloaded*: under a lazy `model_policy` that
+        is the normal state, and the whole point is to lend this process's model rather
+        than have a second one loaded -- see `_handle_review_decode`.
 
         Non-fatal if the port can't be bound (already in use, an odd permissions setup):
         live dictation must not depend on this existing at all, so this only logs and
@@ -545,7 +1147,8 @@ class App:
         """
         try:
             self._review_ipc = reviewipc.serve(
-                self._handle_review_decode, cfg.REVIEW_IPC_HOST, cfg.REVIEW_IPC_PORT)
+                self._handle_review_decode, cfg.REVIEW_IPC_HOST, cfg.REVIEW_IPC_PORT,
+                apply_call=self._handle_review_apply)
         except OSError as exc:
             log.warning("review-ipc: could not start on %s:%d (%s) -- the review window "
                        "will load its own model instead", cfg.REVIEW_IPC_HOST,
@@ -576,6 +1179,9 @@ class App:
             _ACTION_CLEANUP: self._open_cleanup,
             _ACTION_REVIEW_TOGGLE: self._toggle_review,
             _ACTION_REVIEW_DECODE: self._run_review_decode,
+            _ACTION_REVIEW_APPLY: self._run_review_apply,
+            _ACTION_UNLOAD_MODEL: self._unload_model,
+            _ACTION_UPDATE: self._show_update,
         }
         while True:
             action = self._actions.get()
@@ -635,6 +1241,13 @@ class App:
         finally:
             self._busy.clear()
             self._tray_state("idle")
+            # After everything, including the paste -- see
+            # _release_model_if_per_dictation. In the `finally` rather than at the end of
+            # _transcribe so that a dictation which failed on the way (a decode that
+            # raised, "Too short", nothing recognised) still gives the VRAM back under
+            # `per_dictation`; a policy that only released after *successful* dictations
+            # would hold the model until the next one for the worst possible reason.
+            self._release_model_if_per_dictation()
 
     def _finish(self, elapsed_ms: float) -> None:
         if elapsed_ms < cfg.MIN_REC_MS:
@@ -664,9 +1277,10 @@ class App:
             self._media_pool.submit(self._media.resume)
 
     def _transcribe(self, audio, elapsed_ms: float) -> None:
-        if not self._model_ready.is_set():
-            self._status("Waiting for the model to finish loading ...", 0)
-            self._model_ready.wait()
+        # Waits for the startup preload, or does the load right here under a lazy
+        # model_policy -- see _ensure_model for why the three cases do not consult the
+        # policy at all.
+        self._ensure_model()
 
         self._status("Transcribing ...", 0)
         self._tray_state("transcribing")
@@ -696,6 +1310,8 @@ class App:
         finally:
             ticker.stop()
         asr_ms = (time.monotonic() - started) * 1000
+        # The idle watchdog measures from the last *use*, not the last load.
+        self._touch_model()
         speech_seconds = ticker.speech_seconds
         if speech_seconds > 0:
             sample_rtf = (asr_ms / 1000) / speech_seconds
@@ -738,6 +1354,11 @@ class App:
 
         outcome = paste.deliver(clean, self._target_hwnd)
         if outcome is paste.Outcome.OK:
+            # What a later F2 goes back and selects. Only on OK: text that was left on
+            # the clipboard because the target had gone is not sitting in any window for
+            # F2 to find. A new dictation also drops whatever F2 had armed before it --
+            # that selection is either gone or about to be, and stale is worse than none.
+            self._remember_paste(clean, self._target_hwnd, stem)
             self._status(stats, 2500)
         elif outcome is paste.Outcome.CLIPBOARD_BUSY:
             self._status("Clipboard is locked by another app", 3000, error=True)
@@ -798,9 +1419,16 @@ class App:
         W.PostThreadMessageW(self._main_thread_id, W.WM_QUIT, 0, 0)
 
     # ------------------------------------------------------------------ dataset review
-    def _reach_review(self, command: str) -> None:
+    def _reach_review(self, command: str, **payload) -> None:
         """Send `command` ("show" or "toggle") to the review process, starting one if
         there is none.
+
+        `payload` rides along in the same header (see `reviewipc.send_command`) and is
+        how F2 tells that window which target it just armed. A freshly *spawned* process
+        misses it -- there is nothing listening yet to hand it to -- so the first F2 of a
+        run builds the window with Apply disabled, and the next one arms it. Better than
+        the alternative of holding the arm and re-sending it later, which would mean
+        guessing when that process is ready while the selection ages in someone's editor.
 
         The review window is built once and then hidden rather than closed (see
         review.py), so the common case here is a loopback message to a process that is
@@ -816,7 +1444,7 @@ class App:
         """
         response = reviewipc.send_command(
             command, host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
-            timeout=cfg.REVIEW_UI_TIMEOUT_SEC)
+            timeout=cfg.REVIEW_UI_TIMEOUT_SEC, **payload)
         if response is not None and response.get("ok"):
             return
         if self._review_proc is not None and self._review_proc.poll() is None:
@@ -886,7 +1514,17 @@ class App:
         call -- live dictation or a review Run -- is serialised through the one thread
         that already owns the resident model; see the module docstring's thread list.
         """
-        if not self._engine.ready:
+        if not self._engine.ready and self._preloading.is_set():
+            # Only while the *startup* preload is running. Declining because the engine
+            # is merely unloaded would be exactly wrong under model_policy=
+            # "cached"/"per_dictation": the review window would fall back to loading a
+            # second copy of large-v3 into VRAM, which is the thing the policy exists to
+            # avoid. Queued instead, and _run_review_decode's own _ensure_model() loads
+            # it on the worker thread -- the contract this path keeps is "never block the
+            # accept thread on the model, never touch the engine from it", and that is
+            # unchanged: the wait below is bounded by REVIEW_IPC_TIMEOUT_SEC (120 s,
+            # against a 2.4-2.7 s load), and a preload in flight is still refused
+            # outright because the app is about to have the model anyway.
             return {"ok": False, "error": "model not loaded yet"}
         result: dict = {}
         done = threading.Event()
@@ -902,6 +1540,11 @@ class App:
         audio, overrides, result, done = self._pending_review_decode
         self._pending_review_decode = None
         try:
+            # A review Run counts as use of the model in every way a dictation does: it
+            # may load it (under a lazy policy this is the review window's whole reason
+            # for asking us instead of loading its own copy) and it resets the idle
+            # clock below.
+            self._ensure_model()
             effective = self._engine.effective_options(overrides)
             began = time.perf_counter()
             segments = self._engine.transcribe(audio, overrides=overrides)
@@ -915,27 +1558,273 @@ class App:
             )
             log.info("review-ipc: decoded %d chars in %.2fs for the review window",
                      len(clean), asr_ms / 1000)
+            self._touch_model()
         except Exception as exc:  # noqa: BLE001 -- reported back over the socket
             log.exception("review-ipc: decode failed")
             result.update(ok=False, error=str(exc))
         finally:
+            # Answer first, then tidy up: the review window is waiting on this event and
+            # must not be held for the length of an unload.
             done.set()
+            self._release_model_if_per_dictation()
 
     # ------------------------------------------------------------------ F2
     def _toggle_review(self) -> None:
-        """F2. Show the review window, or hide it if it is already in front.
+        """F2. Show the review window, or hide it if it is already in front -- and, on
+        the way, try to hand it the last paste as something Apply can overwrite.
 
-        The decision is the review process's, not this one's: it is the only process that
-        can see whether its window is the foreground window at the moment the key was
-        pressed, and asking over the wire and then deciding here would be two round trips
-        and a race. If nothing answers, there is no review process yet and one is spawned
-        -- which shows its window on its own.
+        The show-or-hide decision is the review process's, not this one's: it is the only
+        process that can see whether its window is the foreground window at the moment
+        the key was pressed, and asking over the wire and then deciding here would be two
+        round trips and a race. If nothing answers, there is no review process yet and one
+        is spawned -- which shows its window on its own.
+
+        Arming happens **first and here**, before the window is told anything, because
+        the keystrokes it injects go to whatever is focused *now*: once the review window
+        is up, that is the review window. `arm_refusal` is what keeps that from mattering
+        in the hide case -- the review window being in front means the foreground window
+        is not the paste target, which is a refusal.
         """
-        self._reach_review("toggle")
+        self._reach_review("toggle", **self._arm_paste_target())
+
+    def _remember_paste(self, text: str, hwnd: int, stem: str | None) -> None:
+        """Record a successful delivery as the thing a later F2 (or Apply) works on."""
+        self._last_paste = _Pasted(text=text, hwnd=hwnd, stem=stem, at=time.time())
+        self._armed = None
+        self._selection_standing = False
+
+    def _arm_paste_target(self) -> dict:
+        """Select the last paste in the window it went into, verify it, and describe it.
+
+        The whole loop the owner asked for starts here: *"я постоянно сейчас ищу, где что
+        вставилось, и это не очень удобно"*. Right after a paste the caret sits at the end
+        of what was pasted, so `Shift+Left` x len(text) selects exactly it -- if nothing
+        has moved since. That "if" is the entire risk, so it is not assumed: a synthetic
+        Ctrl+C reads the selection back and it is compared **byte for byte** with what was
+        pasted.
+
+        * **Match** -- the selection is left standing (that is the visible half of the
+          feature: the owner sees what Apply will replace) and the target is armed.
+        * **Mismatch** -- something has changed under us: the owner typed, a different
+          control has focus, an editor that treats Shift+Left differently. The selection
+          is collapsed back to where the caret was and **nothing is armed**. Guessing
+          would mean Apply overwriting whatever happened to be selected, which is worse
+          than making them press F2 again.
+        * **Nothing copied at all** -- the caret is not in a text field. Same outcome; the
+          only cost is the wait (see `copy_timeout_for`).
+
+        Runs on the worker thread, never on the keyboard hook's: `select_back` at the
+        500-character ceiling costs ~250 ms of `SendInput` alone, and the hook's whole
+        budget before Windows silently unhooks it is 300 ms.
+
+        **The clipboard is clobbered by the verification copy**, deliberately -- see
+        paste.py's module docstring. What it replaces is, in the normal case, the
+        dictation itself.
+        """
+        last = self._last_paste
+        refusal = arm_refusal(
+            last, foreground=paste.foreground_window(),
+            target_alive=bool(last is not None and last.hwnd and W.IsWindow(last.hwnd)),
+            max_chars=cfg.SELECT_BACK_MAX_CHARS)
+        if refusal is not None:
+            log.info("F2: not arming the last paste -- %s", refusal)
+            return unarmed_payload(refusal)
+
+        began = time.monotonic()
+        try:
+            copied = self._verify_last_paste(last)
+        except (OSError, paste.ClipboardBusy) as exc:
+            # `SendInput` refused (a UIPI boundary, a full input queue), or another
+            # application is holding the clipboard open so the verification copy could
+            # not be read. Either way nothing is armed, and F2 still has a window to
+            # show -- which is why this is caught here rather than left to the worker's
+            # action loop. `ClipboardBusy` is a RuntimeError, not an OSError, so it has
+            # to be named: leaving it out meant a locked clipboard turned F2 into an
+            # error banner and no review window at all.
+            log.warning("F2: could not re-select the last paste (%s)", exc)
+            return unarmed_payload(f"could not re-select the paste: {exc}")
+        elapsed_ms = (time.monotonic() - began) * 1000
+
+        if copied != last.text:
+            what = "nothing was selected" if copied is None else "the text has changed"
+            log.info("F2: %s in the target window (%d chars back, %.0f ms) -- "
+                     "collapsing the selection and arming nothing",
+                     what, len(last.text), elapsed_ms)
+            if copied is not None:
+                # Only when there *is* a selection to collapse: with nothing selected, a
+                # plain Right would move the caret instead of staying put.
+                try:
+                    paste.collapse_selection()
+                except OSError:
+                    log.warning("F2: could not collapse the selection", exc_info=True)
+            self._selection_standing = False
+            self._armed = None
+            self._status("F2: the pasted text is no longer there — nothing to apply",
+                         2500)
+            return unarmed_payload(what)
+
+        self._armed = last
+        self._selection_standing = True
+        title = W.window_title(last.hwnd)
+        log.info("F2: armed %d chars in %r (%s) in %.0f ms",
+                 len(last.text), title, last.stem, elapsed_ms)
+        return armed_payload(last, title)
+
+    def _verify_last_paste(self, last: _Pasted) -> str | None:
+        """What the target actually has where the last paste went, or None if nothing
+        could be copied at all.
+
+        One attempt normally, two when the first was a Ctrl+C against a selection this
+        process *believed* was still standing. A single click anywhere in that window
+        collapses the selection without telling us, and answering "nothing was selected"
+        to that would make the owner press F2 twice for one question -- so the belief is
+        dropped and the characters are selected properly. The retry costs one more copy
+        timeout in a case that had already failed, and it cannot turn a mismatch into a
+        false match: the second attempt selects from wherever the caret is now, and if
+        that is not the end of the paste it comes back different and is refused.
+        """
+        copied = self._select_last_paste(last)
+        if copied != last.text and self._selection_standing:
+            log.info("F2: the standing selection was gone; re-selecting %d chars",
+                     len(last.text))
+            self._selection_standing = False
+            copied = self._select_last_paste(last)
+        return copied
+
+    def _select_last_paste(self, last: _Pasted) -> str | None:
+        """One attempt at the above: select the characters if nothing is standing, then
+        copy whatever is selected.
+
+        Two ways in, and the difference is whether a selection is already standing:
+
+        * **After F2 armed it and an Apply then pasted**, nothing is selected -- the paste
+          collapsed it -- so the characters have to be selected again first.
+        * **With a selection standing** (F2 armed it and nothing has pasted since), a
+          Ctrl+C alone answers the question. Re-selecting there would be wrong, not just
+          wasteful: `Shift+Left` from an existing selection *extends* it, so it would
+          select twice the text and then correctly report a mismatch.
+        """
+        if not self._selection_standing:
+            paste.select_back(len(last.text))
+        return paste.copy_selection(copy_timeout_for(len(last.text)))
+
+    def _handle_review_apply(self, text: str) -> dict:
+        """The review window's Apply button, over reviewipc.py's decode port
+        (`op="apply"`). Called on the accept thread, which only stashes and queues.
+
+        Refused rather than queued while a dictation is in flight: the worker thread is
+        busy with it, and an Apply landing after the next dictation has already pasted
+        would be replacing the wrong text in the wrong place. "Try again in a moment" is
+        the honest answer, and the review window shows it.
+        """
+        if self._recording or self._busy.is_set():
+            return {"ok": False, "error": "a dictation is in progress -- try again"}
+        if not text.strip():
+            return {"ok": False, "error": "nothing to apply"}
+        if self._armed is None:
+            return {"ok": False, "error": "no target is armed -- press F2 after a paste"}
+        if self._pending_review_apply is not None:
+            return {"ok": False, "error": "another apply is already in flight"}
+        result: dict = {}
+        done = threading.Event()
+        self._pending_review_apply = (text, result, done)
+        self._actions.put_nowait(_ACTION_REVIEW_APPLY)
+        if not done.wait(cfg.REVIEW_APPLY_TIMEOUT_SEC):
+            return {"ok": False, "error": "timed out waiting for the worker thread"}
+        return result
+
+    def _run_review_apply(self) -> None:
+        """The worker-thread half of `_handle_review_apply` -- never called any other
+        way, so `self._pending_review_apply` is always set here.
+
+        Re-verifies before it overwrites anything, every time, even when F2 verified the
+        same selection thirty seconds ago: between the two the owner may have typed in
+        that window, and the verification is the only thing standing between "replace my
+        bad dictation" and "replace whatever is selected now". A mismatch disarms and
+        reports, so the next step is another F2 rather than a silent surprise.
+
+        Focus is handed back to whatever had it (the review window, normally) after the
+        paste, the same courtesy `RESTORE_FOCUS` extends to a dictation -- `paste.deliver`
+        cannot do it here, because by the time it runs the target *is* the foreground
+        window and it has nothing to go back to.
+        """
+        text, result, done = self._pending_review_apply
+        self._pending_review_apply = None
+        try:
+            result.update(self._apply_text(text))
+        except Exception as exc:  # noqa: BLE001 -- reported back over the socket
+            log.exception("review-ipc: apply failed")
+            result.update(ok=False, error=str(exc))
+        finally:
+            done.set()
+
+    def _apply_text(self, text: str) -> dict:
+        armed = self._armed
+        if armed is None:
+            return {"ok": False, "error": "no target is armed -- press F2 after a paste"}
+        if not armed.hwnd or not W.IsWindow(armed.hwnd):
+            self._armed = None
+            self._selection_standing = False
+            return {"ok": False, "error": "the target window is gone"}
+
+        # Where to put focus back afterwards -- the review window, in the normal case.
+        came_from = paste.foreground_window()
+        if not paste.activate(armed.hwnd):
+            return {"ok": False, "error": "the target window would not take focus"}
+        time.sleep(cfg.FOCUS_SETTLE / 1000)
+
+        copied = self._verify_last_paste(armed)
+        if copied != armed.text:
+            what = "nothing was selected" if copied is None else "the text has changed"
+            if copied is not None:
+                try:
+                    paste.collapse_selection()
+                except OSError:
+                    log.warning("apply: could not collapse the selection", exc_info=True)
+            self._selection_standing = False
+            self._armed = None
+            self._restore_focus_to(came_from, armed.hwnd)
+            log.info("apply: refused -- %s in %r", what, W.window_title(armed.hwnd))
+            return {"ok": False,
+                    "error": f"{what} in the target window -- press F2 again"}
+
+        outcome = paste.deliver(text, armed.hwnd)
+        if outcome is not paste.Outcome.OK:
+            # The selection is still standing and still verified, so this stays armed:
+            # the clipboard now holds the replacement and another Apply can retry.
+            self._restore_focus_to(came_from, armed.hwnd)
+            log.info("apply: %s", outcome.value)
+            return {"ok": False, "error": f"{outcome.value} — text left in the clipboard"}
+
+        # The paste replaced the selection and collapsed it, and what is now behind the
+        # caret is `text` -- so a second Apply works with no second F2, by selecting that
+        # instead. This is also the new "last paste" as far as F2 is concerned.
+        self._remember_paste(text, armed.hwnd, armed.stem)
+        self._armed = self._last_paste
+        self._restore_focus_to(came_from, armed.hwnd)
+        title = W.window_title(armed.hwnd)
+        log.info("apply: pasted %d chars over the previous %d in %r (%s)",
+                 len(text), len(armed.text), title, armed.stem)
+        self._status(f"Applied {len(text)} chars to {title or 'the target window'}", 2500)
+        return {"ok": True, "chars": len(text), "target_title": title,
+                "target": armed_payload(self._last_paste, title)}
+
+    def _restore_focus_to(self, hwnd: int, target: int) -> None:
+        """Hand focus back after an Apply, on the same terms `paste.deliver` does after a
+        dictation: only under `RESTORE_FOCUS`, only if it is somewhere else, and never
+        blocking for long -- the review window being a moment late to the foreground is
+        not worth holding the worker thread for."""
+        if cfg.RESTORE_FOCUS and hwnd and hwnd != target and W.IsWindow(hwnd):
+            paste.activate(hwnd, timeout=0.5)
 
     def _open_review(self) -> None:
         """The tray's "Review dataset". Same path as F2 except that it never hides: a
-        deliberate click on a menu item is a request to see the window."""
+        deliberate click on a menu item is a request to see the window.
+
+        No payload, deliberately: clicking the tray icon means the taskbar has the
+        foreground, so there is nothing to arm (`arm_refusal` would refuse anyway), and
+        sending no `armed` key leaves whatever the review window already knew intact.
+        """
         self._reach_review("show")
 
     def _open_cleanup(self) -> None:

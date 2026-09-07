@@ -8,12 +8,16 @@ setting flow, and a program that rewrites its own source is worse than a program
 two settings files. So `settings.json` holds the handful of values the app changes about
 itself, and overrides the matching name in config.py.
 
-Twelve keys live here now, not one: `mic`, eight ASR settings that are genuinely
+Nineteen keys live here now, not one: `mic`, eight ASR settings that are genuinely
 per-machine because they depend on the GPU installed, or are worth trying out live
 before committing to them -- `compute_type`, `model_dir`, `batch_mode`,
 `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`, `audio_source` --
-one small group of its own, `raw_capture_keep`, and two hotkey overrides,
-`hotkey_rec`, `hotkey_review`. `float16` is mandatory on this machine's RTX
+one small group of its own, `raw_capture_keep`, two model-lifetime keys,
+`model_policy`/`model_idle_min`, two hotkey overrides, `hotkey_rec`/`hotkey_review`,
+three for the experimental cleanup layer, `llm_model`/`llm_models_dir`/
+`llamacpp_dir`, and two for the update check, `update_check`/`update_check_hours`
+(`_UPDATE_KEYS`, added 2026-09-07 -- the switch on the one outbound network request this
+program makes, see updater.py). `float16` is mandatory on this machine's RTX
 5080 (sm_120 has no int8
 kernels -- see config.py), but a different GPU may support int8 just fine, and
 hand-editing Python to change it on a second machine is exactly the friction this file
@@ -38,11 +42,18 @@ Whisper's decode-degeneration bug than the same audio after an mp3 round-trip.
 `Engine.transcribe()`, it only tells `app.py` how many recent raw captures to keep on disk
 for investigating exactly that question (see `archive.write_raw_capture`) -- so it lives
 in its own small key group, `_CAPTURE_KEYS`, rather than folded into `_ASR_KEYS`, the same
-reasoning `_HOTKEY_KEYS` is already kept separate for.
+reasoning `_HOTKEY_KEYS` is already kept separate for. `model_policy`/`model_idle_min`
+(added 2026-09-07, `_MODEL_KEYS`) are separate again for the same shape of reason: they
+say *when* the model is in VRAM at all, not how it decodes -- see MODEL_POLICY in
+config.py, and CLAUDE.md's "The model does not have to stay in VRAM" for what a load and
+an unload actually cost here.
 
-Restart semantics differ by key, because the resident model is built once at startup and
-there is no reload path: changing `compute_type` or `model_dir` needs a restart to take
-effect, same as editing config.py directly would; `batch_mode`, `batch_above_sec`,
+Restart semantics differ by key. Changing `compute_type` or `model_dir` needs a restart
+under the default-since-forever `model_policy = "always"`, same as editing config.py
+directly would -- `Engine.load()` reads them, and under "always" it runs once at startup.
+(Under "cached"/"per_dictation" there *is* a later load, after each unload, so those two
+do reach the running process eventually; the chooser's hint still says "restart" because
+that is the answer that is true under every policy.) `batch_mode`, `batch_above_sec`,
 `batch_size`, `hotwords`, `speech_pad_ms` and `audio_source` are read fresh on every
 transcription, so they apply to the very next dictation -- `raw_capture_keep` likewise
 applies to the very next dictation, read fresh by `app.py` before every raw-capture write.
@@ -50,7 +61,12 @@ The two `hotkey_*` keys are a third restart tier of their own: `app.py` reads th
 startup to build the keyboard hook, so a change here needs a restart same as
 `compute_type`/`model_dir` do, but for a different reason -- there is no live
 teardown/reinstall of `WH_KEYBOARD_LL` (that is real, separate work, tracked in
-BACKLOG.md), not because the model is resident. Settings and Quit have no chord at all
+BACKLOG.md), not because the model is resident. `model_policy`/`model_idle_min` are the
+live-apply kind: app.py re-reads both on every dictation and on every idle-watchdog
+tick, so the only part of a policy change that a restart decides is whether "always" got
+to preload. `update_check`/`update_check_hours` are live-apply too, re-read by the update
+watchdog on every one of its (coarse, ten-minute) ticks, so switching the check off stops
+the next one without a restart. Settings and Quit have no chord at all
 (tray-click only, see app.py); the hotkeys tab that used to also expose
 `hotkey_mic`/`hotkey_quit` shrank to match -- there is nothing left to override for
 actions that have no chord. `hotkey_review` is F2, and since 2026-08-28 it opens (and
@@ -106,6 +122,10 @@ VALID_BATCH_MODES = ("adaptive", "sequential", "batched")
 # What Engine.transcribe() actually feeds the model -- see AUDIO_SOURCE in config.py.
 VALID_AUDIO_SOURCES = ("mp3", "raw")
 
+# How long the model stays in VRAM -- see MODEL_POLICY in config.py for what each one
+# costs. "always" is what this project did before the policy existed.
+VALID_MODEL_POLICIES = ("always", "cached", "per_dictation")
+
 _ASR_KEYS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "batch_size",
             "hotwords", "speech_pad_ms", "audio_source")
 
@@ -136,7 +156,17 @@ _LEGACY_HOTKEY_KEYS = {"hotkey_review": "hotkey_mark"}
 # setting has somewhere to go without inventing a fourth mechanism.
 _CAPTURE_KEYS = ("raw_capture_keep",)
 
-# And a fourth group, on the same reasoning again: these two reach neither
+# A fifth group, same reasoning once more: neither of these reaches
+# `Engine.transcribe()` or the keyboard hook. They say *when* the model is in VRAM at
+# all -- `model_policy` is one of VALID_MODEL_POLICIES and `model_idle_min` is how long
+# "cached" waits before dropping it (see MODEL_POLICY/MODEL_IDLE_MIN in config.py and
+# CLAUDE.md's "The model does not have to stay in VRAM"). They are a lifetime setting,
+# not a decoding one: `compute_type`/`model_dir` decide *what* gets loaded and are
+# already `_ASR_KEYS`, so folding these in beside them would put two different questions
+# under one save call and one hint line.
+_MODEL_KEYS = ("model_policy", "model_idle_min")
+
+# And a sixth group, on the same reasoning again: these two reach neither
 # `Engine.transcribe()` nor the keyboard hook. They configure the *experimental* cleanup
 # layer in the review window's Cleanup tab -- which model to load and where
 # llama-server.exe lives -- and nothing on the dictation path reads them. `llm_model` has
@@ -144,6 +174,21 @@ _CAPTURE_KEYS = ("raw_capture_keep",)
 # file that has to be installed first, and "nothing chosen yet" is a legitimate first-run
 # state exactly the way an unconfigured microphone is.
 _LLM_KEYS = ("llm_model", "llm_models_dir", "llamacpp_dir")
+
+# A seventh group, and the last one that will fit the same argument: neither key reaches
+# `Engine.transcribe()`, the keyboard hook, or anything on the dictation path. They govern
+# the one outbound network request this program makes -- whether to ask GitHub for the
+# newest release at all, and how often (see updater.py and config.py's UPDATE_CHECK).
+# Kept out of `_ASR_KEYS` for the reason every group here is: a save call and a hint line
+# should answer one question. `update_check` is also the only *boolean* in this file,
+# which is why it needs an accessor of its own -- see `_effective_bool`.
+#
+# What is deliberately *not* here: the last-checked timestamp and which version has
+# already been announced. That is bookkeeping the feature keeps about itself, not a
+# preference anybody chose, so it lives beside the log in `updater.State` --
+# config.py's UPDATE_STATE_FILE. Writing it here would mean rewriting the file that holds
+# the microphone every four hours.
+_UPDATE_KEYS = ("update_check", "update_check_hours")
 
 
 def path(override: str | Path | None = None) -> Path:
@@ -292,6 +337,26 @@ def _effective_positive_number(
     if value is not None:
         log.warning("ignoring %s=%r in %s: not a positive %s",
                     key, value, path(override), "integer" if integer else "number")
+    return getattr(cfg, cfg_name), CONFIG_SOURCE
+
+
+def _effective_bool(
+    key: str, cfg_name: str, *, override: str | Path | None = None,
+) -> tuple[bool, str]:
+    """Same shape as its neighbours, for the one boolean this file holds.
+
+    Strictly a JSON `true`/`false`. Not 0/1, and emphatically not the strings "true" and
+    "false": every non-empty string is truthy in Python, so accepting them would turn a
+    hand-written `"update_check": "false"` -- the most likely way to get this wrong -- into
+    the exact opposite of what was meant. Rejecting it degrades to the config.py default
+    and says so in the log, which is at least visible.
+    """
+    value = load(override).get(key)
+    if isinstance(value, bool):
+        return value, SETTINGS_SOURCE
+    if value is not None:
+        log.warning("ignoring %s=%r in %s: not true or false",
+                    key, value, path(override))
     return getattr(cfg, cfg_name), CONFIG_SOURCE
 
 
@@ -483,6 +548,64 @@ def clear_capture_override(*keys: str, override: str | Path | None = None) -> bo
     return _clear_keys(keys or _CAPTURE_KEYS, override)
 
 
+# ------------------------------------------------------------------ model lifetime
+def effective_model_policy(override: str | Path | None = None) -> tuple[str, str]:
+    """How long the model stays in VRAM: "always"/"cached"/"per_dictation".
+
+    Read fresh by app.py -- on every dictation and on every idle-watchdog tick -- so a
+    change here applies without a restart. The one thing it cannot undo retroactively is
+    "always"'s preload: by the time the file is edited, startup has either loaded the
+    model or it has not.
+    """
+    return _effective_str("model_policy", "MODEL_POLICY",
+                          valid=VALID_MODEL_POLICIES, override=override)
+
+
+def effective_model_idle_min(override: str | Path | None = None) -> tuple[float, str]:
+    """Idle minutes before "cached" drops the model. Positive, and 0 is rejected rather
+    than read as "unload immediately" -- that is exactly what `per_dictation` already
+    says, and a policy spelled as a number nobody would recognise is the magic-number
+    mistake `batch_mode` was invented to undo (see the module docstring)."""
+    return _effective_positive_number("model_idle_min", "MODEL_IDLE_MIN",
+                                      integer=False, override=override)
+
+
+def set_model_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save `model_policy`/`model_idle_min`, in one write. A separate
+    function from `set_asr_override` for the reason `_MODEL_KEYS` gives: these decide
+    when the model is resident, not how it decodes."""
+    unknown = set(kwargs) - set(_MODEL_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json model key: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    if "model_policy" in kwargs:
+        model_policy = str(kwargs["model_policy"]).strip()
+        if model_policy not in VALID_MODEL_POLICIES:
+            raise ValueError(
+                f"model_policy must be one of {', '.join(VALID_MODEL_POLICIES)}, "
+                f"not {kwargs['model_policy']!r}"
+            )
+        values["model_policy"] = model_policy
+    if "model_idle_min" in kwargs:
+        model_idle_min = kwargs["model_idle_min"]
+        if isinstance(model_idle_min, bool) \
+                or not isinstance(model_idle_min, (int, float)) or model_idle_min <= 0:
+            raise ValueError("model_idle_min must be a positive number of minutes")
+        values["model_idle_min"] = model_idle_min
+    if not values:
+        return True
+    return save(values, override)
+
+
+def clear_model_override(*keys: str, override: str | Path | None = None) -> bool:
+    """Go back to whatever config.py says for the given model-lifetime keys (both if
+    none given)."""
+    unknown = set(keys) - set(_MODEL_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json model key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _MODEL_KEYS, override)
+
+
 # ------------------------------------------------------------------ experimental cleanup
 def effective_llm_model(override: str | Path | None = None) -> tuple[str | None, str]:
     """Which .gguf the Cleanup tab should load, or (None, "unconfigured").
@@ -533,6 +656,58 @@ def clear_llm_override(*keys: str, override: str | Path | None = None) -> bool:
     if unknown:
         raise ValueError(f"not a settings.json cleanup key: {', '.join(sorted(unknown))}")
     return _clear_keys(keys or _LLM_KEYS, override)
+
+
+# ------------------------------------------------------------------ update check
+def effective_update_check(override: str | Path | None = None) -> tuple[bool, str]:
+    """Whether to ask GitHub about newer releases at all.
+
+    Read fresh by the update watchdog on every tick, so switching it off stops the next
+    check without a restart -- and switching it on starts checking again without one
+    either. Off means off: nothing in updater.py is called, so no request leaves the
+    machine.
+    """
+    return _effective_bool("update_check", "UPDATE_CHECK", override=override)
+
+
+def effective_update_check_hours(override: str | Path | None = None) -> tuple[float, str]:
+    """Hours between checks. Positive; 0 is rejected rather than read as "every tick",
+    because "never" is what `update_check = false` already says, and a rate limit shared
+    with everything else on the IP is not a thing to spend on a magic number (see
+    config.py's UPDATE_CHECK_HOURS)."""
+    return _effective_positive_number("update_check_hours", "UPDATE_CHECK_HOURS",
+                                      integer=False, override=override)
+
+
+def set_update_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save `update_check`/`update_check_hours`, in one write. Same
+    write-strictly / read-tolerantly split as every other group here."""
+    unknown = set(kwargs) - set(_UPDATE_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json update key: {', '.join(sorted(unknown))}")
+    values: dict[str, Any] = {}
+    if "update_check" in kwargs:
+        update_check = kwargs["update_check"]
+        if not isinstance(update_check, bool):
+            raise ValueError("update_check must be true or false")
+        values["update_check"] = update_check
+    if "update_check_hours" in kwargs:
+        hours = kwargs["update_check_hours"]
+        if isinstance(hours, bool) or not isinstance(hours, (int, float)) or hours <= 0:
+            raise ValueError("update_check_hours must be a positive number of hours")
+        values["update_check_hours"] = hours
+    if not values:
+        return True
+    return save(values, override)
+
+
+def clear_update_override(*keys: str, override: str | Path | None = None) -> bool:
+    """Go back to whatever config.py says for the given update keys (both if none
+    given)."""
+    unknown = set(keys) - set(_UPDATE_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json update key: {', '.join(sorted(unknown))}")
+    return _clear_keys(keys or _UPDATE_KEYS, override)
 
 
 # ------------------------------------------------------------------ hotkeys

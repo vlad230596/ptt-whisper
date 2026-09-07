@@ -457,6 +457,226 @@ def test_raw_capture_keep_accepts_an_arbitrarily_large_value(settings_file) -> N
     assert settings.effective_raw_capture_keep() == (10_000, settings.SETTINGS_SOURCE)
 
 
+# ------------------------------------------------------------------ model lifetime
+def test_model_policy_defaults_to_config(settings_file) -> None:
+    assert settings.effective_model_policy() == (cfg.MODEL_POLICY, settings.CONFIG_SOURCE)
+
+
+def test_model_idle_min_defaults_to_config(settings_file) -> None:
+    assert settings.effective_model_idle_min() == (cfg.MODEL_IDLE_MIN,
+                                                   settings.CONFIG_SOURCE)
+
+
+def test_the_project_default_is_cached_at_fifteen_minutes() -> None:
+    """The owner's call, not a measurement (see MODEL_POLICY in config.py): a machine
+    that dictates rarely should not hold 3.1 GB of VRAM all session, and 15 minutes is
+    the "still the same session" guess. Pinned so the default cannot drift silently."""
+    assert cfg.MODEL_POLICY == "cached"
+    assert cfg.MODEL_IDLE_MIN == 60
+
+
+@pytest.mark.parametrize("policy", settings.VALID_MODEL_POLICIES)
+def test_every_valid_model_policy_round_trips(settings_file, policy) -> None:
+    assert settings.set_model_override(model_policy=policy)
+    assert settings.effective_model_policy() == (policy, settings.SETTINGS_SOURCE)
+
+
+def test_model_idle_min_override_wins(settings_file) -> None:
+    assert settings.set_model_override(model_idle_min=45)
+    assert settings.effective_model_idle_min() == (45, settings.SETTINGS_SOURCE)
+
+
+def test_a_fractional_model_idle_min_is_accepted(settings_file) -> None:
+    """Minutes, not an integer count of them -- 0.5 is what a test or an impatient
+    machine wants, and there is nothing about the arithmetic that needs a whole one."""
+    assert settings.set_model_override(model_idle_min=0.5)
+    assert settings.effective_model_idle_min() == (0.5, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", ["", "  ", "never", 15, None, True])
+def test_a_bad_model_policy_in_the_file_degrades_to_config(settings_file, value) -> None:
+    """Reading never raises: the file only ever held a preference, and a dictation must
+    not become impossible because of a typo in it."""
+    settings_file.write_text(json.dumps({"model_policy": value}), encoding="utf-8")
+    assert settings.effective_model_policy() == (cfg.MODEL_POLICY, settings.CONFIG_SOURCE)
+
+
+@pytest.mark.parametrize("value", [0, -5, "15", True, None])
+def test_a_bad_model_idle_min_in_the_file_degrades_to_config(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"model_idle_min": value}), encoding="utf-8")
+    assert settings.effective_model_idle_min() == (cfg.MODEL_IDLE_MIN,
+                                                   settings.CONFIG_SOURCE)
+
+
+def test_set_model_override_rejects_an_unknown_policy(settings_file) -> None:
+    """Writing does raise, unlike reading -- the same distinction every other group in
+    this module already makes."""
+    with pytest.raises(ValueError):
+        settings.set_model_override(model_policy="sometimes")
+
+
+@pytest.mark.parametrize("value", [0, -1, "15", True])
+def test_set_model_override_rejects_a_non_positive_idle_min(settings_file, value) -> None:
+    """0 is rejected rather than read as "unload immediately": `per_dictation` already
+    says that in words, and a policy spelled as a number nobody would recognise is the
+    magic-number mistake batch_mode was invented to undo."""
+    with pytest.raises(ValueError):
+        settings.set_model_override(model_idle_min=value)
+
+
+def test_set_model_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_model_override(compute_type="float16")
+
+
+def test_model_keys_are_their_own_group(settings_file) -> None:
+    """They never reach Engine.transcribe(), so they are not ASR settings -- the same
+    separation _CAPTURE_KEYS/_HOTKEY_KEYS/_LLM_KEYS already have."""
+    assert set(settings._MODEL_KEYS).isdisjoint(settings._ASR_KEYS)
+    with pytest.raises(ValueError):
+        settings.set_asr_override(model_policy="always")
+
+
+def test_saving_a_policy_leaves_the_other_groups_alone(settings_file) -> None:
+    """Merge-on-save, same as every other group: one settings.json, five key groups, and
+    a save from one of them must not drop the others."""
+    settings.set_mic("Some microphone")
+    settings.set_asr_override(compute_type="int8")
+    settings.set_capture_override(raw_capture_keep=7)
+    settings.set_model_override(model_policy="always", model_idle_min=30)
+    assert settings.effective_mic()[0] == "Some microphone"
+    assert settings.effective_compute_type()[0] == "int8"
+    assert settings.effective_raw_capture_keep()[0] == 7
+    assert settings.effective_model_policy()[0] == "always"
+    assert settings.effective_model_idle_min()[0] == 30
+
+
+def test_clear_model_override_goes_back_to_config(settings_file) -> None:
+    settings.set_model_override(model_policy="per_dictation", model_idle_min=60)
+    assert settings.clear_model_override()
+    assert settings.effective_model_policy() == (cfg.MODEL_POLICY, settings.CONFIG_SOURCE)
+    assert settings.effective_model_idle_min() == (cfg.MODEL_IDLE_MIN,
+                                                   settings.CONFIG_SOURCE)
+
+
+def test_clear_model_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.clear_model_override("model_dir")
+
+
+def test_set_model_override_with_nothing_given_is_a_no_op(settings_file) -> None:
+    assert settings.set_model_override()
+    assert not settings_file.exists()
+
+
+# ------------------------------------------------------------------ update check
+def test_update_check_defaults_to_config(settings_file) -> None:
+    assert settings.effective_update_check() == (cfg.UPDATE_CHECK, settings.CONFIG_SOURCE)
+
+
+def test_the_project_default_is_on_every_four_hours() -> None:
+    """The owner's call, recorded here so a change to it is a change to a test and not a
+    silent one: checking is on, and the interval is four hours."""
+    assert cfg.UPDATE_CHECK is True
+    assert cfg.UPDATE_CHECK_HOURS == 4.0
+
+
+def test_update_check_hours_defaults_to_config(settings_file) -> None:
+    assert settings.effective_update_check_hours() == (cfg.UPDATE_CHECK_HOURS,
+                                                       settings.CONFIG_SOURCE)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_update_check_override_wins(settings_file, value) -> None:
+    assert settings.set_update_override(update_check=value)
+    assert settings.effective_update_check() == (value, settings.SETTINGS_SOURCE)
+
+
+def test_update_check_hours_override_wins(settings_file) -> None:
+    assert settings.set_update_override(update_check_hours=24)
+    assert settings.effective_update_check_hours() == (24, settings.SETTINGS_SOURCE)
+
+
+def test_a_fractional_interval_is_accepted(settings_file) -> None:
+    """A machine that wants to be told sooner is not doing anything wrong -- six checks a
+    day is 0.4% of the unauthenticated hourly allowance (see config.py)."""
+    assert settings.set_update_override(update_check_hours=0.5)
+    assert settings.effective_update_check_hours() == (0.5, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None, [], {}])
+def test_a_non_boolean_update_check_degrades_to_config(settings_file, value) -> None:
+    """The string "false" is the most likely way to hand-edit this wrongly, and every
+    non-empty string is truthy in Python -- so it must be rejected rather than read as the
+    exact opposite of what was meant."""
+    settings_file.write_text(json.dumps({"update_check": value}), encoding="utf-8")
+    assert settings.effective_update_check() == (cfg.UPDATE_CHECK,
+                                                 settings.CONFIG_SOURCE)
+
+
+@pytest.mark.parametrize("value", [0, -1, "4", True, None])
+def test_a_bad_interval_in_the_file_degrades_to_config(settings_file, value) -> None:
+    settings_file.write_text(json.dumps({"update_check_hours": value}), encoding="utf-8")
+    assert settings.effective_update_check_hours() == (cfg.UPDATE_CHECK_HOURS,
+                                                       settings.CONFIG_SOURCE)
+
+
+def test_set_update_override_rejects_a_non_boolean(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_update_override(update_check="yes")
+
+
+@pytest.mark.parametrize("value", [0, -4, "4"])
+def test_set_update_override_rejects_a_non_positive_interval(settings_file, value) -> None:
+    with pytest.raises(ValueError):
+        settings.set_update_override(update_check_hours=value)
+
+
+def test_set_update_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_update_override(update_url="https://example")
+
+
+def test_update_keys_are_their_own_group(settings_file) -> None:
+    """Sixth group, same argument as _CAPTURE_KEYS/_MODEL_KEYS/_LLM_KEYS: neither key
+    reaches Engine.transcribe() or the keyboard hook, so they must not be saveable through
+    the ASR call."""
+    assert set(settings._UPDATE_KEYS) == {"update_check", "update_check_hours"}
+    assert not set(settings._UPDATE_KEYS) & set(settings._ASR_KEYS)
+    with pytest.raises(ValueError):
+        settings.set_asr_override(update_check=False)
+
+
+def test_saving_the_update_keys_leaves_the_other_groups_alone(settings_file) -> None:
+    settings.set_mic("Yeti Stereo Microphone")
+    settings.set_asr_override(batch_mode="batched")
+    settings.set_model_override(model_policy="always")
+    assert settings.set_update_override(update_check=False, update_check_hours=12)
+    saved = json.loads(settings_file.read_text(encoding="utf-8"))
+    assert saved == {"mic": "Yeti Stereo Microphone", "batch_mode": "batched",
+                     "model_policy": "always", "update_check": False,
+                     "update_check_hours": 12}
+
+
+def test_clear_update_override_goes_back_to_config(settings_file) -> None:
+    settings.set_update_override(update_check=False, update_check_hours=12)
+    assert settings.clear_update_override()
+    assert settings.effective_update_check() == (cfg.UPDATE_CHECK,
+                                                 settings.CONFIG_SOURCE)
+    assert settings.effective_update_check_hours() == (cfg.UPDATE_CHECK_HOURS,
+                                                       settings.CONFIG_SOURCE)
+
+
+def test_clear_update_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.clear_update_override("update_url")
+
+
+def test_set_update_override_with_nothing_given_is_a_no_op(settings_file) -> None:
+    assert settings.set_update_override()
+    assert not settings_file.exists()
+
+
 # ------------------------------------------------------------------ hotkeys
 def test_hotkey_rec_defaults_to_config(settings_file) -> None:
     assert settings.effective_hotkey_rec() == (cfg.HOTKEY_REC, settings.CONFIG_SOURCE)

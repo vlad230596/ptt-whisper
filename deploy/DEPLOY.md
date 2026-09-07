@@ -32,11 +32,18 @@ in `setup.py` instead.**
 | GPU | NVIDIA, driver **r570+** for RTX 50xx (r525+ otherwise) | `DEVICE = "cuda"`; there is no CPU fallback on purpose |
 | VRAM | ~4 GB free | large-v3 in float16 |
 | Disk | ~6 GB | 2.9 GB model, 2.2 GB venv, the rest headroom |
-| Network | once, for the install | nothing leaves the machine afterwards |
+| Network | once, for the install | afterwards only the update check -- a quiet `git fetch` every 4 h, `"update_check": false` to stop it |
 
 Not needed, despite what you might expect: **no CUDA toolkit** (cuBLAS and cuDNN are pip
 packages listed in `pyproject.toml`), **no ffmpeg** (PyAV bundles it), **no Python**
 (uv fetches its own 3.13), **no admin rights** unless you want elevated autostart.
+
+**Get it here with `git clone`, not as a zip**, unless you have a reason not to. A clone is
+what makes the machine able to update itself -- the update check counts the commits between
+this copy and `origin/main`, and the tray menu's Update line pulls them. A copy with no
+`.git` can still be installed and run perfectly well; it just cannot update itself, and
+says so by opening the releases page in a browser instead. See *Keeping it up to date*
+below.
 
 ## Doing it
 
@@ -120,7 +127,42 @@ uv run python -m pushtotalk setup --add-to-path --autostart --start
 ```
 
 After that, `ptt <command>` for everything: `setup`, `doctor`, `devices`, `start`, `stop`,
-`restart`, `status`, `autostart`, `run`.
+`restart`, `status`, `autostart`, `run`, `update`.
+
+## Keeping it up to date
+
+On a machine installed with `git clone`, updating is one click or one command, and both do
+the same three things: stop the instance, `git pull --ff-only`, `uv sync`, start it again.
+
+```powershell
+ptt update                   # fetch and say how far behind origin/main this copy is
+ptt update --apply           # ...and pull it, uv sync, restart
+```
+
+The tray menu's second line does it too: greyed and reading "No new version" until there
+are commits to pull, then `Update — 3 commits behind origin/main` and clickable. It opens
+**its own console window** so you can watch `git` and `uv` work, keeps it up on a failure
+until you press Enter, and writes the same transcript to `logs\update.log`.
+
+It **refuses and changes nothing**, printing what is in the way, when:
+
+| in the way | what to do |
+| --- | --- |
+| the working tree has uncommitted changes | commit or stash them (`git status` to see what) |
+| HEAD is detached | check out a branch |
+| the branch has no upstream | `git branch --set-upstream-to=origin/main` |
+| the branch has diverged from the remote | a fast-forward is impossible; sort the history out by hand |
+| `uv` is not on `PATH` | install it (see *Doing it by hand* above) |
+| a recording or transcription is in flight (tray only) | wait a moment and click again |
+
+A refusal never stops the running instance, so a dirty tree costs a message and nothing
+else. Two things worth knowing afterwards: `ptt status` prints `this checkout:` and
+`running build:` separately, which is how you confirm the instance in the tray is the code
+that was just pulled — and if `uv sync` changed dependencies, `ptt doctor` is the quickest
+way to confirm the GPU path still works.
+
+A copy with **no `.git`** cannot do any of this: download a new copy from the releases page
+(which the tray line will open for you) and carry your settings across as below.
 
 ## Moving your settings across
 
@@ -129,7 +171,7 @@ from the old machine, copy the parts that are actually yours:
 
 - `HOTWORDS` — the project vocabulary you have been growing from misrecognitions.
 - `HALLUCINATIONS` — any patterns you added beyond the shipped list.
-- `PAUSE_MEDIA_APPS`, `HOTKEY_REC`/`HOTKEY_MARK`, OSD appearance, if you changed them.
+- `PAUSE_MEDIA_APPS`, `HOTKEY_REC`/`HOTKEY_REVIEW`, OSD appearance, if you changed them.
 
 `settings.json` must not be copied either: it holds the microphone (and any ASR
 overrides) chosen on the *old* machine, and would apply them on the new one — including a

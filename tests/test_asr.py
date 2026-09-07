@@ -245,6 +245,56 @@ def test_transcribe_raises_before_the_model_is_loaded() -> None:
         asr.Engine().transcribe(_audio(1.0))
 
 
+# ------------------------------------------------------------------ unload
+# The VRAM side of this cannot be faked, and it is the part that matters, so it was
+# measured on the real GPU instead of asserted here: 3104 of 3239 MiB come back per
+# unload, a reload takes 2.4-2.7 s against 0.04 s to unload, four load/decode/unload
+# rounds in one process gave byte-identical transcripts, and ~8 MiB per round does not
+# come back (BACKLOG item 25). See Engine.unload()'s docstring and CLAUDE.md's "The model
+# does not have to stay in VRAM". What is testable without a GPU is the state machine
+# around it, which is what these do.
+def test_unload_drops_both_references_and_reports_that_it_did(engine: asr.Engine) -> None:
+    assert engine.ready is True
+    assert engine.unload() is True
+    assert engine._model is None and engine._batched is None
+    assert engine.ready is False
+
+
+def test_unloading_twice_is_a_no_op_rather_than_an_error(engine: asr.Engine) -> None:
+    """The idle watchdog and `per_dictation` can both reach it with nothing loaded, and
+    neither may raise on the worker thread."""
+    engine.unload()
+    assert engine.unload() is False
+
+
+def test_unload_on_an_engine_that_never_loaded_is_a_no_op() -> None:
+    assert asr.Engine().unload() is False
+
+
+def test_transcribe_after_an_unload_raises_rather_than_decoding_nothing(
+    engine: asr.Engine,
+) -> None:
+    """app.py's `_ensure_model` is what stops this happening; if it ever did not, the
+    failure has to be loud rather than an empty transcript."""
+    engine.unload()
+    with pytest.raises(RuntimeError):
+        engine.transcribe(_audio(1.0))
+
+
+def test_a_failed_collection_does_not_fail_the_unload(engine: asr.Engine,
+                                                      monkeypatch) -> None:
+    """The references are what free the memory -- measured, the collection changed
+    nothing (5240 MiB either side of it) and is only insurance against a reference cycle.
+    So a collection that blows up must not be reported as a failed unload, and above all
+    must not raise on the worker thread."""
+    import gc as gc_module
+
+    monkeypatch.setattr(gc_module, "collect",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("no")))
+    assert engine.unload() is True
+    assert engine.ready is False
+
+
 # ------------------------------------------------------- per-call option overrides
 # The kwargs faster-whisper was called with *before* `overrides` existed, taken from the
 # version in git rather than from the current source, so this cannot drift into

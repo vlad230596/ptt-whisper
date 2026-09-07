@@ -342,6 +342,74 @@ def test_write_correction_strips_the_trailing_newline(tmp_path) -> None:
         "already has one")
 
 
+# ------------------------------------------- the reference, as the review window uses it
+# The one-click "make this decode the reference" flow in review.py stands on three facts
+# about this module. They are pinned here rather than only through the window's fake dpg,
+# because they are the archive's contract and not the window's.
+def test_writing_a_decodes_text_as_the_correction_reads_as_corrected(tmp_path) -> None:
+    """The common case: the reference is a decode that came out right under other
+    settings, not something anybody typed."""
+    _make_pair(tmp_path, "ptt_20260819_120000_1", text="what was pasted")
+    stem = "ptt_20260819_120000_1"
+    archive.append_decode(tmp_path, stem,
+                          archive.make_decode("the good one", source="review"))
+    entry = archive.entry_for(tmp_path, stem)
+    archive.write_correction(entry, "the good one")
+    assert archive.verdict(archive.entry_for(tmp_path, stem)) == "corrected"
+
+
+def test_confirm_correct_is_what_keeps_a_decode_equal_to_the_transcript_confirmed(
+    tmp_path,
+) -> None:
+    """review.py branches to `confirm_correct` when the chosen decode *is* the
+    transcript, so `verdict`'s three states keep meaning what they mean -- "confirmed"
+    for "it was already right", "corrected" for "another decode was better"."""
+    stem = "ptt_20260819_120000_1"
+    _make_pair(tmp_path, stem, text="what was pasted")
+    entry = archive.entry_for(tmp_path, stem)
+    assert archive.verdict(entry) == "unreviewed"
+    archive.confirm_correct(entry)
+    assert archive.verdict(archive.entry_for(tmp_path, stem)) == "confirmed"
+
+
+def test_an_entry_read_before_a_correction_keeps_answering_with_the_old_one(
+    tmp_path,
+) -> None:
+    """`Entry` carries the record it was built from -- a snapshot, not a live view. This
+    is why review.py re-reads the selected entry after every reference write
+    (`_refresh_selected_entry`) instead of trusting the object it already has; without
+    that, the pane showing "Reference (saved)" and the recordings table's Verdict column
+    would both keep painting the pre-write value.
+    """
+    stem = "ptt_20260819_120000_1"
+    _make_pair(tmp_path, stem, text="what was pasted")
+    # A real record on disk, so `entry_for` caches one -- an entry with none falls
+    # through to a fresh read every time and never goes stale in the first place.
+    archive.append_decode(tmp_path, stem,
+                          archive.make_decode("what was pasted", source="live"))
+    stale = archive.entry_for(tmp_path, stem)
+    archive.write_correction(stale, "the good one")
+    assert stale.record is not None  # it has one, and it is now out of date
+    assert archive.entry_correction(stale) is None
+    assert archive.verdict(stale) == "unreviewed"
+    fresh = archive.entry_for(tmp_path, stem)
+    assert archive.entry_correction(fresh) == "the good one"
+    assert archive.verdict(fresh) == "corrected"
+
+
+def test_the_correction_is_stored_stripped_so_an_exact_match_is_meaningful(
+    tmp_path,
+) -> None:
+    """review.py's `is_reference` compares a decode's text with the saved reference
+    exactly (after a strip on both sides). That is only a usable test because
+    `set_correction` normalises what it stores."""
+    stem = "ptt_20260819_120000_1"
+    _make_pair(tmp_path, stem, text="what was pasted")
+    entry = archive.entry_for(tmp_path, stem)
+    archive.write_correction(entry, "  the good one \n")
+    assert archive.read_record(tmp_path, stem)["correction"] == "the good one"
+
+
 # ------------------------------------------------------------------ store() metadata
 def test_store_with_no_timing_records_none(tmp_path) -> None:
     archive.store(tmp_path, "ptt_20260819_120000_1", _tone(0.2), SAMPLE_RATE, "x", "x")

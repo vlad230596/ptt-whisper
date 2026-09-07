@@ -12,9 +12,12 @@
 Hold **F1**, speak, release. The text appears at the caret in whatever window you were
 looking at when you started talking — usually about half a second after you let go. Press
 **F2** to show the review window on that dictation — replay it, rate it, fix the text, or
-decode it again under different settings — and F2 again to hide it.
+decode it again under different settings — and F2 again to hide it. F2 also **selects the
+text it just pasted**, in the window it went into, so once the review window has something
+better you press **Apply -> window** and it replaces the bad paste in place.
 
-Whisper `large-v3` via faster-whisper, resident in VRAM, running on your own GPU. Nothing
+Whisper `large-v3` via faster-whisper, held in VRAM for as long as `model_policy` says
+(by default until an hour of not dictating has passed), running on your own GPU. Nothing
 is uploaded, nothing is logged anywhere but this folder, and the whole thing keeps working
 with the network unplugged.
 
@@ -102,13 +105,16 @@ filtering, a vocabulary-derived initial prompt and a blocklist backstop turn tha
 empty result — measured, with the same real utterance still decoding byte-identically.
 
 **Privacy without a subscription.** No cloud STT, no telemetry, no account, no per-minute
-billing.
+billing. The single exception is the update check: on a normal install that is a `git
+fetch` and a count of how many commits behind `origin/main` you are, which sends nothing
+about you, your machine or your dictations -- and which `"update_check": false` in
+`settings.json` switches off entirely.
 
 ## Built on
 
 | Layer | Component | Version |
 |---|---|---|
-| ASR | faster-whisper (CTranslate2), model resident in VRAM | 1.2.1 / ct2 4.8.1 |
+| ASR | faster-whisper (CTranslate2), model in VRAM for as long as `model_policy` says | 1.2.1 / ct2 4.8.1 |
 | Model | faster-whisper-large-v3, float16, local copy | 2.88 GB |
 | CUDA | cuBLAS + cuDNN from pip — no CUDA toolkit installed | cu12 ≥ 12.8 / cudnn ≥ 9.7 |
 | Audio in | sounddevice (PortAudio, WASAPI first) | 0.5.5 |
@@ -155,16 +161,38 @@ microphone](#choosing-the-microphone).
   — nothing plays on unheard. On by default (`PAUSE_MEDIA`); `PAUSE_MEDIA_APPS` narrows it
   to chosen players, and **`ptt devices`** prints the live session list with the ids to put
   in it.
-- **The review window, one key away (F2).** The dictation came out wrong: press F2 and it
-  is on screen, already selected, ready to be replayed, rated (Идеально / Нормально /
-  Плохо), corrected, or decoded again under different settings. F2 again hides it. The
-  window is built once and hidden rather than closed, so every appearance after the first
-  takes about a tenth of a second instead of the couple of seconds a fresh process costs.
+- **The review window, one key away (F2) — and a way back into the window you dictated
+  into.** The dictation came out wrong: press F2 and it is on screen, already selected,
+  ready to be replayed, rated (Идеально / Нормально / Плохо), corrected, or decoded again
+  under different settings. F2 again hides it. The window is built once and hidden rather
+  than closed, so every appearance after the first takes about a tenth of a second instead
+  of the couple of seconds a fresh process costs. **The same F2 press also goes back and
+  selects the text it pasted** — it re-selects exactly that many characters and checks,
+  character for character, that they are still there before leaving the selection standing
+  — so the review window's **Apply -> window** button can paste a repaired version
+  straight over it, in place, without you hunting for where the text landed. If anything
+  has changed in the meantime the selection is undone and Apply stays greyed out with the
+  reason on screen; nothing is ever pasted over a guess.
   See [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive).
 - **A settings window** (the tray menu's "Settings"), with a "Microphone" tab — one entry
   per physical jack rather than one per host API, saying which devices are silent,
   clipping, or refuse to open at all, and taking effect without a restart — plus "Model"
   and "Hotkeys" tabs (see below).
+- **It tells you when there is a new version, and updates itself when you click** --
+  and that is the only thing here that talks to the internet. At startup and then every
+  four hours it does a quiet `git fetch` and counts how far behind `origin/main` this
+  copy is: no account, no API, nothing about you or your machine, nothing about your
+  dictations ever. When there are new commits the tray icon grows a green badge, the
+  tooltip says so, the tray menu's second line reads `Update — 3 commits behind
+  origin/main`, and you get one status line about it -- once per version, and never over
+  a recording. **Clicking that line updates the app**: it stops, `git pull --ff-only`,
+  `uv sync`, and starts again, in a console window you can watch. It refuses -- with the
+  reason on screen and nothing stopped -- if your tree has uncommitted changes, if HEAD
+  is detached, if there is no upstream, if your branch has diverged, or if a dictation is
+  in flight. A copy with no `.git` (an unpacked release zip) opens the releases page in
+  your browser instead. `ptt update` checks on the spot, `ptt update --apply` does the
+  whole thing from a console. Switch the check off with `"update_check": false` in
+  `settings.json`, and nothing leaves the machine at all.
 - **Self-installing**: `ptt setup` fetches the model, generates icons, wires up PATH and
   autostart; `ptt doctor` checks every step a fresh machine can fail.
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
@@ -181,8 +209,11 @@ microphone](#choosing-the-microphone).
   any attempt, at the saved reference, or at your own live text, and the two are diffed
   word by word — red for what was removed, green for what was added, grey for what both
   agree on, so a lost full stop reads as one red mark instead of a wall of changed text.
-  `ptt fix` is the console equivalent for the ten seconds right after a bad paste.
-- **722 tests**, including ones that build a real window and inject real keystrokes and
+  When one attempt is the good one, right-click its row and make it the reference in one
+  click — most references are a decode that came out right under other settings, not
+  something typed. `ptt fix` is the console equivalent for the ten seconds right after a
+  bad paste.
+- **1379 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
@@ -197,6 +228,8 @@ ptt restart
 ptt autostart on             # start with Windows, per user, no admin
 ptt autostart on --elevated  # ...with full privileges, via a logon task (needs admin once)
 ptt autostart off
+ptt update                   # fetch and say how far behind origin/main this copy is
+ptt update --apply           # ...and pull it, uv sync, restart  (refuses on a dirty tree)
 ptt mic                      # choose the microphone, with a live level meter
 ptt mic --reset              # forget the choice, go back to config.py's default (if any)
 ptt devices                  # list microphones (+ media sessions) and resolve the chosen one
@@ -259,6 +292,47 @@ thing, labelled as such: it does not move between restarts of the same commit.
 * The **settings window's title bar**, and the first line of `logs\pushtotalk.log` for
   each run.
 
+**And whether a newer one exists.** At startup and every four hours, a quiet `git fetch`
+followed by a count of the commits between this checkout and its tracking branch. What it
+does *not* do is nag a working copy: a checkout with **unpushed commits** is reported as
+*ahead*, one whose history has **diverged** from the remote is reported as diverged and
+says outright that there is nothing to pull, and local edits never turn either of those
+into "out of date". A detached HEAD, a branch with no upstream, and a git that could not
+answer are all reported as **unknown** rather than guessed at in either direction.
+`ptt update` prints the whole judgement, including which file the two settings came from:
+
+```
+PushToTalk b417c76-dirty (commit 2026-09-05 00:25) [git]
+update check = True (from config.py), every 4h (from config.py)
+repository = vlad230596/ptt-whisper
+checkout = main tracking origin/main -- with local edits
+commits = 0 behind, 0 ahead
+verdict: current: up to date with origin/main (with local edits)
+```
+
+It exits 0 for every one of those answers, including "the remote could not be reached":
+being offline, on a VPN that is not up, or behind a proxy are answers, not failures. The
+counting half is local and free, so a restart or a tray click always shows the current
+number -- only the fetch is on the four-hour clock.
+
+**`ptt update --apply`, or the tray menu's Update line, actually installs it**: stop the
+running instance, `git pull --ff-only`, `uv sync`, start it again. It **refuses and
+changes nothing** -- printing exactly what is in the way, and leaving the running instance
+alone -- when the working tree has uncommitted changes, when HEAD is detached, when there
+is no upstream, when the branch has diverged, when `uv` is not on `PATH`, or (from the
+tray) when a recording or transcription is in flight. It exits non-zero when it refuses,
+unlike the check.
+
+The update runs as a **separate process with its own console window**, on purpose: it has
+to outlive the instance it stops, `uv sync` can take minutes, and its output is git's and
+uv's rather than this program's -- so there is somewhere to watch it, and a failure waits
+for you to press Enter rather than vanishing. Everything it prints also lands in
+`logs\update.log`. An install with **no `.git`** cannot pull itself forward, so the tray
+line opens the releases page in your browser instead.
+
+After an update, `ptt status`'s `this checkout:` / `running build:` pair is how you confirm
+the instance in the tray is the code that was just pulled.
+
 `ptt doctor` is the first thing to try when dictation stops working; it prints what it
 found at each step rather than a verdict. [deploy/DEPLOY.md](deploy/DEPLOY.md) has the
 requirements, the same steps by hand, what to carry over from the old machine, and a
@@ -284,12 +358,15 @@ always works, since it comes from your own input.
 | Hotkey | What it does |
 | --- | --- |
 | **F1** (hold) | Record; release to transcribe and paste |
-| **F2** | Show the review window on the newest dictation; press it again to hide it — see [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive) |
+| **F2** | Show the review window on the newest dictation, and re-select the text that was just pasted so **Apply -> window** can replace it; press it again to hide the window — see [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive) |
 
 Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
 true regardless of whether a chord happened to also be bound. The tray menu still says
 **Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review dataset**, which
-shows the same window F2 does. There is a third item, **Cleanup text (experimental)** —
+shows the same window F2 does. Above those sits the greyed build line and, under it, the
+**Update** line -- greyed and reading "No new version" until there is one, and clickable
+once there is (see [Which build is running](#which-build-is-running) for what clicking it
+does). There is a third item, **Cleanup text (experimental)** —
 the same window on its second tab, carrying whichever recording is selected. It asks a
 local language model to strip filler words and restore punctuation, loads that model when
 you open the tab and unloads it when the window hides. It is a bench, not a feature that
@@ -312,12 +389,13 @@ was chosen; read them before changing a number.
 > the rest belong in a settings file that can be edited without touching the source;
 > `config.py` holding them is a stage this project has not moved past yet. `settings.json`
 > already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
-> `batch_size` under the chooser's "Model" tab, `HOTWORDS` (by hand — the review window's
+> `batch_size`/`model_policy`/`model_idle_min` under the chooser's "Model" tab, `HOTWORDS`
+> (by hand — the review window's
 > hotwords box is a per-decode experiment now and deliberately does not save; see
 > [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive)), and the
 > two remaining hotkeys
-> themselves under the chooser's "Hotkeys" tab — nine settings so far (down from eleven:
-> Settings/Review/Quit no longer have a chord to override at all). That last one is
+> themselves under the chooser's "Hotkeys" tab — eleven settings so far (Settings/Review/
+> Quit no longer have a chord to override at all). That last one is
 > view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
 > because the keyboard hook is built once at startup and there is no live
 > teardown/reinstall of it yet. That live re-registration remains open work; item 5 in
@@ -352,9 +430,9 @@ the log all say whether the current microphone came from `settings.json` or `con
 — or say `unconfigured` if neither has one, which `ptt doctor`/`ptt setup` treat as a
 warning to fix rather than a failure.
 
-The same window has an **"ASR (this machine)" section** for the four recognition
+The same window has an **"ASR (this machine)" section** for the recognition
 settings that are genuinely per-GPU rather than per-user: `compute_type`, `model_dir`,
-`batch_above_sec`, `batch_size`. They work the same way — `settings.json` overrides
+`batch_mode`, `batch_above_sec`, `batch_size`, `speech_pad_ms`, `audio_source`. They work the same way — `settings.json` overrides
 `config.py`, and the field shows which one is in force — but the restart story differs
 from the microphone's: `compute_type` and `model_dir` need PushToTalk restarted, because
 the model is loaded once at startup and there is no live-reload path; `batch_above_sec`
@@ -362,6 +440,29 @@ and `batch_size` are read fresh on every dictation, so "Save" makes them take ef
 immediately, same as the microphone. The window says which applies after you save.
 Developed against an RTX 5080, where `float16` is mandatory (see [Built
 on](#built-on)) — a machine with a different GPU is exactly what this section is for.
+
+The same tab also has a **"Model lifetime"** block, which is about *when* the model is in
+VRAM rather than how it decodes. `model_policy` is one of three:
+
+| | what it does | what it costs |
+|---|---|---|
+| `always` | loads the model at startup and keeps it | ~3.1 GB of VRAM for the whole session |
+| `cached` | loads it on the first dictation, drops it after `model_idle_min` idle minutes | ~2.5 s on the first dictation of a session, and again after every idle stretch |
+| `per_dictation` | loads it for each dictation, drops it as soon as the text is pasted | ~2.5 s on *every* dictation |
+
+The default is **`cached`, at 60 minutes** — the reason the app can now go in autostart on
+a machine where dictation is used twice a day without holding 3 GB of VRAM in between.
+Those numbers are measured on an RTX 5080 (`float16`, `large-v3`, warm file cache): a load
+is 2.4–2.7 s, an unload is 0.04 s and gives 3104 of 3239 MiB straight back, and a
+reloaded model decodes the same audio to byte-identical text. The hour is a
+preference, not a measurement, and `config.py` says so; the `model_idle_min` field is
+hidden for the two policies that never wait. Both apply to the next dictation with no
+restart — the only thing a restart decides is whether `always` got to preload.
+
+`ptt devices` and `ptt doctor` print the policy in force and where it came from, next to
+`compute_type` and `batch_mode`. Neither can say whether a *running* instance is holding
+the model at that moment: they are separate processes, and the running one publishes only
+its build.
 
 A third tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
 or hide the review window (F2, see [Reviewing and correcting the
@@ -407,7 +508,16 @@ decode, so an experiment here cannot repoint the dictation the background instan
 doing at the same moment.
 
 Every attempt appears in the **Decodes** table, with the settings that actually differ
-between them called out per row.
+between them called out per row, and a **Ref** column marking whichever one is currently
+this recording's saved reference.
+
+**Right-click any decode row for the one-click path.** Most of the time the text you want
+to keep is not something you typed — it is a decode that came out right under other
+settings. So the menu on a row offers **Make this the reference** (writes it straight
+away), **Convert to reference and edit** (loads it into the editable box and saves
+*nothing*, for when it needs a word changed first), **Copy text**, and **Show in the left /
+right pane**. If several decodes produced the same text, all of them are marked `ref`: the
+recording stores the reference as text, not as a pointer to the decode it came from.
 
 **The comparison is a split screen.** Above each half is a dropdown choosing what it
 shows: any attempt, `Reference (saved)` (the correction on file), or `My text (editable)`
@@ -423,9 +533,35 @@ into the editable box.
 
 When one attempt is right: **-> mine** to pull it in, fix the last word by hand if needed,
 then **Save as Reference** to record it. **Mark correct as-is** records the archived
-transcript unchanged. Those two are the only things that write a verdict — absent means not
-reviewed, identical to the transcript means confirmed correct, differing means a recorded
-correction — and Run is never one of them.
+transcript unchanged. Those two, plus the row menu's **Make this the reference**, are the
+only things that write a verdict — absent means not reviewed, identical to the transcript
+means confirmed correct, differing means a recorded correction — and Run is never one of
+them.
+
+A grey line beside those buttons says which of three states the editable box is in: no
+reference saved yet, it *is* the saved reference, or it differs from it and has not been
+saved. **Revert to saved** puts the saved text back when you have typed over it and
+changed your mind.
+
+**And when it is right, put it back where the bad text is: `Apply -> window`.** Each half
+has its own Apply button next to its Copy and `-> mine`, and it pastes *that half's* text
+over the dictation in the window you dictated into — the one F2 selected when you opened
+this window. The line above the halves says what would be replaced ("Apply replaces the 147
+characters last pasted into notes.md - Code, from ptt_20260907_...") so you can see which
+document you are about to change. The button is greyed out, with the reason on that same
+line, when nothing was armed (press F2 right after a dictation, with the window you
+dictated into in front), when the paste was longer than `SELECT_BACK_MAX_CHARS` (500
+characters — re-selecting more than that takes longer than it is worth), when that window
+has since been closed, when there is no PushToTalk running to do the pasting (a standalone
+`ptt review` browses and re-decodes exactly as before, it just cannot paste), or when the
+half is empty. The text is re-checked against the window immediately before it is
+replaced, so if you typed there in the meantime nothing is overwritten and the button
+tells you to press F2 again. Applying is **not** a verdict: it changes your document, not
+the archive.
+
+One practical note: the very first F2 of a session has to start the review process, and
+there is nothing listening yet to hand the armed target to — so that first window opens
+with Apply greyed out, and the next F2 arms it.
 
 **`ptt fix`** is the same verdict mechanism from the console, for the moment right after
 a paste comes out wrong — the ten seconds where a correction is actually worth making,
@@ -528,6 +664,17 @@ device. The tray menu's Settings is the fix (no hotkey opens it any more). Two
 microphones whose names are a prefix of one another would fold into one entry in the
 chooser.
 
+**`ptt update --apply` typed into a console cannot see a dictation in flight.** The tray
+menu's Update line refuses while you are recording or while a transcription is running; the
+console command has no way to ask the running instance about either, and stopping it goes
+through its own shutdown, which aborts a recording in progress. Use the tray line, or do
+not run `--apply` while holding F1.
+
+**An install with no `.git` cannot update itself.** There is nothing to `git pull`, and
+replacing a running program's own files in place is a different job -- so the tray line
+opens the releases page in your browser and leaves the rest to you. Item 26 in
+[BACKLOG.md](BACKLOG.md) is what a real one would take.
+
 **Not every device can be metered.** A Bluetooth headset here fails to open under WDM-KS
 with COM initialised and everything else right; the chooser says so in the window rather
 than pretending the device is silent.
@@ -538,7 +685,7 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 798 tests, ~24 s
+uv run pytest                        # 1379 tests, ~46 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
@@ -575,20 +722,21 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `hotkeys.py` | Low-level keyboard hook, chord parsing, the message loop |
 | `recorder.py` | Microphone capture, rate negotiation, resampling, the level meter |
 | `micui.py` | The microphone chooser window (Dear PyGui, on its own thread) |
-| `asr.py` | The resident model |
+| `asr.py` | The model: load, unload, decode |
 | `text.py` | Segment joining and the hallucination filter |
-| `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C |
+| `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C, and re-selecting the last paste (Shift+Left x N, verified by a Ctrl+C) |
 | `media.py` | Pausing and resuming players over SMTC |
 | `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, verdicts, ratings, timing) |
 | `presets.py` | Named ASR override sets, shared by `ptt review` and `tools/sweep.py` |
 | `textdiff.py` | Word-level diff of two transcripts, for the review window's split view |
-| `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode, split-screen diff, correct |
-| `reviewipc.py` | The loopback channel between app and window: borrow the loaded model, show/hide |
+| `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode, split-screen diff, correct, apply back into the window you dictated into |
+| `reviewipc.py` | The loopback channel between app and window: borrow the loaded model, apply a repaired text, show/hide |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |
 | `cudalibs.py` | Loading the pip CUDA libraries so CTranslate2 can find them |
 | `cli.py` | The `ptt` commands |
 | `version.py` | Which build this is, resolved from the git tag rather than typed in |
+| `updater.py` | Whether this checkout is behind `origin/main`, and pulling it forward |
 | `service.py` | Start/stop/status of the background instance, autostart entries |
 | `setup.py` | First-run install: model, icons, PATH, autostart |
 | `doctor.py` | Every check a fresh machine can fail, in the order the app hits them |

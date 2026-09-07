@@ -71,6 +71,12 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_LWIN = 0x5B
 VK_RWIN = 0x5C
+# The two arrow keys F2's select-back needs (paste.select_back/collapse_selection).
+# Both are *extended* keys: MapVirtualKeyW(VK_LEFT, 0) answers the numpad's own scan
+# code (0x4B), so an injected event without KEYEVENTF_EXTENDEDKEY carries a scan code
+# that says "numpad 4" to anything that looks at it rather than at wVk.
+VK_LEFT = 0x25
+VK_RIGHT = 0x27
 
 WS_POPUP = 0x80000000
 WS_EX_TOPMOST = 0x00000008

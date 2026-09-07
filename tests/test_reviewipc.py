@@ -6,6 +6,7 @@ what the review window and the main app actually do to each other.
 from __future__ import annotations
 
 import socket
+import threading
 
 import numpy as np
 import pytest
@@ -191,3 +192,171 @@ def test_serve_commands_raises_when_the_port_is_already_taken() -> None:
     finally:
         holder.close()
         holder.thread.join(timeout=5.0)
+
+
+# ------------------------------------------------------------------ the apply op
+# The same review->app port carries two requests now, told apart by the header's `op`:
+# the original decode, and "paste this string over the text you last pasted" (F2's repair
+# loop). Real sockets here too, for the same reason as above.
+def _decode_result() -> dict:
+    return {"ok": True, "text": "x", "raw_text": None, "asr_ms": 1.0,
+            "effective_options": {}}
+
+
+def test_an_apply_reaches_the_apply_call_and_its_answer_comes_back() -> None:
+    seen = []
+    server = reviewipc.serve(
+        lambda a, o: _decode_result(), "127.0.0.1", 0,
+        apply_call=lambda text: seen.append(text) or {"ok": True, "chars": len(text)})
+    try:
+        response = reviewipc.send_apply(
+            "исправленный текст", host="127.0.0.1", port=server.port, timeout=5.0)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+
+    assert response == {"ok": True, "chars": len("исправленный текст")}
+    assert seen == ["исправленный текст"]
+
+
+def test_an_apply_refusal_is_returned_rather_than_flattened_to_none() -> None:
+    """Unlike `try_transcribe`, whose None means "load your own model", the reason a
+    paste was refused *is* the message the person needs to see."""
+    server = reviewipc.serve(
+        lambda a, o: _decode_result(), "127.0.0.1", 0,
+        apply_call=lambda text: {"ok": False, "error": "a dictation is in progress"})
+    try:
+        response = reviewipc.send_apply("x", host="127.0.0.1", port=server.port,
+                                        timeout=5.0)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response == {"ok": False, "error": "a dictation is in progress"}
+
+
+def test_an_apply_to_a_server_that_cannot_apply_is_refused_not_hung() -> None:
+    """`serve` without an `apply_call` -- anything that only wants the decode half."""
+    server = reviewipc.serve(lambda a, o: _decode_result(), "127.0.0.1", 0)
+    try:
+        response = reviewipc.send_apply("x", host="127.0.0.1", port=server.port,
+                                        timeout=5.0)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response is not None and response["ok"] is False
+
+
+def test_an_apply_call_exception_is_reported_and_the_server_survives_it() -> None:
+    def boom(text):
+        raise RuntimeError("the worker thread is gone")
+
+    server = reviewipc.serve(lambda a, o: _decode_result(), "127.0.0.1", 0,
+                             apply_call=boom)
+    try:
+        first = reviewipc.send_apply("x", host="127.0.0.1", port=server.port,
+                                     timeout=5.0)
+        assert first == {"ok": False, "error": "the worker thread is gone"}
+        second = reviewipc.send_apply("y", host="127.0.0.1", port=server.port,
+                                      timeout=5.0)
+        assert second == {"ok": False, "error": "the worker thread is gone"}
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+
+
+def test_no_instance_listening_returns_none_rather_than_raising() -> None:
+    """Standalone `ptt review`: Apply says "PushToTalk is not running" and nothing else
+    happens."""
+    assert reviewipc.send_apply("x", host="127.0.0.1", port=_free_port(),
+                                timeout=2.0) is None
+
+
+def test_a_header_with_no_op_is_still_a_decode(audio) -> None:
+    """Version skew in the direction that matters most: a review window built before the
+    apply op sends no `op` at all, and must not be answered "unknown op"."""
+    seen = []
+    server = reviewipc.serve(
+        lambda a, o: seen.append(len(a)) or _decode_result(), "127.0.0.1", 0,
+        apply_call=lambda text: {"ok": True})
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5.0) as sock:
+            reviewipc._send(sock, {"overrides": {}, "n_samples": len(audio)},
+                            audio.astype("<f4").tobytes())
+            response = reviewipc._recv_header(sock)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response["ok"] is True
+    assert seen == [len(audio)]
+
+
+def test_an_unknown_op_is_refused_without_reading_any_audio() -> None:
+    """A header claiming an op this build does not have must be answered, not waited on
+    -- reading `n_samples` bytes that are never coming would hang the connection."""
+    server = reviewipc.serve(lambda a, o: _decode_result(), "127.0.0.1", 0,
+                             apply_call=lambda text: {"ok": True})
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5.0) as sock:
+            reviewipc._send(sock, {"op": "self-destruct"})
+            response = reviewipc._recv_header(sock)
+    finally:
+        server.close()
+        server.thread.join(timeout=5.0)
+    assert response["ok"] is False and "self-destruct" in response["error"]
+
+
+def test_send_apply_leaves_n_samples_out_of_the_header() -> None:
+    """Deliberate: an *older* app build reads `n_samples` unconditionally, so omitting it
+    makes that server drop the connection (and `send_apply` answer None) instead of
+    handing the engine an empty decode and replying `ok` -- which would read here as a
+    paste that never happened."""
+    headers = []
+
+    def one_shot(sock):
+        conn, _ = sock.accept()
+        with conn:
+            headers.append(reviewipc._recv_header(conn))
+            reviewipc._send(conn, {"ok": True})
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=one_shot, args=(listener,), daemon=True)
+    thread.start()
+    try:
+        assert reviewipc.send_apply("x", host="127.0.0.1", port=port,
+                                    timeout=5.0) == {"ok": True}
+    finally:
+        thread.join(timeout=5.0)
+        listener.close()
+
+    assert headers[0] == {"op": reviewipc.OP_APPLY, "text": "x"}
+    assert "n_samples" not in headers[0]
+
+
+def test_a_decode_says_which_op_it_is(audio) -> None:
+    """The client is explicit even though the server would default to it, so a header on
+    the wire can be read without knowing which version wrote it."""
+    headers = []
+
+    def one_shot(sock):
+        conn, _ = sock.accept()
+        with conn:
+            header = reviewipc._recv_header(conn)
+            headers.append(header)
+            reviewipc._recv_exact(conn, int(header["n_samples"]) * 4)
+            reviewipc._send(conn, _decode_result())
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+    thread = threading.Thread(target=one_shot, args=(listener,), daemon=True)
+    thread.start()
+    try:
+        reviewipc.try_transcribe(audio, {}, host="127.0.0.1", port=port, timeout=5.0)
+    finally:
+        thread.join(timeout=5.0)
+        listener.close()
+    assert headers[0]["op"] == reviewipc.OP_DECODE

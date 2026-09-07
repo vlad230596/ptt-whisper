@@ -1,9 +1,13 @@
 """Local-loopback IPC between a running PushToTalk instance and the review window
 (`ptt review`), in both directions.
 
-**review -> app, the decode channel** (`serve`/`try_transcribe`): the review window
-decodes through the *already-loaded* model in a running PushToTalk instance instead of
-loading a second copy of large-v3 into VRAM every time it opens standalone.
+**review -> app** (`serve`/`try_transcribe`/`send_apply`): two requests now share this
+one port, told apart by the header's `op`. `"decode"` (the original, and what a header
+with no `op` at all means) decodes through the *already-loaded* model in a running
+PushToTalk instance instead of loading a second copy of large-v3 into VRAM every time
+the review window opens standalone. `"apply"` hands a corrected string back to the app
+so it can paste it over the text it last pasted -- the closing half of F2's repair loop,
+see app.py's `_handle_review_apply` and CLAUDE.md's "F2 arms the last paste".
 
 **app -> review, the command channel** (`serve_commands`/`send_command`): F2 and the tray
 item say "show yourself" to a review process that is already built and merely hidden,
@@ -32,10 +36,18 @@ nothing about that; it only knows how to move bytes across the wire.
 
 Wire format, one request per connection (requests are rare and manual -- there is no
 reason to keep a connection open between them): a 4-byte big-endian length prefix, a
-UTF-8 JSON header, then -- for a request only -- the raw little-endian float32 PCM audio
-the header's `n_samples` describes. A response carries no audio, just the header:
+UTF-8 JSON header, then -- for a decode request only -- the raw little-endian float32 PCM
+audio the header's `n_samples` describes. A response carries no audio, just the header:
 `{"ok": True, "text": ..., "raw_text": ..., "asr_ms": ..., "effective_options": {...}}`
 or `{"ok": False, "error": "..."}`.
+
+**`op` defaults to `"decode"` so the two directions of version skew both fail safely.**
+An older review window sends no `op` and is read exactly as before. A newer one sending
+`op="apply"` to an *older* app deliberately omits `n_samples` -- that server raises a
+`KeyError`, drops the connection, and `send_apply` reports "nothing listening" rather
+than the alternative: an `n_samples: 0` that an old server would happily hand to the
+engine as an empty decode and answer `ok`, which would read as a successful apply that
+never happened.
 """
 
 from __future__ import annotations
@@ -56,10 +68,23 @@ _LEN = struct.Struct(">I")
 # only ever has one decode in flight), not a real listen queue.
 _BACKLOG = 2
 
+# What the header's `op` may be. Absent means DECODE: that is what every review window
+# built before the apply request sent, and reading such a header as anything else would
+# turn an old peer's decode into an unknown-op error.
+OP_DECODE = "decode"
+OP_APPLY = "apply"
+OPS = (OP_DECODE, OP_APPLY)
+
 # (audio, overrides) -> a JSON-serialisable response dict, already shaped as either the
 # success or the {"ok": False, "error": ...} failure -- see app.py's
 # App._handle_review_decode, the only real implementation.
 EngineCall = Callable[["np.ndarray", dict], dict]
+
+# text -> the same shape of response dict. app.py's App._handle_review_apply: paste this
+# string over the text this process last pasted, in the window it went into. Optional --
+# `serve(..., apply_call=None)` answers an apply request with a plain refusal, which is
+# what keeps this module usable by anything that only wants the decode half.
+ApplyCall = Callable[[str], dict]
 
 
 def _send(sock: socket.socket, header: dict, payload: bytes = b"") -> None:
@@ -106,12 +131,16 @@ class Server:
         self._sock.close()
 
 
-def serve(engine_call: EngineCall, host: str, port: int) -> Server:
+def serve(engine_call: EngineCall, host: str, port: int,
+          apply_call: ApplyCall | None = None) -> Server:
     """Bind, listen, and start the accept loop on a daemon thread.
 
     Raises `OSError` synchronously (bind/listen happen before the thread starts) so the
     caller can decide whether that is fatal -- for the main app it is not, see
     `app.py`'s `App.run()`.
+
+    `apply_call` is optional: without one, an apply request is answered with a refusal
+    instead of being served.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -124,13 +153,14 @@ def serve(engine_call: EngineCall, host: str, port: int) -> Server:
     except OSError:
         sock.close()
         raise
-    thread = threading.Thread(target=_accept_loop, args=(sock, engine_call),
+    thread = threading.Thread(target=_accept_loop, args=(sock, engine_call, apply_call),
                               name="review-ipc", daemon=True)
     thread.start()
     return Server(sock, thread)
 
 
-def _accept_loop(sock: socket.socket, engine_call: EngineCall) -> None:
+def _accept_loop(sock: socket.socket, engine_call: EngineCall,
+                 apply_call: ApplyCall | None = None) -> None:
     log.info("review-ipc: listening on %s", sock.getsockname())
     while True:
         try:
@@ -139,21 +169,44 @@ def _accept_loop(sock: socket.socket, engine_call: EngineCall) -> None:
             log.info("review-ipc: listening socket closed")
             return
         try:
-            _handle_one(conn, engine_call)
+            _handle_one(conn, engine_call, apply_call)
         except Exception:  # noqa: BLE001 -- one bad request must not kill the server
             log.exception("review-ipc: request failed")
         finally:
             conn.close()
 
 
-def _handle_one(conn: socket.socket, engine_call: EngineCall) -> None:
+def _handle_one(conn: socket.socket, engine_call: EngineCall,
+                apply_call: ApplyCall | None = None) -> None:
     header = _recv_header(conn)
+    op = str(header.get("op") or OP_DECODE)
+    if op == OP_APPLY:
+        _handle_apply(conn, header, apply_call)
+        return
+    if op != OP_DECODE:
+        _send(conn, {"ok": False, "error": f"unknown op {op!r}"})
+        return
     n_samples = int(header["n_samples"])
     audio = np.frombuffer(_recv_exact(conn, n_samples * 4), dtype="<f4").copy()
     try:
         result = engine_call(audio, header.get("overrides") or {})
     except Exception as exc:  # noqa: BLE001 -- reported to the client, not raised here
         log.exception("review-ipc: engine_call failed")
+        result = {"ok": False, "error": str(exc)}
+    _send(conn, result)
+
+
+def _handle_apply(conn: socket.socket, header: dict,
+                  apply_call: ApplyCall | None) -> None:
+    """The `op="apply"` half of `_handle_one`. No audio follows an apply header, so this
+    must not read any -- doing so would block until the client gave up."""
+    if apply_call is None:
+        _send(conn, {"ok": False, "error": "this instance cannot apply text"})
+        return
+    try:
+        result = apply_call(str(header.get("text") or ""))
+    except Exception as exc:  # noqa: BLE001 -- reported to the client, not raised here
+        log.exception("review-ipc: apply_call failed")
         result = {"ok": False, "error": str(exc)}
     _send(conn, result)
 
@@ -242,6 +295,29 @@ def send_command(command: str, *, host: str, port: int, timeout: float,
 
 
 # ------------------------------------------------------------------ client (review.py)
+def send_apply(text: str, *, host: str, port: int, timeout: float) -> dict | None:
+    """Ask a running instance to paste `text` over the text it last pasted.
+
+    None means there is nothing listening, or it could not be reached -- the review
+    window's cue to say "PushToTalk is not running" rather than an error to raise. Unlike
+    `try_transcribe`, a *refusal* (`{"ok": False, ...}`) is returned as-is: the reason is
+    the whole message the person needs ("a dictation is in progress", "the target window
+    is gone"), and there is no local fallback to hide it behind.
+
+    No `n_samples` in the header, deliberately -- see the module docstring on version
+    skew.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            _send(sock, {"op": OP_APPLY, "text": text})
+            response = _recv_header(sock)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        log.info("review-ipc: no instance to apply through (%s)", exc)
+        return None
+    return response
+
+
 def try_transcribe(
     audio: "np.ndarray", overrides: dict, *, host: str, port: int, timeout: float,
 ) -> dict | None:
@@ -255,7 +331,7 @@ def try_transcribe(
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
-            header = {"overrides": overrides, "n_samples": len(audio)}
+            header = {"op": OP_DECODE, "overrides": overrides, "n_samples": len(audio)}
             _send(sock, header, np.asarray(audio, dtype="<f4").tobytes())
             response = _recv_header(sock)
     except (OSError, ValueError, json.JSONDecodeError) as exc:

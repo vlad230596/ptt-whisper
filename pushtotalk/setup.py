@@ -128,7 +128,11 @@ def _step_model(repo: str, skip: bool) -> bool:
 
 def _step_icons(root: Path) -> None:
     _title("3. Tray icons")
-    if Path(cfg.ICON_IDLE).is_file() and Path(cfg.ICON_RECORDING).is_file():
+    # All three, or the step runs: a machine set up before the update badge existed has
+    # the first two and would otherwise be told "already generated" forever, and the tray
+    # would silently fall back to the unbadged microphone (tray.Tray._load_icon).
+    if all(Path(p).is_file()
+           for p in (cfg.ICON_IDLE, cfg.ICON_RECORDING, cfg.ICON_UPDATE)):
         _good("already generated")
         return
     script = root / "tools" / "make_icon.py"
@@ -139,7 +143,7 @@ def _step_icons(root: Path) -> None:
     # need numpy, and the package should not start importing out of tools/.
     result = subprocess.run([sys.executable, str(script)], cwd=str(root))
     if result.returncode == 0:
-        _good("generated assets/pushtotalk{,-rec}.ico")
+        _good("generated assets/pushtotalk{,-rec,-update}.ico")
     else:
         _note(f"icon generation exited {result.returncode}; the tray falls back to the "
               f"stock Windows icon")

@@ -7,10 +7,11 @@ being tested. Whatever was there before is saved and put back, including "nothin
 from __future__ import annotations
 
 import winreg
+from dataclasses import replace
 
 import pytest
 
-from pushtotalk import cli, config as cfg, service
+from pushtotalk import cli, config as cfg, service, settings, updater
 from pushtotalk.cli import build_parser
 
 
@@ -40,6 +41,8 @@ def _handler_name(argv: list[str]) -> str:
         (["setup"], "_setup"),
         (["setup", "--add-to-path", "--autostart"], "_setup"),
         (["doctor"], "_doctor"),
+        (["update"], "_update"),
+        (["update", "--check"], "_update"),
     ],
 )
 def test_commands_reach_their_handler(argv: list[str], handler: str) -> None:
@@ -407,3 +410,308 @@ def test_status_survives_a_process_that_will_not_be_opened(monkeypatch) -> None:
     report = service.status()
     assert "started:" not in report
     assert "running: yes" in report
+
+
+# ------------------------------------------------------------------ ptt update
+@pytest.fixture
+def update_env(tmp_path, monkeypatch):
+    """A scratch state file, settings file and update log, and no way out to the network
+    or to real git: `ptt update` writes the state file for real, and the suite must not
+    disturb what the running instance last learnt, fetch into the owner's `.git`, or burn
+    a rate limit shared with the whole IP."""
+    monkeypatch.setattr(cfg, "UPDATE_STATE_FILE", str(tmp_path / "update_state.json"))
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(cfg, "UPDATE_LOG_FILE", str(tmp_path / "update.log"))
+    monkeypatch.setattr(updater, "run_git",
+                        lambda *a, **kw: pytest.fail("ptt update ran real git"))
+    monkeypatch.setattr(updater, "latest_release",
+                        lambda *a, **kw: pytest.fail("ptt update opened a socket"))
+    return tmp_path
+
+
+@pytest.fixture
+def checkout(update_env, monkeypatch):
+    """The normal case: a git checkout, with `git_state` and `fetch` standing in for git.
+
+    Those two are `updater`'s only impure entry points on this path, so replacing exactly
+    them lets the real `check()` run -- dispatch, state file, comparison and all.
+    """
+    root = update_env / "checkout"
+    (root / ".git").mkdir(parents=True)
+    monkeypatch.setattr(updater, "PROJECT_ROOT", root)
+    state = updater.GitState(repo=True, branch="main", upstream="origin/main")
+    holder = {"state": state, "fetches": 0}
+
+    def fetch(root=None):
+        holder["fetches"] += 1
+        return True, ""
+
+    monkeypatch.setattr(updater, "fetch", fetch)
+    monkeypatch.setattr(updater, "git_state", lambda root=None: holder["state"])
+    return holder
+
+
+@pytest.fixture
+def release_install(update_env, monkeypatch):
+    """The other case: an unpacked release zip, no `.git`, so the API is the only source."""
+    root = update_env / "install"
+    root.mkdir()
+    monkeypatch.setattr(updater, "PROJECT_ROOT", root)
+    return root
+
+
+def _serve(monkeypatch, release):
+    monkeypatch.setattr(updater, "latest_release", lambda *a, **kw: release)
+
+
+def _behind(holder, count: int = 3):
+    holder["state"] = replace(holder["state"], behind=count, upstream_oid="1a2b3c4")
+
+
+def test_update_reaches_its_handler() -> None:
+    assert _handler_name(["update"]) == "_update"
+    assert _handler_name(["update", "--check"]) == "_update"
+    assert _handler_name(["update", "--apply"]) == "_update"
+
+
+def test_check_is_a_flag_and_apply_joined_it() -> None:
+    """`--check` was spelled out rather than left implicit precisely so that `--apply`
+    could be added beside it without `ptt update` ever having silently meant "install
+    it". It has been, and a bare `ptt update` still checks."""
+    assert build_parser().parse_args(["update"]).check is False
+    assert build_parser().parse_args(["update"]).apply is False
+    assert build_parser().parse_args(["update", "--check"]).check is True
+    assert build_parser().parse_args(["update", "--apply"]).apply is True
+    assert build_parser().parse_args(["update", "--apply", "--pause"]).pause is True
+
+
+# ------------------------------------------------------ the check, on a git checkout
+def test_a_check_on_a_checkout_counts_commits_and_asks_no_api(checkout, capsys) -> None:
+    _behind(checkout, 3)
+    assert cli.main(["update", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "PushToTalk" in out                                  # this build
+    assert "main tracking origin/main" in out
+    assert "3 behind, 0 ahead" in out
+    assert "verdict: available: 3 commits behind origin/main" in out
+    assert cfg.UPDATE_REPO in out
+    assert checkout["fetches"] == 1, "a check fetches; that is the network half"
+
+
+def test_a_check_prints_the_release_wording_only_with_no_dot_git(release_install,
+                                                                  monkeypatch,
+                                                                  capsys) -> None:
+    _serve(monkeypatch, updater.Release("v99.0.0", "https://example/v99",
+                                        "2026-09-01T10:00:00Z"))
+    assert cli.main(["update", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "latest release = v99.0.0" in out
+    assert "published 2026-09-01T10:00:00Z" in out
+    assert "commits =" not in out
+
+
+@pytest.mark.parametrize(("ahead", "behind", "expected"), [
+    (0, 0, "current"),
+    (0, 3, "available"),
+    (2, 0, "ahead"),
+    (2, 3, "diverged"),
+])
+def test_a_check_exits_zero_for_every_answer(checkout, ahead, behind,
+                                             expected) -> None:
+    """Nothing failed in any of them. A non-zero exit would make this unusable in the one
+    place a script would want it, and would report a development machine's own normal
+    state as an error."""
+    checkout["state"] = replace(checkout["state"], ahead=ahead, behind=behind)
+    assert cli.main(["update", "--check"]) == 0
+
+
+def test_a_check_exits_zero_when_the_remote_cannot_be_reached(checkout, monkeypatch,
+                                                               capsys) -> None:
+    """An offline machine, a VPN that is not up, a proxy eating the connection: reported
+    as a sentence, and the counts still come off the local repository."""
+    monkeypatch.setattr(updater, "fetch",
+                        lambda root=None: (False, "could not resolve host"))
+    assert cli.main(["update", "--check"]) == 0
+    assert "verdict: current" in capsys.readouterr().out
+
+
+def test_a_check_exits_zero_with_no_dot_git_and_no_releases(release_install, monkeypatch,
+                                                             capsys) -> None:
+    """The state this repository is in today for such an install: no releases at all, so
+    "unknown" is correct and is not a failure."""
+    _serve(monkeypatch, None)
+    assert cli.main(["update", "--check"]) == 0
+    out = capsys.readouterr().out
+    assert "none published" in out and "unknown" in out
+
+
+def test_a_check_reports_where_the_setting_came_from(checkout, capsys) -> None:
+    """Same rule as every other setting this project prints: the value *and* which file
+    it came from, so "why is it not checking" is one line rather than a guess between two
+    files."""
+    settings.set_update_override(update_check=False, update_check_hours=12)
+    cli.main(["update", "--check"])
+    out = capsys.readouterr().out
+    assert "update check = False (from settings.json)" in out
+    assert "every 12h (from settings.json)" in out
+
+
+def test_a_check_still_runs_when_the_setting_is_off(checkout, capsys) -> None:
+    """The setting governs the *background* watchdog. Typing the command is an explicit
+    request, and refusing it would be answering a question nobody asked."""
+    _behind(checkout, 2)
+    settings.set_update_override(update_check=False)
+    assert cli.main(["update", "--check"]) == 0
+    assert "2 commits behind" in capsys.readouterr().out
+
+
+def test_a_check_records_that_it_fetched(checkout) -> None:
+    """Only the timestamp: the counts are read out of `.git` every time instead, so there
+    is no second copy of them that could disagree with the repository."""
+    cli.main(["update", "--check"])
+    saved = updater.read_state()
+    assert saved.checked_at > 0
+    assert saved.tag == ""
+
+
+def test_a_bare_update_says_how_to_apply_it(checkout, capsys) -> None:
+    _behind(checkout, 3)
+    assert cli.main(["update"]) == 0
+    out = capsys.readouterr().out
+    assert "3 commits behind" in out
+    assert "ptt update --apply" in out
+
+
+def test_a_bare_update_with_nothing_to_pull_still_says_what_the_command_does(
+        checkout, capsys) -> None:
+    assert cli.main(["update"]) == 0
+    assert "ptt update --apply" in capsys.readouterr().out
+
+
+def test_a_bare_update_on_an_install_that_cannot_update_itself_says_so(
+        release_install, monkeypatch, capsys) -> None:
+    # The build has to be pinned to a *tagged* one here: this checkout has no tag
+    # reachable, so the comparison would answer "unknown" and there would be no news to
+    # be unable to act on.
+    class _Tagged:
+        def short(self):
+            return "v1.0.0"
+
+    monkeypatch.setattr(updater, "describe", lambda: _Tagged())
+    _serve(monkeypatch, updater.Release("v99.0.0"))
+    assert cli.main(["update"]) == 0
+    out = capsys.readouterr().out
+    assert "cannot update itself" in out
+    assert updater.releases_page() in out
+
+
+# ------------------------------------------------------------------ --apply
+@pytest.fixture
+def applying(update_env, monkeypatch):
+    """`updater.apply` replaced by a recorder. The real one stops the running instance and
+    changes the working tree, which no test may do -- its own behaviour is covered against
+    fakes in tests/test_updater.py, and what is tested here is the exit code, the printing
+    and the log."""
+    calls: list[dict] = []
+
+    def fake_apply(**kwargs):
+        calls.append(kwargs)
+        report = kwargs.get("report")
+        outcome = fake_apply.outcome
+        if report is not None:
+            for line in outcome.lines:
+                report(line)
+        return outcome
+
+    fake_apply.outcome = updater.Outcome(True, "updated and restarted",
+                                         lines=("pulling", "updated and restarted"))
+    monkeypatch.setattr(updater, "apply", fake_apply)
+    return fake_apply, calls
+
+
+def _no_sleep(monkeypatch) -> list[float]:
+    """`_linger` imports `time` inside itself, so the real module is the seam. Recording
+    the sleep rather than letting it happen keeps the suite six seconds shorter."""
+    import time as time_module
+
+    slept: list[float] = []
+    monkeypatch.setattr(time_module, "sleep", slept.append)
+    return slept
+
+
+def test_apply_exits_zero_and_prints_the_transcript(applying, capsys) -> None:
+    _fake, calls = applying
+    assert cli.main(["update", "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "updated and restarted" in out
+    assert len(calls) == 1
+
+
+def test_apply_exits_non_zero_when_it_refuses(applying, capsys) -> None:
+    """The opposite rule to `--check`, and the right one: a refusal is the answer to an
+    action somebody asked for, so a caller has to be able to tell."""
+    fake, _calls = applying
+    reason = "the working tree has uncommitted changes -- commit or stash them first"
+    fake.outcome = updater.Outcome(False, reason, (reason,),
+                                   lines=(f"cannot update: {reason}",))
+    assert cli.main(["update", "--apply"]) == 1
+    out = capsys.readouterr().out
+    assert "uncommitted changes" in out
+    assert "update failed" in out
+
+
+def test_apply_writes_everything_it_printed_to_the_update_log(applying,
+                                                               update_env) -> None:
+    """Per line rather than at the end, so a transcript survives a process that dies
+    inside `uv sync` -- and in its own file, because the app that owns pushtotalk.log's
+    rotating handler is still running when this starts."""
+    cli.main(["update", "--apply"])
+    written = (update_env / "update.log").read_text(encoding="utf-8")
+    assert "updated and restarted" in written
+    assert "PushToTalk" in written, "the build it ran as is the first line"
+
+
+def test_apply_does_not_pause_without_being_asked(applying, monkeypatch) -> None:
+    """The same command typed into an existing console must not stop to wait for Enter --
+    a flag, not a guess, the same reasoning as `run --hide-console`."""
+    monkeypatch.setattr("builtins.input",
+                        lambda *a: pytest.fail("it waited for Enter"))
+    slept = _no_sleep(monkeypatch)
+    fake, _calls = applying
+    fake.outcome = updater.Outcome(False, "no", ("no",), lines=("cannot update: no",))
+    assert cli.main(["update", "--apply"]) == 1
+    assert slept == []
+
+
+def test_a_failed_apply_with_pause_waits_to_be_read(applying, monkeypatch) -> None:
+    """A failure nobody saw is exactly what the console this spawns exists to prevent."""
+    waited = []
+    monkeypatch.setattr("builtins.input", lambda *a: waited.append(a))
+    fake, _calls = applying
+    fake.outcome = updater.Outcome(False, "no", ("no",), lines=("cannot update: no",))
+    assert cli.main(["update", "--apply", "--pause"]) == 1
+    assert waited
+
+
+def test_a_successful_apply_with_pause_lingers_and_closes(applying,
+                                                           monkeypatch) -> None:
+    slept = _no_sleep(monkeypatch)
+    monkeypatch.setattr("builtins.input",
+                        lambda *a: pytest.fail("success must not wait for Enter"))
+    assert cli.main(["update", "--apply", "--pause"]) == 0
+    assert slept == [cfg.UPDATE_CONSOLE_LINGER_SEC]
+
+
+def test_no_usable_stdin_sleeps_instead_of_raising(applying, monkeypatch) -> None:
+    """Spawned with stdin redirected somehow: a long sleep is still better than a window
+    that vanishes with the failure in it."""
+    slept = _no_sleep(monkeypatch)
+
+    def no_stdin(*args):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_stdin)
+    fake, _calls = applying
+    fake.outcome = updater.Outcome(False, "no", ("no",), lines=())
+    assert cli.main(["update", "--apply", "--pause"]) == 1
+    assert slept and slept[0] >= 60

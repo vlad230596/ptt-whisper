@@ -230,6 +230,23 @@ class _Ctx:
         return False
 
 
+class _PopupCtx:
+    """`with dpg.popup(row):` -- unlike `_Ctx` this one has to know when it ends, because
+    what is built inside it is a menu item and what is built after it is the next cell of
+    the row."""
+
+    def __init__(self, dpg, parent) -> None:
+        self._dpg, self._parent = dpg, parent
+
+    def __enter__(self):
+        self._dpg._popup_parent = self._parent
+        return f"popup_of_{self._parent}"
+
+    def __exit__(self, *exc) -> bool:
+        self._dpg._popup_parent = None
+        return False
+
+
 class _FakeDpg:
     """Just enough of the dearpygui surface for the review window's callbacks to run
     without a real context -- same pattern as test_micui.py's _FakeDpg."""
@@ -237,10 +254,20 @@ class _FakeDpg:
     # Referenced as `dpg.mvTable_SizingStretchProp` by `_populate_table` -- a real
     # dearpygui module attribute, not a tag, so it needs no `_record`/`values` bookkeeping.
     mvTable_SizingStretchProp = "mvTable_SizingStretchProp"
+    # `_build_run_menu` passes this to dpg.popup; 1 is what dearpygui 2.3.1 defines it as.
+    mvMouseButton_Right = 1
 
     def __init__(self, values: dict[str, object] | None = None) -> None:
         self.values: dict[str, object] = dict(values or {})
         self.selectables: list[dict] = []
+        # Keyed by the item the popup hangs off rather than appended to a list: the real
+        # `delete_item` takes a whole row's menu with it, and this fake's `delete_item`
+        # is deliberately indiscriminate (it clears every list), so a per-parent dict is
+        # what makes a rebuild replace a menu instead of doubling it.
+        self.deleted: list = []
+        self.menus: dict[str, list[dict]] = {}
+        self.popup_kwargs: dict[str, dict] = {}
+        self._popup_parent: str | None = None
         self.texts: list[str] = []
         self.groups: list[str] = []
         self.themed: list[str] = []
@@ -258,22 +285,71 @@ class _FakeDpg:
         return self.values.get(tag)
 
     def delete_item(self, tag, children_only=False) -> None:
+        self.deleted.append(tag)
+        if not children_only:
+            # Deleting the item itself, not its contents: it stops existing. The
+            # children_only calls deliberately leave `values` alone, which is what lets
+            # the cell tags a repopulate rebuilds keep answering does_item_exist.
+            self.values.pop(tag, None)
+            return
         self.selectables = []
         self.texts = []
         self.groups = []
 
     def add_selectable(self, *, label, tag=None, callback=None, user_data=None,
                        parent=None, **kwargs):
-        self.selectables.append({"tag": tag, "label": label, "user_data": user_data})
+        if self._popup_parent is not None:
+            # Inside a `with dpg.popup(...)` block: this is a menu item, not a row.
+            items = self.menus[self._popup_parent]
+            items.append({"label": label, "callback": callback,
+                          "user_data": user_data})
+            return f"item_{len(items)}"
+        self.selectables.append({"tag": tag, "label": label, "user_data": user_data,
+                                 "callback": callback})
         if tag is not None:
             self.values[tag] = kwargs.get("default_value", False)
         return tag or f"sel_{len(self.selectables)}"
+
+    def menu(self, popup_parent: str) -> list[dict]:
+        """Every item on the popup hanging off `popup_parent`, in the order it was
+        built -- what a right-click on that row would show."""
+        return self.menus.get(popup_parent, [])
+
+    def click_menu_item(self, popup_parent: str, label: str) -> None:
+        """Fire one menu item the way Dear PyGui would: its own callback, its own
+        `user_data`. The point is that the test does not get to choose either."""
+        for item in self.menu(popup_parent):
+            if item["label"] == label:
+                item["callback"](None, None, item["user_data"])
+                return
+        raise AssertionError(f"no {label!r} on the menu for {popup_parent}")
 
     def table(self, *a, **kw):
         return _Ctx()
 
     def table_row(self, *a, **kw):
         return _Ctx()
+
+    # The decode rows' right-click menu. Its items are recorded separately from the
+    # rows' own selectables, keyed by the row the popup hangs off, so a test can ask
+    # "what is on row 2's menu" and fire an item the way Dear PyGui would.
+    def popup(self, parent, **kw):
+        self.popup_kwargs[parent] = kw
+        self.menus[parent] = []
+        # The real dpg.popup creates two items that are not children of `parent` -- a
+        # top-level window and an item-handler registry bound to the row -- and
+        # `_populate_runs` has to delete both itself. Both are given a presence here so
+        # `does_item_exist` answers True and `_delete_run_menus` is actually exercised.
+        self.values[f"popup_of_{parent}"] = None
+        self.values[f"handlers_of_{parent}"] = None
+        return _PopupCtx(self, parent)
+
+    def get_item_info(self, tag) -> dict:
+        return {"handlers": f"handlers_of_{tag}"
+                if f"handlers_of_{tag}" in self.values else None}
+
+    def add_separator(self, **kwargs):
+        return "separator"
 
     def add_table_column(self, *a, **kw):
         return "col"
@@ -816,6 +892,349 @@ def test_populate_runs_still_shows_other_varying_settings(review) -> None:
     assert "speech_pad_ms=600" in joined
 
 
+# ---------------------------------------------- the reference, and the row's right-click
+def test_is_reference_matches_exactly_after_a_strip() -> None:
+    assert review_module.is_reference({"text": "the good one"}, "the good one") is True
+    assert review_module.is_reference({"text": " the good one\n"}, "the good one") is True
+    assert review_module.is_reference({"text": "the good one"}, "the good ones") is False
+
+
+def test_is_reference_says_no_when_either_side_is_missing() -> None:
+    """A decode with no text and a recording with no reference are both "nothing to
+    match", not a match -- and `correction` is absent on every unreviewed recording."""
+    assert review_module.is_reference({"text": "x"}, None) is False
+    assert review_module.is_reference({}, "x") is False
+    assert review_module.is_reference({"text": None}, None) is False
+
+
+def test_reference_text_marks_only_the_matching_decode() -> None:
+    assert review_module.reference_text({"text": "kept"}, "kept") == "ref"
+    assert review_module.reference_text({"text": "not kept"}, "kept") == "—"
+
+
+def test_reference_text_marks_every_decode_that_matches() -> None:
+    """Two Runs that produced the same string are both marked: the record stores the
+    reference as text, not as a pointer to the decode it came from, so which one was
+    kept is genuinely not on file. See `is_reference`'s docstring."""
+    decodes = [{"text": "same"}, {"text": "same"}, {"text": "other"}]
+    assert [review_module.reference_text(d, "same") for d in decodes] == [
+        "ref", "ref", "—"]
+
+
+@pytest.mark.parametrize(
+    ("buffer", "reference", "expected"),
+    [
+        ("anything", None, "no reference saved for this recording yet"),
+        ("kept", "kept", "my text is the saved reference"),
+        ("kept\n", "kept", "my text is the saved reference"),
+        ("edited", "kept", "my text differs from the saved reference (unsaved)"),
+    ],
+)
+def test_reference_status(buffer, reference, expected) -> None:
+    assert review_module.reference_status(buffer, reference) == expected
+
+
+def _three_decodes(dataset_dir, stem="ptt_20260819_120000_1"):
+    from pushtotalk import archive
+
+    _record_with(
+        dataset_dir, stem,
+        archive.make_decode("what was pasted", source="live"),
+        archive.make_decode("a middling try", source="review",
+                            settings={"speech_pad_ms": 500}),
+        archive.make_decode("the good one", source="review",
+                            settings={"speech_pad_ms": 600}),
+    )
+
+
+@pytest.fixture
+def with_decodes(review, dataset_dir):
+    """A selected recording with a live decode and two review attempts."""
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+    return review
+
+
+def test_every_decode_row_gets_a_right_click_menu(with_decodes) -> None:
+    review = with_decodes
+    assert sorted(review._dpg.menus) == [review._run_row_tag(i) for i in range(3)]
+    # Right button, explicitly -- a popup that opened on a left click would swallow the
+    # row click instead of offering a menu.
+    assert all(kw["mousebutton"] == _FakeDpg.mvMouseButton_Right
+               for kw in review._dpg.popup_kwargs.values())
+
+
+def test_rebuilding_the_runs_table_deletes_the_previous_menus(with_decodes) -> None:
+    """`dpg.popup` creates a top-level window plus an item-handler registry bound to the
+    row, and neither is a child of the row -- so `delete_item(_RUNS_HOST,
+    children_only=True)` leaves both standing. Measured on a real dearpygui 2.3.1
+    context: three repopulates of a three-row table went 3 -> 9 popup windows and 3 -> 9
+    handler registries. This table is rebuilt on every selection.
+    """
+    review = with_decodes
+    stale = list(review._run_menus)
+    assert len(stale) == 3 and all(all(part for part in pair) for pair in stale)
+    review._populate_runs()
+    for popup, handlers in stale:
+        assert popup in review._dpg.deleted
+        assert handlers in review._dpg.deleted
+    assert len(review._run_menus) == 3  # the new ones, not the old ones plus three
+
+
+def test_the_menu_offers_the_two_reference_actions_first(with_decodes) -> None:
+    labels = [item["label"]
+              for item in with_decodes._dpg.menu(with_decodes._run_row_tag(2))]
+    assert labels[:2] == ["Make this the reference",
+                          "Convert to reference and edit"]
+    assert "Copy text" in labels
+    assert "Show in the left pane" in labels
+    assert "Show in the right pane" in labels
+
+
+def test_making_a_decode_the_reference_writes_the_correction(with_decodes,
+                                                             dataset_dir) -> None:
+    from pushtotalk import archive
+
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
+    assert record["correction"] == "the good one"
+    entry = archive.entry_for(dataset_dir, "ptt_20260819_120000_1")
+    assert archive.verdict(entry) == "corrected"
+
+
+def test_making_the_live_transcript_the_reference_reads_as_confirmed(with_decodes,
+                                                                    dataset_dir) -> None:
+    """`archive.verdict`'s three states have to keep meaning what they mean: the decode
+    that *is* the transcript goes through confirm_correct, so the recording reads
+    "confirmed" rather than "corrected"."""
+    from pushtotalk import archive
+
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the reference")
+    entry = archive.entry_for(dataset_dir, "ptt_20260819_120000_1")
+    assert archive.verdict(entry) == "confirmed"
+
+
+def test_making_a_decode_the_reference_goes_through_the_two_archive_functions(
+    with_decodes, monkeypatch,
+) -> None:
+    """Nothing may reach `correction` except `write_correction`/`confirm_correct` -- they
+    are the one write path both front ends share."""
+    calls = []
+    monkeypatch.setattr(review_module.archive, "write_correction",
+                        lambda entry, text: calls.append(("write", text)) or Path("x.json"))
+    monkeypatch.setattr(review_module.archive, "confirm_correct",
+                        lambda entry: calls.append(("confirm",)) or Path("x.json"))
+    monkeypatch.setattr(review_module.archive, "set_correction",
+                        lambda *a, **k: pytest.fail("set_correction called directly"))
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the reference")
+    assert calls == [("write", "the good one"), ("confirm",)]
+
+
+def test_making_a_decode_the_reference_marks_that_row_and_clears_the_previous_one(
+    with_decodes,
+) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    assert review._dpg.values[review._run_ref_cell_tag(2)] == "ref"
+    assert review._dpg.values[review._run_ref_cell_tag(1)] == "—"
+    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the reference")
+    assert review._dpg.values[review._run_ref_cell_tag(1)] == "ref"
+    assert review._dpg.values[review._run_ref_cell_tag(2)] == "—"
+
+
+def test_making_a_decode_the_reference_repaints_the_verdict_not_the_whole_table(
+    with_decodes,
+) -> None:
+    """The precedent is `_rating_cell_tag`: repopulating the recordings table would reset
+    the selection and whatever is in "My text"."""
+    review = with_decodes
+    review._populate_table()
+    # Neither table may be rebuilt, and _reload_keeping_selection must not be reached --
+    # it goes back through _select, which resets "My text".
+    for name in ("_populate_table", "_populate_runs", "_reload_keeping_selection"):
+        setattr(review, name,
+                lambda *a, _n=name, **k: pytest.fail(f"{_n} was called"))
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    assert review._dpg.values[review._verdict_cell_tag(0)] == "corrected"
+    assert "corrected" in review._dpg.values[review_module._SELECTED_LABEL]
+
+
+def test_making_a_decode_the_reference_refreshes_the_cached_entry(with_decodes) -> None:
+    """`archive.Entry` carries the record it was built from, so without a re-read
+    `entry_correction` would keep answering with the pre-write value -- and the pane
+    pointed at `Reference (saved)` would show the old text."""
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    assert review._reference == "the good one"
+    assert review_module.archive.entry_correction(review._selected) == "the good one"
+    assert review._pane_text(review_module.REFERENCE) == "the good one"
+    # And the row in _visible was repointed too, or the next repopulate paints a stale
+    # verdict.
+    assert review_module.archive.verdict(review._visible[0][0]) == "corrected"
+
+
+def test_making_a_decode_the_reference_leaves_my_text_on_it(with_decodes) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    assert review._my_text == "the good one"
+    assert review._dpg.values[review_module._REF_LABEL] == (
+        "my text is the saved reference")
+
+
+def test_making_an_empty_decode_the_reference_is_refused(review, dataset_dir) -> None:
+    from pushtotalk import archive
+
+    _record_with(dataset_dir, "ptt_20260819_120000_1",
+                 archive.make_decode("what was pasted", source="live"),
+                 archive.make_decode("", source="review"))
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the reference")
+    assert "empty" in review._dpg.values[review_module._STATUS]
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1").get(
+        "correction") is None
+
+
+def test_a_failed_reference_write_is_reported_not_raised(with_decodes,
+                                                         monkeypatch) -> None:
+    def boom(entry, text):
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(review_module.archive, "write_correction", boom)
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    assert "could not save the reference" in review._dpg.values[review_module._STATUS]
+
+
+def test_convert_to_reference_and_edit_does_not_save(with_decodes, dataset_dir) -> None:
+    """The owner's own wording -- "там я уже редактирую" -- so this fills the buffer and
+    stops. Writing first would record a verdict nobody has reached yet."""
+    from pushtotalk import archive
+
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2),
+                                "Convert to reference and edit")
+    assert review._my_text == "the good one"
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1").get(
+        "correction") is None
+    assert review._dpg.values[review._run_ref_cell_tag(2)] == "—"
+
+
+def test_convert_to_reference_and_edit_says_it_has_not_saved(with_decodes) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2),
+                                "Convert to reference and edit")
+    status = review._dpg.values[review_module._STATUS]
+    assert "not saved yet" in status
+    assert review._dpg.values[review_module._REF_LABEL] == (
+        "no reference saved for this recording yet")
+
+
+def test_convert_then_save_writes_what_was_edited(with_decodes, dataset_dir) -> None:
+    from pushtotalk import archive
+
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2),
+                                "Convert to reference and edit")
+    review._set_my_text("the good one, fixed")
+    review._on_save_reference_clicked()
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
+        "the good one, fixed")
+
+
+def test_copy_text_from_the_menu_copies_that_decode(with_decodes) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(1), "Copy text")
+    assert review._dpg.clipboard == "a middling try"
+
+
+def test_show_in_a_pane_from_the_menu_points_that_pane_and_the_combo(
+    with_decodes,
+) -> None:
+    """One piece of state, two ways of typing it: the menu sets the same pane label the
+    combo holds, and syncs the combo to it."""
+    review = with_decodes
+    label = review_module.decode_label(1, review._decodes[1])
+    review._dpg.click_menu_item(review._run_row_tag(1), "Show in the left pane")
+    assert review._left == label
+    assert review._dpg.values[review_module._L_SOURCE] == label
+    review._dpg.click_menu_item(review._run_row_tag(2), "Show in the right pane")
+    assert review._right == review_module.decode_label(2, review._decodes[2])
+
+
+def test_a_left_click_on_a_decode_row_selects_nothing(with_decodes) -> None:
+    """The row is a selectable only because a dpg.popup needs a clickable item. The pane
+    combos stay the one selector (CLAUDE.md's repair-bench decision), so the click clears
+    its own highlight and says where the actions are."""
+    review = with_decodes
+    before = (review._left, review._right)
+    review._on_run_row_clicked(user_data=1)
+    assert (review._left, review._right) == before
+    assert review._dpg.values[review._run_row_tag(1)] is False
+    assert "right-click" in review._dpg.values[review_module._STATUS]
+
+
+def test_a_menu_item_whose_row_is_gone_is_reported_not_indexed(with_decodes) -> None:
+    review = with_decodes
+    review._decodes = review._decodes[:1]
+    review._on_make_reference_clicked(user_data=2)
+    assert "no longer on screen" in review._dpg.values[review_module._STATUS]
+
+
+def test_the_ref_column_marks_the_saved_reference_on_a_fresh_selection(
+    review, dataset_dir,
+) -> None:
+    from pushtotalk import archive
+
+    _three_decodes(dataset_dir)
+    archive.set_correction(dataset_dir, "ptt_20260819_120000_1", "the good one")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+    assert review._dpg.values[review._run_ref_cell_tag(2)] == "ref"
+    assert review._dpg.values[review._run_ref_cell_tag(0)] == "—"
+
+
+# ------------------------------------------------------- the indicator and the way back
+def test_typing_in_my_text_flips_the_indicator_to_unsaved(with_decodes) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    review._on_my_text_changed(app_data="the good one plus a word", user_data="left")
+    assert review._dpg.values[review_module._REF_LABEL] == (
+        "my text differs from the saved reference (unsaved)")
+
+
+def test_revert_puts_the_saved_reference_back(with_decodes) -> None:
+    review = with_decodes
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    review._set_my_text("something else entirely")
+    review._on_revert_reference_clicked()
+    assert review._my_text == "the good one"
+    assert review._dpg.values[review_module._REF_LABEL] == (
+        "my text is the saved reference")
+
+
+def test_revert_with_nothing_saved_says_so_and_keeps_the_buffer(with_decodes) -> None:
+    review = with_decodes
+    review._set_my_text("half typed")
+    review._on_revert_reference_clicked()
+    assert review._my_text == "half typed"
+    assert "nothing to revert to" in review._dpg.values[review_module._STATUS]
+
+
+def test_revert_with_nothing_selected_says_so(review) -> None:
+    review._dpg = _FakeDpg()
+    review._on_revert_reference_clicked()
+    assert "nothing selected" in review._dpg.values[review_module._STATUS]
+
+
 # ------------------------------------------------------------------ Run
 class _FakeEngine:
     """Enough of asr.Engine for `_on_run_clicked`: it reports what it was given and
@@ -1252,8 +1671,8 @@ def test_hide_and_show_commands_dispatch(review) -> None:
     acted = []
     review._show = lambda: acted.append("show")
     review._hide = lambda: acted.append("hide")
-    review._commands.put("hide")
-    review._commands.put("show")
+    review._commands.put(("hide", {}))
+    review._commands.put(("show", {}))
 
     review._drain_commands()
 
@@ -1265,7 +1684,7 @@ def test_toggle_hides_a_window_that_is_in_front(review) -> None:
     review._show = lambda: acted.append("show")
     review._hide = lambda: acted.append("hide")
     review._is_in_front = lambda: True
-    review._commands.put("toggle")
+    review._commands.put(("toggle", {}))
 
     review._drain_commands()
 
@@ -1279,7 +1698,7 @@ def test_toggle_shows_a_window_that_is_behind_something_else(review) -> None:
     review._show = lambda: acted.append("show")
     review._hide = lambda: acted.append("hide")
     review._is_in_front = lambda: False
-    review._commands.put("toggle")
+    review._commands.put(("toggle", {}))
 
     review._drain_commands()
 
@@ -1290,7 +1709,7 @@ def test_an_unknown_command_is_ignored_rather_than_raised(review) -> None:
     acted = []
     review._show = lambda: acted.append("show")
     review._hide = lambda: acted.append("hide")
-    review._commands.put("self-destruct")
+    review._commands.put(("self-destruct", {}))
 
     review._drain_commands()  # must not raise
 
@@ -1428,7 +1847,7 @@ def test_the_hide_button_queues_a_hide(review) -> None:
     """The Hide button, Escape and WM_CLOSE all run inside Dear PyGui's own frame, so
     they queue rather than act."""
     review._on_hide_clicked()
-    assert review._commands.get_nowait() == "hide"
+    assert review._commands.get_nowait() == ("hide", {})
 
 
 # ------------------------------------------------- the close hook, and Cyrillic input
@@ -1471,7 +1890,7 @@ def test_the_close_hook_queues_a_hide_and_chains_everything_else(monkeypatch) ->
     proc = stub._wndproc
 
     assert proc(4242, review_module.W.WM_CLOSE, 0, 0) == 0
-    assert stub._commands.get_nowait() == "hide"
+    assert stub._commands.get_nowait() == ("hide", {})
     assert chained == [], "WM_CLOSE was passed on -- the window would have closed"
 
     assert proc(4242, review_module.W.WM_PAINT, 1, 2) == 7
@@ -1548,3 +1967,329 @@ def test_the_rating_buttons_offer_exactly_the_valid_tokens() -> None:
     from pushtotalk import archive
     assert [token for token, _label in review_module.RATING_BUTTONS] == \
         list(archive.VALID_RATINGS)
+
+
+# ------------------------------------------------------------------ Apply -> window
+# The closing half of F2's repair loop: the app arms a target (it re-selected and verified
+# what it pasted), tells this window about it on the show command, and each pane's Apply
+# pastes *that pane's* text back over it. Nothing here needs a window: the decisions are
+# pure functions and the wire is stubbed.
+def _armed(hwnd: int = 4242, title: str = "Untitled - Notepad", chars: int = 12,
+           stem: str | None = "ptt_1") -> dict:
+    return {"armed": True, "target_hwnd": hwnd, "target_title": title, "chars": chars,
+            "stem": stem}
+
+
+def _alive(monkeypatch, alive: bool = True) -> None:
+    monkeypatch.setattr(review_module.W, "IsWindow", lambda hwnd: alive)
+
+
+# ---- reading the payload
+def test_a_payload_with_no_armed_key_says_nothing_about_a_target() -> None:
+    """The tray's own Show, and any app build from before this existed. Whatever this
+    window knew is still true, so it must not be cleared."""
+    assert review_module.apply_target_from_payload({"command": "show"}) is None
+
+
+def test_an_explicitly_unarmed_payload_carries_its_reason() -> None:
+    target, reason = review_module.apply_target_from_payload(
+        {"armed": False, "reason": "focus has moved since the paste"})
+    assert target is None
+    assert reason == "focus has moved since the paste"
+
+
+def test_an_armed_payload_becomes_a_target() -> None:
+    target, reason = review_module.apply_target_from_payload(_armed())
+    assert reason == ""
+    assert target == review_module.ApplyTarget(hwnd=4242, title="Untitled - Notepad",
+                                               chars=12, stem="ptt_1")
+
+
+def test_an_armed_payload_with_no_window_is_not_a_target() -> None:
+    target, reason = review_module.apply_target_from_payload(_armed(hwnd=0))
+    assert target is None and reason
+
+
+def test_a_malformed_payload_is_read_as_unarmed_rather_than_raising() -> None:
+    """It arrives on the render thread; an exception there takes the window down."""
+    target, reason = review_module.apply_target_from_payload(
+        {"armed": True, "target_hwnd": "not a handle"})
+    assert target is None and reason
+
+
+# ---- the enabled/disabled decision
+def test_apply_is_blocked_with_nothing_armed() -> None:
+    reason = review_module.apply_blocked_reason(None, "text", target_alive=False)
+    assert reason is not None and "F2" in reason
+
+
+def test_apply_is_blocked_once_the_target_window_has_gone() -> None:
+    target = review_module.ApplyTarget(4242, "Code", 12, "ptt_1")
+    reason = review_module.apply_blocked_reason(target, "text", target_alive=False)
+    assert reason is not None and "gone" in reason
+
+
+def test_apply_is_blocked_for_an_empty_pane() -> None:
+    target = review_module.ApplyTarget(4242, "Code", 12, "ptt_1")
+    assert review_module.apply_blocked_reason(target, "   ", target_alive=True)
+
+
+def test_apply_is_allowed_with_a_live_target_and_some_text() -> None:
+    target = review_module.ApplyTarget(4242, "Code", 12, "ptt_1")
+    assert review_module.apply_blocked_reason(target, "текст",
+                                              target_alive=True) is None
+
+
+def test_the_hint_names_the_window_the_size_and_the_recording() -> None:
+    """Apply overwrites text in somebody else's document; which document is not a
+    detail."""
+    target = review_module.ApplyTarget(4242, "notes.md - Code", 147, "ptt_7")
+    hint = review_module.apply_hint(target, target_alive=True)
+    assert "notes.md - Code" in hint and "147" in hint and "ptt_7" in hint
+
+
+def test_the_hint_says_why_when_nothing_is_armed() -> None:
+    hint = review_module.apply_hint(None, target_alive=False,
+                                    reason="focus has moved since the paste")
+    assert "F2" in hint and "focus has moved" in hint
+
+
+def test_the_hint_reports_a_target_that_has_gone_away() -> None:
+    target = review_module.ApplyTarget(4242, "Code", 12, None)
+    assert "gone" in review_module.apply_hint(target, target_alive=False)
+
+
+# ---- absorbing it, and the refresh
+def _built_dpg(**values):
+    """A fake dpg that already "has" the widgets `_refresh_apply` needs to exist."""
+    base = {review_module._APPLY_HINT: "", review_module._L_APPLY: "",
+            review_module._R_APPLY: ""}
+    base.update(values)
+    return _FakeDpg(base)
+
+
+def test_absorbing_an_armed_payload_enables_both_buttons(review, monkeypatch) -> None:
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._my_text = "какой-то текст"
+    review._left = review._right = review_module.MY_TEXT
+
+    review._absorb_payload(_armed())
+
+    assert review._apply_target.hwnd == 4242
+    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is True
+    assert review._dpg.configured[review_module._R_APPLY]["enabled"] is True
+    assert "Untitled - Notepad" in review._dpg.values[review_module._APPLY_HINT]
+
+
+def test_absorbing_an_unarmed_payload_disables_them_and_says_why(
+        review, monkeypatch) -> None:
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._apply_target = review_module.ApplyTarget(4242, "Code", 5, None)
+
+    review._absorb_payload({"armed": False, "reason": "focus has moved"})
+
+    assert review._apply_target is None
+    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is False
+    assert "focus has moved" in review._dpg.values[review_module._APPLY_HINT]
+
+
+def test_a_payload_that_says_nothing_leaves_the_target_alone(review, monkeypatch) -> None:
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._apply_target = review_module.ApplyTarget(4242, "Code", 5, None)
+
+    review._absorb_payload({"command": "show"})
+
+    assert review._apply_target is not None
+
+
+def test_an_empty_pane_disables_only_that_side(review, monkeypatch) -> None:
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._apply_target = review_module.ApplyTarget(4242, "Code", 5, None)
+    review._left = review_module.MY_TEXT
+    review._my_text = ""                       # the editable pane is empty
+    review._right = review_module.REFERENCE
+    review._selected = None                    # so REFERENCE is empty too
+
+    review._refresh_apply()
+    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is False
+
+    review._my_text = "теперь есть текст"
+    review._refresh_apply()
+    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is True
+    assert review._dpg.configured[review_module._R_APPLY]["enabled"] is False
+
+
+def test_refreshing_before_the_window_is_built_does_nothing(review) -> None:
+    review._dpg = _FakeDpg()  # no widgets exist yet
+    review._refresh_apply()   # must not raise
+    assert review._dpg.values == {}
+
+
+def test_a_show_command_carries_the_armed_target_through_the_queue(
+        review, monkeypatch) -> None:
+    """`_on_command` runs on the socket thread and may only queue -- the payload has to
+    travel with the command rather than be read there."""
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._show = lambda: None
+
+    assert review._on_command("show", {"command": "show", **_armed()}) == {"ok": True}
+    assert review._apply_target is None, "nothing may happen on the socket thread"
+
+    review._drain_commands()
+
+    assert review._apply_target is not None and review._apply_target.hwnd == 4242
+
+
+def test_a_toggle_that_hides_ignores_the_payload(review, monkeypatch) -> None:
+    """This window being in front is *why* the app could not arm anything (its
+    keystrokes would have landed in "My text"), so the "not armed" that comes with a
+    hide says nothing about the target."""
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._hide = lambda: None
+    review._show = lambda: None
+    review._is_in_front = lambda: True
+    review._apply_target = review_module.ApplyTarget(4242, "Code", 5, None)
+
+    review._commands.put(("toggle", {"armed": False, "reason": "focus has moved"}))
+    review._drain_commands()
+
+    assert review._apply_target is not None
+
+
+def test_a_toggle_that_shows_absorbs_the_payload(review, monkeypatch) -> None:
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._hide = lambda: None
+    review._show = lambda: None
+    review._is_in_front = lambda: False
+
+    review._commands.put(("toggle", _armed(hwnd=99)))
+    review._drain_commands()
+
+    assert review._apply_target.hwnd == 99
+
+
+# ---- the click
+def _apply_ready(review, monkeypatch, *, text: str = "исправленный текст"):
+    _alive(monkeypatch)
+    review._dpg = _built_dpg()
+    review._apply_target = review_module.ApplyTarget(4242, "Code", 12, "ptt_1")
+    review._left = review_module.MY_TEXT
+    review._my_text = text
+    sent = []
+    monkeypatch.setattr(review_module.reviewipc, "send_apply",
+                        lambda t, **kw: sent.append((t, kw)) or {"ok": True, "chars": len(t),
+                                                                 "target_title": "Code"})
+    return sent
+
+
+def test_apply_sends_that_panes_text_to_the_running_instance(review, monkeypatch) -> None:
+    sent = _apply_ready(review, monkeypatch)
+
+    review._on_apply_clicked(user_data="left")
+
+    assert len(sent) == 1
+    text, kwargs = sent[0]
+    assert text == "исправленный текст"
+    assert kwargs["port"] == cfg.REVIEW_IPC_PORT
+    assert "applied" in review._dpg.values[review_module._STATUS]
+
+
+def test_apply_sends_the_right_panes_text_when_the_right_button_is_pressed(
+        review, monkeypatch) -> None:
+    """One button per pane, deliberately: the two panes are usually a reference and an
+    attempt, so which one is being applied is the whole question."""
+    sent = _apply_ready(review, monkeypatch)
+    review._right = review_module.REFERENCE
+    review._selected = None
+    review._pane_text = lambda label: ("правая панель"
+                                       if label == review_module.REFERENCE
+                                       else review._my_text)
+
+    review._on_apply_clicked(user_data="right")
+
+    assert sent[0][0] == "правая панель"
+
+
+def test_apply_does_nothing_when_it_is_blocked(review, monkeypatch) -> None:
+    sent = _apply_ready(review, monkeypatch)
+    review._apply_target = None
+
+    review._on_apply_clicked(user_data="left")
+
+    assert sent == []
+    assert "cannot apply" in review._dpg.values[review_module._STATUS]
+
+
+def test_apply_is_refused_while_a_decode_is_running(review, monkeypatch) -> None:
+    """Both want the app's worker thread, and the render thread is the one that waits."""
+    sent = _apply_ready(review, monkeypatch)
+    review._run = SimpleNamespace(done=False)
+
+    review._on_apply_clicked(user_data="left")
+
+    assert sent == []
+    assert "decode is running" in review._dpg.values[review_module._STATUS]
+
+
+def test_nothing_listening_disarms_and_says_pushtotalk_is_not_running(
+        review, monkeypatch) -> None:
+    """Standalone `ptt review` keeps working exactly as it did -- this is an addition,
+    never a dependency."""
+    _apply_ready(review, monkeypatch)
+    monkeypatch.setattr(review_module.reviewipc, "send_apply", lambda t, **kw: None)
+
+    review._on_apply_clicked(user_data="left")
+
+    assert review._apply_target is None
+    assert "not running" in review._dpg.values[review_module._STATUS]
+
+
+def test_a_refusal_is_reported_and_leaves_the_target_armed(review, monkeypatch) -> None:
+    """Most refusals are momentary ("a dictation is in progress"), and the app is the
+    authority on the ones that are not -- it will refuse again rather than paste
+    anywhere wrong."""
+    _apply_ready(review, monkeypatch)
+    monkeypatch.setattr(review_module.reviewipc, "send_apply",
+                        lambda t, **kw: {"ok": False,
+                                         "error": "a dictation is in progress"})
+
+    review._on_apply_clicked(user_data="left")
+
+    assert review._apply_target is not None
+    assert "a dictation is in progress" in review._dpg.values[review_module._STATUS]
+
+
+def test_a_successful_apply_re_arms_from_the_response(review, monkeypatch) -> None:
+    """So a second round of Apply works without another F2: the app re-armed itself on
+    what it just pasted and says so in the answer."""
+    _apply_ready(review, monkeypatch)
+    monkeypatch.setattr(
+        review_module.reviewipc, "send_apply",
+        lambda t, **kw: {"ok": True, "chars": len(t), "target_title": "Code",
+                         "target": _armed(chars=len(t), stem="ptt_1")})
+
+    review._on_apply_clicked(user_data="left")
+
+    assert review._apply_target is not None
+    assert review._apply_target.chars == len("исправленный текст")
+
+
+def test_apply_never_writes_a_correction(review, monkeypatch) -> None:
+    """"Save as Reference" and "Mark correct as-is" stay the only two ways a verdict is
+    recorded."""
+    _apply_ready(review, monkeypatch)
+
+    def fail(*a, **kw):
+        raise AssertionError("Apply must not record a verdict")
+
+    monkeypatch.setattr(review_module.archive, "write_correction", fail)
+    monkeypatch.setattr(review_module.archive, "confirm_correct", fail)
+
+    review._on_apply_clicked(user_data="left")

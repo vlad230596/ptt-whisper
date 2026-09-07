@@ -292,6 +292,20 @@ pressing it twice unchanged records a second attempt, which is the cheapest poss
 to "was that the setting or the GPU?". See CLAUDE.md's "The review window is a repair
 bench" for the reasoning.
 
+**Update, 2026-09-07 — making a reference is now one click, because most references are
+not typed.** The owner's reframing (*"зачастую это просто сделано на других параметрах"*):
+the text that belongs in `correction` is usually one of the decodes already on file, not a
+hand-edited transcript. Right-clicking a decode row in the review window offers **Make this
+the reference** (one click) and **Convert to reference and edit** (loads it into the
+editable box and saves nothing), the runs table gained a **Ref** column marking whichever
+decode's text is what is saved, and the editable box gained a three-state indicator plus
+**Revert to saved**. Nothing changed about the scheme below: `write_correction` and
+`confirm_correct` are still the only two ways a verdict is recorded, and the branch between
+them is what keeps "confirmed" and "corrected" meaning what they mean. This matters to
+*this* item specifically because the confirmed-correct corpus the regression run needs only
+grows as fast as recording a verdict is cheap. See CLAUDE.md's "The reference is usually a
+decode, not a typed correction".
+
 **What is still open is the automated regression run** described under "The regression run"
 further down: a CER sweep across every recorded correction, run as a deliberate check
 before and after a change to `HOTWORDS`, the prompt, VAD or the model, rather than
@@ -328,6 +342,16 @@ ptt fix           # open the last dictation's .txt in the editor; saving writes 
 ptt fix <stamp>   # a specific one
 ptt fix --ok      # mark the last one correct as it stands (copies .txt to .fixed.txt)
 ```
+
+**Update, 2026-09-07 — F2 now closes the other half of the loop, the one this item does
+not ask for but the owner does:** it re-selects the text it pasted (verifying it character
+for character) and the review window's per-pane `Apply -> window` button pastes a repaired
+version back over it, in the document the dictation went into. That changes nothing about
+the verdict scheme below: Apply writes no correction, and `write_correction`/
+`confirm_correct` are still the only two ways one is recorded. It does make the
+"corrections in the archive" habit cheaper to keep, since fixing the document and saving
+the reference are now two clicks in the same window instead of a fix in one place and a
+retype in another. See CLAUDE.md's "F2 arms the last paste".
 
 `--ok` is the one that would be used dozens of times a day, and it is what makes the
 confirmed-correct corpus grow at all — **done as of 2026-08-20**, not as a hotkey on `--ok`
@@ -1955,10 +1979,51 @@ rather than guessed at. None blocks the workflow.
   (blank filler lines opposite an insertion), which is a different renderer from the one
   that is there.
 
-- **`Save as Reference` saves `_my_text`, never a pane.** Deliberate -- a reference is
-  something a person decided on -- but it means "the right pane is the good one, save it"
-  is two clicks (`-> mine`, then save) rather than one. If that turns out to be the common
-  path, a `Save this pane as Reference` button is the obvious addition.
+- **`Save as Reference` saves `_my_text`, never a pane -- resolved a different way,
+  2026-09-07.** It did turn out to be the common path, and the owner's framing was sharper
+  than this bullet's: the good text is usually a *decode*, so the affordance belongs on the
+  decode **row**, not on a pane. Right-click a row -> "Make this the reference" writes it
+  in one click; "Convert to reference and edit" loads it into the buffer without writing.
+  `Save as Reference` itself is unchanged and still saves `_my_text` -- a reference is
+  still something a person decided on, and pointing a *pane* at a decode is still not
+  deciding. A `Save this pane as Reference` button was deliberately not added: it would be
+  a third way to write one field, and the row menu already covers the case that made it
+  tempting.
+
+**Added by the reference pass (2026-09-07):**
+
+- **A decode row is a selectable purely so a popup can hang off it, and left-clicking it
+  does nothing.** `dpg.popup(parent=<table_row>)` is refused by Dear PyGui outright (item
+  handler registry, `mvClickedHandler` inapplicable -- measured), so the `#` cell had to
+  become an `add_selectable(span_columns=True)`. The pane combos are still the one
+  selector, so the click clears its own highlight and prints a hint. If the owner finds
+  themselves left-clicking rows expecting something, "show this decode in the right pane"
+  is the obvious meaning -- but that is a decision about the window's one-selector rule,
+  not a tidy-up.
+
+- **The right-click menu is not discoverable.** Nothing on screen advertises it except the
+  line above the runs table ("right-click a row to make it the reference..."). A small
+  button column per row would be discoverable and would cost horizontal space in a table
+  that is already eight columns wide; the hint text was the cheaper half. Worth revisiting
+  if the owner reports not finding it.
+
+**Added by the Apply pass (2026-09-07):**
+
+- **Apply is per pane; `Save as Reference` still is not.** The two buttons now sit within
+  an inch of each other and disagree about what "this pane" means: `Apply -> window` takes
+  the pane's own text (the owner's explicit call), `Save as Reference` takes the editable
+  buffer regardless. Both behaviours are right on their own terms -- one changes your
+  document, the other records a decision -- but the asymmetry is now visible on screen.
+  Softened rather than resolved by the row menu (2026-09-07): the case this was really
+  about -- "that attempt is the good one, keep it" -- is now one right-click on the
+  attempt's own row, so the pane no longer has to be the unit of that decision.
+
+- **The applied text is not recorded anywhere.** A repair that was good enough to paste
+  into the document is exactly the text a `Save as Reference` would want, and Apply
+  deliberately does not write it (see CLAUDE.md). "Apply and save as reference" as one
+  action is tempting and was left out on purpose: it would make a paste into somebody's
+  editor also a verdict about the archive, and those are separate decisions. Worth
+  revisiting only if the owner finds themselves doing both every time.
 
 ---
 
@@ -2365,3 +2430,291 @@ assumption that a refused connection is free is what does not hold here.
 Cosmetic in the sense that nothing is lost, but it is four seconds of the five, it is on
 the path of a key the owner presses to look at a dictation that just came out wrong, and
 it is entirely avoidable.
+
+**And since 2026-09-07 there is a second thing on that same path.** F2 now re-selects and
+verifies the last paste before it says anything to the review process (CLAUDE.md, "F2 arms
+the last paste"), which costs 85 ms at 40 characters, ~430 ms at the median dictation and
+1.4 s at the `SELECT_BACK_MAX_CHARS` ceiling. It is *in front of* the two refused sockets
+above, not instead of them, so the cold first F2 is now the worst case of both. Nothing
+here changes the fixes proposed above -- it raises what they are worth, and it adds a
+reason of its own to prefer the "make the probe cheap" one: the arm has to finish before
+the window can take focus, so the two costs cannot be overlapped.
+
+
+## 25. `Engine.unload()` gives the model's VRAM back, but ~8 MiB per load/decode/unload round does not come back
+
+Found while measuring `unload()` before building the model-lifetime policy on top of it
+(2026-09-07; CLAUDE.md, "The model does not have to stay in VRAM"). The headline result
+is good and is why the policy shipped: an unload returns **3104 of 3239 MiB**, costs
+**0.04 s**, a reload costs **2.4-2.7 s** with a warm file cache, and four
+load/decode/unload rounds in one process decoded the same clip to byte-identical text. So
+this is not a leak that makes the feature unsafe. It is a slow one that is worth naming.
+
+**The measurement.** `llmclean.gpu_used_mib()` (nvidia-smi) around real cycles on the
+reference RTX 5080, float16, large-v3, decoding `dataset/ptt_20260819_150725_24.mp3`
+(36.7 s). The absolute baseline is not zero because the owner's own PushToTalk was running
+throughout, holding its own copy; the *slope* is the finding.
+
+Ten `load()` -> `transcribe()` -> `unload()` rounds, residual over the idle baseline after
+each unload:
+
+| round | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| residual, MiB | +135 | +143 | +151 | +159 | +167 | +175 | +183 | +191 | +199 | +207 |
+
+Exactly +8 MiB per round, and a 30-round run on a shorter clip showed the same slope
+(+170 MiB between rounds 10 and 30) with **no plateau**.
+
+**Two controls that locate it.** Neither of the two obvious suspects is responsible:
+
+| what was repeated ten times | residual after each |
+|---|---|
+| `load()` -> `unload()`, **no decode** | flat at ~+115 MiB (noise only) |
+| `transcribe()` on **one resident** model | flat at ~8340-8390 MiB, then a normal unload |
+
+So it is not the construction of the `WhisperModel`, and it is not decoding as such:
+something the *first decode after each load* allocates is not reclaimed when that model is
+destroyed. A cuBLAS/cuDNN workspace or a CTranslate2 allocator arena cached per handle is
+the obvious shape of it, and no attempt was made to confirm which.
+
+**What it costs in practice.** `model_policy = "cached"` (the default) pays this once per
+burst of work: a machine with a handful of idle stretches a day leaks tens of MiB a day
+against 3.1 GB reclaimed each time, which is a good trade. `"per_dictation"` pays it once
+per *sentence*: 100 dictations is ~800 MiB, and a process that runs for days without a
+restart would eventually be holding as much residual as the model itself. That asymmetry
+is a real argument for the default being `"cached"`, and it is worth saying out loud to
+anyone who sets `"per_dictation"` on a long-lived instance.
+
+**Not attempted, in rough order of promise:**
+
+- Ask CTranslate2 to drop its cached device memory, if it can. Checked, and this is a
+  dead end at the Python level on the pinned version: `dir(ctranslate2)` on 4.8.1 has no
+  allocator, cache or memory function at all, so there is nothing to call from here. That
+  leaves the C++-side environment variables, which are documented upstream rather than
+  measured here -- `CT2_CUDA_ALLOCATOR` selects the CUDA allocator, and swapping it for
+  `cuda_malloc_async` is the cheap experiment: set it, re-run the ten-round table above,
+  and the slope either goes away or it does not. An allocator that keeps a pool alive per
+  handle is exactly the shape of thing that would produce a flat per-round residual, but
+  that is a hypothesis, not a finding.
+- Measure whether the residual is a function of clip length or batch size. Both runs above
+  used one clip each; if it scales with the audio, it is a workspace, and if it is a flat
+  8 MiB regardless, it is a fixed pool.
+- If none of that lands: cap it in `app.py`. A counter of rounds since process start plus
+  a warning in the log at, say, 200 rounds under `"per_dictation"` costs nothing and turns
+  a silent creep into a line someone can act on. Deliberately not built yet -- a warning
+  about a number nobody has hit is noise.
+
+**Do not "fix" this by reverting to `always`.** The policy exists because the owner was
+keeping the app *out of autostart* on several machines to avoid holding the model; 8 MiB a
+round is not a reason to go back to holding 3.1 GB all session.
+
+---
+
+## 26. Install the update, not just notice it -- done for a git checkout (2026-09-07); still open for an install with no `.git`
+
+**Done, and the shape changed on the way.** Both halves landed on 2026-09-07. The
+detection half was written first against the GitHub releases API; the owner then made two
+decisions that replaced its whole vocabulary, and this item is the record of why.
+
+**Decision 1: "a new version" is a commit on `origin/main`, not a release.** Two
+measurements forced it. This repository has **no tags and no releases at all** -- verified
+live: `/repos/vlad230596/ptt-whisper` answers 200, `/tags` returns `[]`,
+`/releases/latest` answers 404 -- because the owner pushes straight to `main`. And the
+unauthenticated API's 60-requests-per-hour allowance is **per IP**, and this machine's was
+already spent by unrelated traffic behind the same corporate NAT: `X-RateLimit-Used: 60`
+before the feature existed, and the first real call of `latest_release()` came back **HTTP
+403 in 228 ms**. So on a git checkout -- the normal case, since the working copy *is* the
+checkout on every machine the owner uses -- the check is now `git fetch` plus
+`git status --porcelain=v2 --branch`: no API, no rate limit, works on a private repository
+or behind a proxy. The API path survives only as the fallback for an install with no
+`.git`, where it still answers "unknown" and that is still correct.
+
+**Decision 2: updating is `git pull --ff-only` + `uv sync` + restart**, which is what most
+of the design questions this item used to list were about. Answered, as built:
+
+* **What a release is here** -- moot on the git path. Nothing is downloaded, unpacked or
+  digested; `git` does the transfer and the integrity checking, and there is no zip to
+  verify or `.part` file to leave behind. The whole "fetch a zip, unpack it over the
+  working copy" design is gone, along with its destructiveness to a checkout with local
+  edits.
+* **The working copy is the checkout** -- yes, and that is now the primary path rather
+  than one of two. The signal is not `version.describe()`'s `source` but
+  `updater.is_git_checkout()`, which asks the filesystem for a `.git` in the project root:
+  a release zip unpacked *inside* somebody else's repository would make `git rev-parse`
+  answer about **their** repository, and this program would cheerfully offer to pull it.
+* **Replacing a running instance** -- the updater runs in a **separate process**, spawned
+  by the tray action and outliving the instance it stops, on the **base** interpreter
+  (`service.base_python()`, `sys.base_prefix / "python.exe"`) rather than the venv's, so
+  `uv sync` is never asked to replace a file its own interpreter holds open. `service.py`
+  does the stop and the start; nothing about either was restated.
+* **Verification** -- git's own. Not a decision that had to be made after all.
+* **Progress and cancellation** -- neither `_ProgressTicker` nor a `Content-Length`
+  fraction was needed: the two steps are third-party commands whose own output *is* the
+  progress, so the update process shows a real console window and streams every line into
+  it (and into `logs/update.log`) as it arrives. Cancellation is closing that window.
+
+**And the refusals turned out to be the substantial part.** `updater.blockers()` reports
+every reason in plain words -- no `.git`, git could not read the checkout, detached HEAD,
+no upstream, diverged, a dirty tree, `uv` not on `PATH` -- and `apply()` returns without
+stopping, pulling or syncing anything if there are any. The dirty-tree refusal is the
+common case on the owner's own machine (this item's old text guessed that correctly), and
+it is computed **in the app's process** at the cost of one 42 ms `git status` rather than
+by spawning a console that then refuses. The tray path additionally refuses while
+`_recording` or `_busy` is set. There is a test per reason asserting `stop()` was never
+called.
+
+**What is still open, and it is one thing: a real self-update for an install with no
+`.git`.** Today the tray line opens the releases page in a browser
+(`updater.releases_page()`), which is the owner's own call -- *"если .git нет — просто
+открывает страницу релиза"* -- and honest, since such an install has nothing to pull. A
+real one would still have to answer most of the questions this item used to list, and they
+are all still true of *that* path:
+
+* `release.yml` publishes a `git archive` of the tag plus `Install.cmd` -- source, not a
+  bundle, deliberately (see CLAUDE.md's "a release is the source, not a bundle" and item 7:
+  the CUDA libraries are 1,985 MB and the model another 2,880 MB against GitHub's 2 GB
+  per-asset limit). So "apply" there means: fetch a zip, unpack it over the install, and
+  `uv sync`.
+* Unpacking over a directory whose files are in use is the problem the git path sidesteps
+  entirely by having git do the writing and by running on an interpreter outside the venv.
+  A zip path would need the same trick and more: which files may be replaced, what happens
+  to a partially-unpacked tree, and what "roll back" would mean.
+* A GitHub tag zip is not signed. Whether HTTPS to `api.github.com` is the trust boundary
+  or a published digest is worth checking is still a decision rather than a derivation.
+  `llmclean.install_model`'s `<name>.part`-then-rename is still the right precedent for
+  never leaving a half-download looking like an install.
+* The API quota note above still applies: anything that reaches for the API more than once
+  per apply -- list assets, then fetch one -- should assume a 403 for reasons that have
+  nothing to do with this program. A download itself is not on that quota (it comes from
+  `objects.githubusercontent.com`).
+
+**A cheaper answer worth considering before building any of that:** make the install
+instructions say `git clone`, and let a zip install be a thing you replace by hand. The
+deployed-machine story in `deploy/DEPLOY.md` now recommends the clone for exactly this
+reason, so the population of no-`.git` installs may end up empty.
+
+**Two smaller gaps left behind, both stated in CLAUDE.md rather than hidden:**
+
+* **`ptt update --apply` typed into a console cannot see a dictation in flight.** The tray
+  path checks `_recording`/`_busy`; the console path has no way to ask the running instance
+  and `service.stop()` aborts a recording in progress. Fixing it means an IPC for two
+  booleans (`reviewipc.py` is the precedent, and it would be a third channel), which was
+  judged not worth it for a deliberate human action.
+* **The real end-to-end apply is unverified.** The counting, every verdict and every
+  refusal were driven against real git in a throwaway clone, including a real
+  `git pull --ff-only` streamed through `_stream` with `uv sync` and `service` faked -- but
+  an actual `uv sync` plus an actual stop/start of the owner's instance was not run,
+  because doing so would have stopped a live instance and changed a working tree holding
+  three tasks' worth of uncommitted work. The first real update is therefore also its own
+  first real test; `logs/update.log` is where to look if it goes wrong.
+
+**Not part of this item, and deliberately still not built:** a chooser tab for
+`update_check`/`update_check_hours` (they are `settings.json`-only today, like `hotwords`),
+an update line in `ptt doctor` (doctor decides whether something is *wrong*, and not
+having checked yet is not), and balloon-tip notifications via `Shell_NotifyIcon`, which
+would be a new Win32 surface for something the badge and one banner already say.
+
+
+---
+
+## 27. What F2's repair loop left open (2026-09-07)
+
+The loop itself works and is documented in CLAUDE.md ("F2 arms the last paste, and Apply
+pastes the repair back over it"). Three things were left undone deliberately, and one
+measurement is worth writing down where the next person will look for it.
+
+**The first F2 of a run opens the window with Apply disabled.** The armed target rides on
+the existing show/toggle command, and on a cold start there is no review process listening
+to hand it to -- `_reach_review` spawns one instead, and a spawned process starts knowing
+nothing. So the selection stands in the target window (correctly, and visibly) but the
+review window cannot offer to replace it until the *next* F2. Three ways out, cheapest
+first:
+
+- **Let the review process ask.** It already talks to the app for decodes; one more `op`
+  on that port ("what is armed?") called once per show would cover this and every other
+  case where the window learned nothing -- including a tray-opened window, which
+  deliberately carries no payload today.
+- **Hand it over at spawn.** `ptt review --armed <json>` is one argv away, but it puts a
+  serialised payload in a command line and only fixes the spawn case.
+- **Re-send after the spawn.** Wait for the new process's port and repeat the command.
+  Needs a "when is it ready" poll on the worker thread, which is the shape of the problem
+  BACKLOG item 24 is already about.
+
+**A paste longer than 500 characters is never armed, and the reason is the hook chain.**
+Injected keystrokes are dispatched through every low-level keyboard hook in the system,
+synchronously, one event at a time -- and PushToTalk is itself one of those hooks. Measured
+end to end against a real EDIT control: ~0.5 ms per character to issue the 2N+2 events plus
+~2.3 ms per character for the target to process them, i.e. 85 ms at 40 characters, 428 ms
+at 159, 1385 ms at 500 and 3499 ms at 1200 (linear, byte-identical verification at every
+size). `SELECT_BACK_MAX_CHARS = 500` is where that stops being worth waiting for in front
+of a window that otherwise appears in 100-150 ms; it leaves 71 of the 402 archived
+dictations (18%) unarmable -- and they are the long ones, which are exactly the ones nobody
+wants to retype.
+
+The idea worth measuring next, and the reason it is not in this change: **`PostMessage`
+bypasses the hook chain entirely.** Inject one real `Shift` down through `SendInput` (so
+the target thread's key state is genuinely shift-held), then post 2N `WM_KEYDOWN`/`WM_KEYUP`
+pairs straight to the focused control (`GetGUIThreadInfo(...).hwndFocus` finds it across
+processes), then release Shift. That should be ~20x cheaper. It is also a different
+mechanism with a different blast radius: anything that reads raw input, or that decides
+what a key means somewhere other than in its window procedure, would see nothing at all --
+and the failure mode is a *wrong* selection rather than a slow one, which is the outcome
+this whole path is built to avoid. It needs testing against a real spread of editors
+(Notepad, VS Code, a browser text area, Word, a Qt app) before it could be trusted, and the
+verification copy is what would make that testable.
+
+**Apply blocks the review window's render thread for the round trip.** Measured well under
+a second, and `REVIEW_APPLY_TIMEOUT_SEC` (15 s) only bounds a hang -- but it is the same
+shape of problem the Run button had before it grew a worker thread and a progress bar. If
+an Apply ever has to wait behind something slow on the app's worker thread, the window will
+appear frozen. The fix is the one Run already demonstrates (a `_Run`-shaped job polled once
+per frame), and it was left out because a click that pauses for 300 ms does not need a
+second concurrency mechanism.
+
+**Smaller, and only worth knowing if it bites:** a paste into an application whose Ctrl+C
+does not touch the clipboard when nothing is selected would be indistinguishable from "the
+caret is not in a text field" -- both come back as "nothing was selected", both arm
+nothing. That is the safe direction, and the EDIT control this was measured against
+behaves the documented way (`tests/test_paste.py` pins it), but a Ctrl+C that *clears* the
+clipboard instead of leaving it alone would read as a mismatch rather than as an absence.
+No such application has been seen; there is nowhere to look for one except by using it.
+
+---
+
+## 28. The record does not say *which decode* a reference came from
+
+Noticed while building the one-click "Make this the reference" flow (2026-09-07), and
+deliberately not patched over at the time.
+
+**What is missing.** `dataset/<stem>.json` stores the reference as `correction`, a plain
+string. Schema 2's `runs[].attempts[]` each hold their own `text`. When a reference is made
+from a decode, the *link* between the two is not recorded anywhere -- only the fact that
+the bytes happen to match. The review window's **Ref** column reconstructs the link by
+comparing strings, which is why `review.is_reference` marks **every** decode whose text
+equals the reference rather than one, and says so in its own docstring.
+
+**Why that is a real gap and not a nitpick.** Two decodes under different settings quite
+often produce identical text -- that is the whole point of "press Run twice and see whether
+the difference was the setting or the GPU". So "which arm produced the text I kept" is
+exactly the question the archive exists to answer and currently cannot. It also means a
+reference typed by hand and a reference taken verbatim from a decode are indistinguishable
+after the fact, even though they are different kinds of evidence: the first is ground
+truth, the second is "this preset already gets it right on this recording", which is what a
+corpus-wide preset comparison (item 22's "apply these settings to everything") would want to
+count.
+
+**What it would take.** A `correction_from` sibling of `correction`, holding the run index
+and attempt index (or the attempt's `at` stamp, which is already unique per attempt and
+survives a re-fold), written by `archive.write_correction` when the caller knows -- which
+means `write_correction` growing an optional keyword and `review._on_make_reference_clicked`
+passing it, while `ptt fix` and the two buttons pass nothing. Absent means "typed, or from
+before this existed", the same read-tolerantly convention `rating`/`meta` already use, so
+no migration is needed and every existing record stays valid. The Ref column would then
+mark the recorded decode when there is one and fall back to the string match when there is
+not.
+
+**Why it was not done now.** It is a schema change, and the task that surfaced it was
+explicitly scoped to UI affordances over the existing field. The string match is correct
+for the thing on screen (it marks what *is* the reference text), just not sufficient for
+provenance. Worth doing when something actually wants to count preset wins across the
+archive -- until then, this is a note, not a task.

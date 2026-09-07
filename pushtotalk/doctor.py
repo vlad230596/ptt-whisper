@@ -141,6 +141,35 @@ def check_model(report: Report) -> None:
                     f"`ptt setup` or `ptt setup --model-only`")
         return
     report.ok(f"{directory} (from {source}) ({model.size_gb(directory):.2f} GB)")
+    check_model_policy(report)
+
+
+def check_model_policy(report: Report) -> None:
+    """How long the model stays in VRAM on this machine -- see MODEL_POLICY in config.py.
+
+    Reported in the *model files* step rather than next to the load in the inference step
+    below, for two reasons: it is answerable without a GPU (so `ptt setup
+    --skip-inference` still shows it), and what a load costs on this machine is already
+    the line the inference step prints.
+
+    Whether a *running* PushToTalk is holding the model at this moment is deliberately
+    not reported. `doctor` is a separate process; the running instance publishes only its
+    build, in the tray window's text (see `service.instance_build`), and inventing an IPC
+    to ask would be a new surface for one line of output. The policy is the half that can
+    be answered honestly from here.
+    """
+    from . import settings
+
+    policy, source = settings.effective_model_policy()
+    if policy == "cached":
+        idle_min, idle_source = settings.effective_model_idle_min()
+        detail = f", loaded on demand and dropped after {idle_min:g} idle minute(s) " \
+                 f"(from {idle_source})"
+    elif policy == "always":
+        detail = ", loaded at startup and kept there"
+    else:
+        detail = ", loaded for each dictation and dropped after the paste"
+    report.ok(f"model_policy={policy!r} (from {source}){detail}")
 
 
 # ------------------------------------------------------------------ 5. inference
@@ -214,14 +243,24 @@ def check_microphone(report: Report) -> None:
 
 
 def check_icons(report: Report) -> None:
-    for label, path in (("idle icon", cfg.ICON_IDLE),
-                        ("recording icon", cfg.ICON_RECORDING)):
+    # The fallback differs per icon and the warning says which, because the two are not
+    # equally bad: without the idle or recording icon the tray becomes a generic Windows
+    # icon and stops looking like this program, while without the update badge it is only
+    # the badge that is missing -- `tray.Tray._load_icon` falls back to the idle icon
+    # there on purpose (see CLAUDE.md's update-check decision).
+    for label, path, fallback in (
+        ("idle icon", cfg.ICON_IDLE, "the stock Windows icon"),
+        ("recording icon", cfg.ICON_RECORDING, "the stock Windows icon"),
+        ("update badge icon", cfg.ICON_UPDATE, "the idle icon, so an available update "
+                                               "shows in the tooltip and menu but not "
+                                               "on the icon"),
+    ):
         if Path(path).is_file():
             report.ok(f"{label}: {path}")
         else:
             report.warn(f"{label} missing: {path} -- run "
-                        f"`uv run python tools/make_icon.py`; the tray falls back to the "
-                        f"stock Windows icon meanwhile")
+                        f"`uv run python tools/make_icon.py`; the tray falls back to "
+                        f"{fallback} meanwhile")
 
 
 # ------------------------------------------------------------------ driver

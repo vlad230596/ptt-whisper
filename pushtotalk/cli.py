@@ -177,6 +177,16 @@ def _devices(_args: argparse.Namespace) -> int:
     print(f"batch_mode = {batch_mode!r} (from {batch_mode_source})")
     if batch_mode_source == settings.SETTINGS_SOURCE:
         print(f"  config.py default is {cfg.BATCH_MODE!r}")
+    policy, policy_source = settings.effective_model_policy()
+    print(f"model_policy = {policy!r} (from {policy_source})")
+    if policy_source == settings.SETTINGS_SOURCE:
+        print(f"  config.py default is {cfg.MODEL_POLICY!r}")
+    if policy == "cached":
+        # Only meaningful under "cached", and printing it under the other two would
+        # suggest it did something there -- the same call the chooser's Model tab makes
+        # by hiding the field outright (micui._model_idle_visible).
+        idle_min, idle_source = settings.effective_model_idle_min()
+        print(f"  model_idle_min = {idle_min:g} (from {idle_source})")
     exit_code = 0
     try:
         resolved = recorder.Recorder(mic, cfg.SAMPLE_RATE,
@@ -295,6 +305,126 @@ def _fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def _update(args: argparse.Namespace) -> int:
+    """`ptt update` (check), `ptt update --apply` (pull, sync, restart).
+
+    **A bare `ptt update` checks and tells you how to apply**, rather than defaulting to
+    an action: the command existed as check-only first, and having it silently acquire
+    the meaning "install it" would be the kind of change a person discovers by losing
+    something. `--check` is the explicit spelling of the default.
+
+    **`--check` exits 0 whether or not an update exists**, and whether or not the fetch
+    got through. Nothing failed in any of those cases: "you are up to date", "3 commits
+    behind" and "the remote could not be reached" are three answers, not one answer and
+    two errors, and a non-zero exit would make this unusable in the one place a script
+    would want it (a scheduled task that mails the line to someone).
+
+    **`--apply` exits non-zero when it refuses**, which is the opposite rule and the
+    right one: a refusal is the answer to an action somebody asked for, and it has to be
+    distinguishable by a caller. Every refusal reason is printed in full -- on the
+    owner's own machine a dirty tree is the *common* case, and it must read as a sentence
+    rather than as a failed merge.
+    """
+    from . import config as cfg
+    from . import settings, updater
+    from .version import describe
+
+    if getattr(args, "apply", False):
+        return _update_apply(args)
+
+    build = describe()
+    print(build.line())
+    enabled, enabled_source = settings.effective_update_check()
+    hours, hours_source = settings.effective_update_check_hours()
+    print(f"update check = {enabled} (from {enabled_source}), "
+          f"every {hours:g}h (from {hours_source})")
+    print(f"repository = {cfg.UPDATE_REPO}")
+
+    status = updater.check()
+    if status.source == updater.FROM_GIT:
+        # The normal case: a checkout, so the question is about commits and the answer
+        # came from the local repository after a fetch. No API call was made at all.
+        print(f"checkout = {status.branch or 'detached'} tracking "
+              f"{status.upstream or '(no upstream)'}"
+              + (" -- with local edits" if status.dirty else ""))
+        print(f"commits = {status.behind} behind, {status.ahead} ahead")
+    elif status.tag:
+        published = f", published {status.published}" if status.published else ""
+        print(f"latest release = {status.tag}{published}")
+    else:
+        # An install with no .git and a repository with no releases: said plainly rather
+        # than reported as a failure -- see updater.latest_release.
+        print("latest release = none published (or it could not be reached)")
+    print(f"verdict: {status.line()}")
+
+    if not args.check:
+        print()
+        if status.available and status.source == updater.FROM_GIT:
+            print("run `ptt update --apply` to pull it, sync and restart "
+                  "(or click Update in the tray menu)")
+        elif status.available:
+            print(f"this install has no .git, so it cannot update itself -- "
+                  f"{updater.releases_page()}")
+        else:
+            print("`ptt update --check` is this same report; "
+                  "`ptt update --apply` pulls when there is something to pull")
+    return 0
+
+
+def _update_apply(args: argparse.Namespace) -> int:
+    """`ptt update --apply`: the whole thing, in this process.
+
+    This process is deliberately *not* the app -- see `updater.spawn_apply` for why the
+    tray hands the job to a new one rather than doing it in-process.
+
+    Every line printed also goes to `logs/update.log`, per line rather than at the end,
+    so a transcript survives a process that dies inside `uv sync` (see
+    `updater.append_log` for why it is that file and not `pushtotalk.log`).
+
+    `--pause` is what the tray spawn passes, and it is a flag rather than a guess for the
+    same reason `run --hide-console` is one (see `_hide_own_console`): the same command
+    typed into an existing console must not stop to wait for Enter. On a **failure** it
+    waits for Enter -- a failure nobody saw is exactly what that console exists to
+    prevent -- and on success it lingers for `UPDATE_CONSOLE_LINGER_SEC` so "restarted"
+    can be read before the window goes.
+    """
+    from . import updater
+    from .version import describe
+
+    def say(line: str) -> None:
+        print(line, flush=True)
+        updater.append_log(line)
+
+    say(f"update: {describe().line()}")
+    outcome = updater.apply(report=say)
+    if not outcome.ok:
+        say("update failed")
+        _linger(args, ok=False)
+        return 1
+    _linger(args, ok=True)
+    return 0
+
+
+def _linger(args: argparse.Namespace, *, ok: bool) -> None:
+    """Keep the spawned console readable. A no-op without `--pause`."""
+    import time
+
+    from . import config as cfg
+
+    if not getattr(args, "pause", False):
+        return
+    if ok:
+        time.sleep(cfg.UPDATE_CONSOLE_LINGER_SEC)
+        return
+    print()
+    try:
+        input("press Enter to close this window ")
+    except (EOFError, OSError):
+        # No usable stdin (spawned with it redirected, somehow): a long sleep is still
+        # better than a window that vanishes with the failure in it.
+        time.sleep(120)
+
+
 def _migrate_archive(args: argparse.Namespace) -> int:
     """Bring `dataset/` up to the current record format: give every legacy entry the
     `<stem>.json` the rest of the program reads, and regroup any record still written in
@@ -411,6 +541,20 @@ def build_parser() -> argparse.ArgumentParser:
     install.add_argument("--start", action="store_true",
                          help="launch the app when setup succeeds")
     install.set_defaults(handler=_setup)
+
+    # `--check` is a flag rather than the whole command, so that `--apply` could be
+    # added beside it without this subcommand's meaning ever having changed underneath
+    # anyone. It has been, and a bare `ptt update` still checks.
+    update = sub.add_parser("update",
+                            help="is this checkout behind origin, and pull it if so")
+    update.add_argument("--check", action="store_true",
+                        help="fetch and print the verdict (the default)")
+    update.add_argument("--apply", action="store_true",
+                        help="git pull --ff-only, uv sync and restart PushToTalk")
+    update.add_argument("--pause", action="store_true",
+                        help="with --apply: keep the console up afterwards "
+                             "(what the tray menu's Update passes)")
+    update.set_defaults(handler=_update)
 
     sub.add_parser(
         "doctor", help="check the environment, gpu, model and microphone"

@@ -8,6 +8,8 @@ time the app starts.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from pushtotalk import tray
@@ -116,3 +118,194 @@ def test_window_text_is_what_reaches_createwindow(monkeypatch) -> None:
 
     Tray("tip", [])
     assert seen["name"] == tray.CLASS_NAME
+
+# ------------------------------------------------------------------ enabled callables
+def test_a_callable_enabled_decides_when_the_menu_opens(appended) -> None:
+    """The update line needs this: the menu is built once, seconds before the first check
+    has been made, so whether that line does anything has to be resolved at open time --
+    the same argument the callable label already made."""
+    available = [False]
+    item = MenuItem("Update available", lambda: None, enabled=lambda: available[0])
+    _tray_with([item])._show_menu(0)
+    available[0] = True
+    _tray_with([item])._show_menu(0)
+    assert appended[0][0] & W.MF_GRAYED
+    assert not appended[1][0] & W.MF_GRAYED
+
+
+def test_an_enabled_check_that_raises_greys_the_item(appended, caplog) -> None:
+    """Disabled, not enabled: an item whose own precondition could not be evaluated must
+    not be clickable."""
+    def boom() -> bool:
+        raise RuntimeError("no answer yet")
+
+    _tray_with([MenuItem("Update", lambda: None, enabled=boom),
+                MenuItem("Quit", lambda: None)])._show_menu(0)
+    assert appended[0][0] & W.MF_GRAYED
+    assert not appended[1][0] & W.MF_GRAYED  # and the rest of the menu still opens
+
+
+def test_a_disabled_items_action_is_never_called(monkeypatch, appended) -> None:
+    """Windows does not return a greyed item from TrackPopupMenu, so this is a belt to
+    that brace -- and it keeps the promise true of `_show_menu` rather than only of the
+    shell."""
+    clicks: list[str] = []
+    monkeypatch.setattr(W, "TrackPopupMenu", lambda *a: tray._FIRST_CMD)
+    _tray_with([MenuItem("Update", lambda: clicks.append("x"),
+                         enabled=lambda: False)])._show_menu(0)
+    assert clicks == []
+    monkeypatch.setattr(W, "TrackPopupMenu", lambda *a: tray._FIRST_CMD)
+    _tray_with([MenuItem("Update", lambda: clicks.append("x"),
+                         enabled=lambda: True)])._show_menu(0)
+    assert clicks == ["x"]
+
+
+def test_the_update_line_changes_its_text_and_its_clickability_together(
+        appended, monkeypatch) -> None:
+    """The Update item is the one place both callables matter at once, and they have to
+    agree: the *same* MenuItem is a greyed statement of fact before the first check and a
+    clickable action naming the commit count afterwards. Driven through the real
+    `_show_menu` (`AppendMenuW` + the greyed flag), so the two are resolved the way
+    Windows will see them rather than only in isolation.
+    """
+    status: dict = {"behind": 0}
+
+    def label() -> str:
+        if not status["behind"]:
+            return "No new version"
+        return f"Update - {status['behind']} commits behind origin/main"
+
+    item = MenuItem(label, lambda: None, enabled=lambda: bool(status["behind"]))
+    _tray_with([item])._show_menu(0)
+    status["behind"] = 3
+    _tray_with([item])._show_menu(0)
+
+    flags_before, _cmd, text_before = appended[0]
+    flags_after, _cmd, text_after = appended[1]
+    assert flags_before & W.MF_GRAYED and text_before == "No new version"
+    assert not flags_after & W.MF_GRAYED
+    assert text_after == "Update - 3 commits behind origin/main"
+
+
+def test_a_click_on_the_update_line_only_queues(appended, monkeypatch) -> None:
+    """The tray's whole contribution to the update: put a string on the action queue.
+    Everything that could block -- a `git status`, a spawn -- belongs on the worker
+    thread, because this runs on the same thread as the keyboard hook and its 300 ms
+    ceiling."""
+    queued: list[str] = []
+    monkeypatch.setattr(W, "TrackPopupMenu", lambda *a: tray._FIRST_CMD)
+    _tray_with([MenuItem("Update - 3 commits behind origin/main",
+                         lambda: queued.append("update"),
+                         enabled=lambda: True)])._show_menu(0)
+    assert queued == ["update"]
+
+
+# ------------------------------------------------------------------ the update badge
+@pytest.fixture
+def tray_with_icons(monkeypatch, tmp_path):
+    """A real `Tray` with every Win32 call stubbed, and three distinguishable icons.
+
+    `LoadImageW` answers a different handle per path so the assertions can tell which of
+    the three the shell was actually handed -- which is the whole question here.
+    """
+    handles = {}
+    modified: list[int] = []
+
+    for name in ("idle.ico", "rec.ico", "update.ico"):
+        (tmp_path / name).write_bytes(b"not really an icon, but it is a file")
+
+    def fake_load_image(inst, path, kind, cx, cy, flags):
+        return handles.setdefault(Path(path).name, 100 + len(handles))
+
+    def fake_notify(op, data):
+        # Only the count matters here; what was published is read back off `_data`,
+        # which the call holds by reference anyway.
+        modified.append(op)
+        return 1
+
+    monkeypatch.setattr(W, "RegisterClassExW", lambda ref: 1)
+    monkeypatch.setattr(W, "GetModuleHandleW", lambda name: 1)
+    monkeypatch.setattr(W, "CreateWindowExW", lambda *a: 7)
+    monkeypatch.setattr(W, "LoadImageW", fake_load_image)
+    monkeypatch.setattr(W, "LoadIconW", lambda inst, res: 99)
+    monkeypatch.setattr(W, "GetSystemMetrics", lambda which: 16)
+    monkeypatch.setattr(W, "Shell_NotifyIconW", fake_notify)
+    monkeypatch.setattr(W, "DestroyIcon", lambda handle: 1)
+    monkeypatch.setattr(W, "DestroyWindow", lambda hwnd: 1)
+
+    def build(update_icon: str | None):
+        return Tray("tip", [], idle_icon=str(tmp_path / "idle.ico"),
+                    active_icon=str(tmp_path / "rec.ico"), update_icon=update_icon),                handles, modified
+    return build
+
+
+def test_the_badged_icon_is_used_only_when_an_update_is_waiting(tray_with_icons,
+                                                                tmp_path) -> None:
+    instance, handles, _modified = tray_with_icons(str(tmp_path / "update.ico"))
+    assert instance._icon_key(active=False) == "idle"
+    instance.set_update(True)
+    assert instance._icon_key(active=False) == "update"
+    assert instance._data.hIcon == handles["update.ico"]
+    instance.set_update(False)
+    assert instance._data.hIcon == handles["idle.ico"]
+
+
+def test_recording_wins_over_the_badge(tray_with_icons, tmp_path) -> None:
+    """The red microphone answers "is it listening right now", which is the question being
+    asked while the key is held; news about a release four hours old can wait."""
+    instance, handles, _modified = tray_with_icons(str(tmp_path / "update.ico"))
+    instance.set_update(True)
+    instance.set_status("recording", active=True)
+    assert instance._data.hIcon == handles["rec.ico"]
+    instance.set_status("idle")
+    assert instance._data.hIcon == handles["update.ico"]
+
+
+def test_a_missing_badge_file_degrades_to_the_microphone_not_to_a_generic_icon(
+        tray_with_icons, tmp_path) -> None:
+    """The tray icon is the only always-visible sign this app is alive, so an unbuilt
+    badge must cost the badge -- not turn the app into a generic Windows icon."""
+    instance, handles, _modified = tray_with_icons(str(tmp_path / "does-not-exist.ico"))
+    instance.set_update(True)
+    assert instance._data.hIcon == handles["idle.ico"]
+    assert instance._icons["update"] == instance._icons["idle"]
+
+
+def test_no_badge_path_at_all_still_leaves_a_usable_icon(tray_with_icons) -> None:
+    instance, handles, _modified = tray_with_icons(None)
+    instance.set_update(True)
+    assert instance._data.hIcon == handles["idle.ico"]
+
+
+def test_setting_the_same_badge_state_twice_costs_nothing(tray_with_icons,
+                                                          tmp_path) -> None:
+    """A check every four hours that finds the same answer must not talk to explorer."""
+    instance, _handles, modified = tray_with_icons(str(tmp_path / "update.ico"))
+    before = len(modified)
+    instance.set_update(False)
+    assert len(modified) == before
+    instance.set_update(True)
+    instance.set_update(True)
+    assert len(modified) == before + 1
+
+
+def test_the_badge_does_not_rewrite_the_tooltip(tray_with_icons, tmp_path) -> None:
+    """`set_update` runs on the update watchdog's thread, which does not know what the app
+    is currently doing -- so it touches the icon and leaves the text to `set_status`."""
+    instance, _handles, _modified = tray_with_icons(str(tmp_path / "update.ico"))
+    instance.set_status("PushToTalk — idle")
+    instance.set_update(True)
+    assert instance._data.szTip == "PushToTalk — idle"
+    assert not instance._data.uFlags & W.NIF_TIP
+
+
+def test_the_badge_icon_is_destroyed_exactly_once(tray_with_icons, tmp_path,
+                                                   monkeypatch) -> None:
+    """`_owned` is a set, and the fallback case makes "update" the *same* handle as
+    "idle" -- destroying it twice would be a double free of a shared object."""
+    destroyed: list[int] = []
+    instance, handles, _modified = tray_with_icons(str(tmp_path / "does-not-exist.ico"))
+    monkeypatch.setattr(W, "DestroyIcon", lambda handle: destroyed.append(handle) or 1)
+    instance.destroy()
+    assert destroyed.count(handles["idle.ico"]) == 1
+

@@ -126,6 +126,17 @@ def target():
         window.pump()
         time.sleep(0.02)
     if W.GetForegroundWindow() != window.hwnd:
+        # `Target.__init__` asks with a plain SetForegroundWindow, which Windows refuses
+        # whenever some *other* process holds the foreground -- which is the normal state
+        # of a machine somebody is working on, and it made this whole file skip itself
+        # rather than only doing so on a locked desktop. `paste.activate` is the
+        # attach-to-the-input-queue dance the app itself uses for exactly this, so ask
+        # again through it before giving up. A genuinely locked session still fails here
+        # and still skips.
+        run_pumping(lambda: paste.activate(window.hwnd, timeout=3.0), timeout=6.0)
+        W.SetFocus(window.edit)
+        window.pump()
+    if W.GetForegroundWindow() != window.hwnd:
         window.close()
         pytest.skip("could not put the test window in the foreground (locked session?)")
     yield window
@@ -295,3 +306,138 @@ def test_read_clipboard_text_is_none_with_no_text_on_the_clipboard() -> None:
     with paste._clipboard():
         W.EmptyClipboard()
     assert paste.read_clipboard_text() is None
+
+
+# --------------------------------------- F2's select-back-verify-replace round trip
+# The repair loop, against a real window: paste something, go back and select exactly it,
+# read it back to prove it is still there, and paste a replacement over that selection.
+# See app.py's `_arm_paste_target`/`_apply_text` for the decisions this exercises the
+# mechanism of, and config.py's SELECT_BACK_MAX_CHARS for what it costs.
+EM_GETSEL = 0x00B0
+
+
+def _selection(target: Target) -> tuple[int, int]:
+    start, stop = ctypes.c_ulong(), ctypes.c_ulong()
+    W.SendMessageW(target.edit, EM_GETSEL,
+                   ctypes.cast(ctypes.byref(start), ctypes.c_void_p).value,
+                   ctypes.cast(ctypes.byref(stop), ctypes.c_void_p).value)
+    return start.value, stop.value
+
+
+def _wait_for(read, expected, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and read() != expected:
+        target_pump()
+        time.sleep(0.02)
+
+
+def _deliver_and_settle(target: Target, payload: str, prefix: str = "") -> None:
+    """Paste `payload` into the control, after `prefix` is already there."""
+    _set_edit_text(target, prefix)
+    W.SendMessageW(target.edit, EM_SETSEL, len(prefix), len(prefix))
+    target.pump()
+    assert run_pumping(lambda: paste.deliver(payload, target.hwnd)) is paste.Outcome.OK
+    _wait_for(target.read, prefix + payload)
+    assert target.read() == prefix + payload
+
+
+def test_select_back_finds_exactly_what_was_pasted(target: Target) -> None:
+    """The assumption the whole feature rests on: after a paste the caret sits at the end
+    of it, so the last len(text) characters are the paste. Nothing sets the caret here --
+    `paste.deliver` leaves it where a real dictation does."""
+    payload = "продиктованный текст с git и numpy"
+    _deliver_and_settle(target, payload, prefix="Уже было. ")
+
+    copied = run_pumping(lambda: (paste.select_back(len(payload)),
+                                  paste.copy_selection(2.0))[1])
+
+    assert copied == payload
+    # And it changed nothing: Shift and the arrows only move a selection.
+    assert target.read() == "Уже было. " + payload
+
+
+def test_select_back_reports_a_mismatch_once_the_text_has_changed(target: Target) -> None:
+    """The owner typed since pressing F2 -- what comes back is not what was pasted, and
+    app.py's job is then to collapse and arm nothing rather than guess."""
+    payload = "продиктованный текст"
+    _deliver_and_settle(target, payload)
+    _set_edit_text(target, payload[:-4] + "ИНОЕ")
+    W.SendMessageW(target.edit, EM_SETSEL, len(payload), len(payload))
+    target.pump()
+
+    copied = run_pumping(lambda: (paste.select_back(len(payload)),
+                                  paste.copy_selection(2.0))[1])
+
+    assert copied is not None and copied != payload
+
+
+def test_copy_selection_is_none_when_there_is_no_selection(target: Target) -> None:
+    """Told apart from "the copy is late" by GetClipboardSequenceNumber -- an application
+    with nothing selected leaves the clipboard alone. This is what makes "the caret is
+    not in a text field" a distinguishable answer."""
+    _set_edit_text(target, "ничего не выделено")
+    _collapse_selection(target)
+    target.pump()
+    paste.set_text("маркер")
+
+    assert run_pumping(lambda: paste.copy_selection(0.6)) is None
+    assert paste.read_clipboard_text() == "маркер"
+
+
+def test_collapse_selection_puts_the_caret_back_where_it_was(target: Target) -> None:
+    """A plain Right, not a symmetric Shift+Right x N: it lands on the right-hand end of
+    whatever is selected, which is where the caret was, even when the selection came up
+    short."""
+    payload = "текст для выделения"
+    _deliver_and_settle(target, payload)
+    end = len(payload)
+
+    run_pumping(lambda: paste.select_back(8))
+    _wait_for(lambda: _selection(target), (end - 8, end))
+    assert _selection(target) == (end - 8, end)
+
+    run_pumping(paste.collapse_selection)
+    _wait_for(lambda: _selection(target), (end, end))
+
+    assert _selection(target) == (end, end)
+    assert target.read() == payload
+
+
+def test_collapse_stays_put_even_when_the_selection_ran_out_of_text(target: Target) -> None:
+    """The case a Shift+Right x N undo would get wrong: asking for more characters than
+    there are clamps at the start, and Right still collapses to the caret's own end."""
+    payload = "короткий"
+    _deliver_and_settle(target, payload)
+    end = len(payload)
+
+    run_pumping(lambda: paste.select_back(end + 20))
+    _wait_for(lambda: _selection(target), (0, end))
+    assert _selection(target) == (0, end)
+
+    run_pumping(paste.collapse_selection)
+    _wait_for(lambda: _selection(target), (end, end))
+    assert _selection(target) == (end, end)
+
+
+def test_a_bad_paste_is_selected_verified_and_replaced_in_place(target: Target) -> None:
+    """The whole loop end to end: a dictation lands wrong, F2 selects and verifies it,
+    Apply pastes the repaired text over that selection -- and only over it, which is what
+    the untouched prefix proves."""
+    prefix = "Заголовок. "
+    bad = "плохо распознанный текст"
+    good = "правильный текст"
+    _deliver_and_settle(target, bad, prefix=prefix)
+
+    copied = run_pumping(lambda: (paste.select_back(len(bad)),
+                                  paste.copy_selection(2.0))[1])
+    assert copied == bad, "the verification step must see exactly what was pasted"
+
+    assert run_pumping(lambda: paste.deliver(good, target.hwnd)) is paste.Outcome.OK
+    _wait_for(target.read, prefix + good)
+    assert target.read() == prefix + good
+
+    # And the second round works from there, with no second F2: the paste collapsed the
+    # selection and left the caret at the end of `good`.
+    copied_again = run_pumping(lambda: (paste.select_back(len(good)),
+                                        paste.copy_selection(2.0))[1])
+    assert copied_again == good

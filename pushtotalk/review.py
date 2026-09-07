@@ -26,6 +26,31 @@ is made permanent. The presets in the combo are `pushtotalk/presets.py`'s -- the
 definitions `tools/sweep.py` uses, so a result found here and a sweep arm mean the same
 thing.
 
+**Apply closes the loop back into the window the text came out wrong in (2026-09-07).**
+Each pane has an Apply button beside its Copy and "-> mine", and it pastes *that pane's*
+text over the last dictation -- in the window it was pasted into, in place, through the
+running PushToTalk instance (`reviewipc.send_apply`, `app.py`'s
+`_handle_review_apply`). The target is armed by F2 on the app's side: it re-selects what
+it pasted and verifies it byte for byte before handing this window a description of it
+(see `_absorb_payload`/`apply_hint`). Apply is greyed out, with the reason on screen, when
+there is nothing armed, when the armed window has gone, when this is a standalone
+`ptt review` with no instance to ask, or when the pane is empty. It never writes a
+correction: "Save as Reference" and "Mark correct as-is" remain the only two ways a
+verdict is recorded.
+
+**The reference is usually a decode, not a typed correction (2026-09-07).** The record's
+`correction` field is what this window calls the reference, and most of the time the text
+that belongs in it is already on file: it came out of a Run under other settings, and
+nobody typed anything. So a decode row's **right-click menu** writes it in one click
+("Make this the reference"), or loads it into the editable buffer and leaves you there
+without writing anything ("Convert to reference and edit"), alongside "Copy text" and
+"Show in the left/right pane". The runs table's **Ref** column marks whichever decode's
+text is what is saved, so the choice stays legible afterwards, and a line beside "Save as
+Reference" says whether the buffer is that text, differs from it, or there is none yet
+(`reference_status`), with "Revert to saved" as the way back. All of it is UI over the one
+existing field -- there is no second store and no schema change; see `is_reference` for
+why several rows can be marked at once.
+
 **This is a GUI front end over the archive, not a second source of truth.**
 `archive.list_entries`/`archive.verdict` classify what is on disk;
 `archive.confirm_correct`/`archive.write_correction` are the only two ways a correction
@@ -146,8 +171,11 @@ _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
 _SELECTED_LABEL = "review_selected_label"
 _RATING_LABEL = "review_rating_label"
+# The one-line answer to "is what I am typing what is on file?" -- see reference_status.
+_REF_LABEL = "review_reference_label"
 _RUNS_HOST = "review_runs_host"
 _DIFF_SUMMARY = "review_diff_summary"
+_APPLY_HINT = "review_apply_hint"
 _STATUS = "review_status"
 _PROGRESS = "review_progress"
 
@@ -163,6 +191,12 @@ _L_DIFF = "review_left_diff"
 _R_DIFF = "review_right_diff"
 _L_MINE = "review_left_mine"
 _R_MINE = "review_right_mine"
+# "Paste this pane over the last dictation, in the window it went into." One per pane
+# rather than one button whose meaning depends on which combo is selected -- the owner's
+# own call ("кнопка рядом с правой панелью"), and the reason is that the two panes are
+# usually a reference and an attempt, so which one is being applied is the whole question.
+_L_APPLY = "review_left_apply"
+_R_APPLY = "review_right_apply"
 
 # The two pane sources that are not a decode. Chosen as literal combo labels because a
 # combo's value *is* its label; `_pane_text` tells them apart from a decode label by
@@ -315,6 +349,90 @@ def request_close() -> None:
 # ------------------------------------------------------------------ pure helpers
 # Tested without a Dear PyGui context, same split as micui.py's _mic_footer_text etc.
 
+@dataclass(frozen=True)
+class ApplyTarget:
+    """Where Apply would paste, as described by the app that armed it.
+
+    A snapshot, not a live handle this window owns: the app is the only thing that can
+    paste, and it re-verifies the selection before it does. What this is for is telling
+    the person *what* Apply would overwrite, and greying the button out when the answer is
+    "nothing".
+    """
+    hwnd: int
+    title: str
+    chars: int
+    stem: str | None
+
+
+def apply_target_from_payload(payload: dict) -> tuple[ApplyTarget | None, str] | None:
+    """Read a show/toggle command's payload as an armed target.
+
+    Three answers, and the third is why this returns an Option-of-a-pair rather than a
+    target:
+
+    * `None` -- the payload says nothing about a target at all (the tray's own Show, or
+      an app build from before this existed). Leave whatever this window knew alone; it
+      is still true, and the app has not said otherwise.
+    * `(None, reason)` -- explicitly nothing armed, and why, so the button's hint can say
+      "focus has moved since the paste" instead of a shrug.
+    * `(target, "")` -- armed.
+
+    Tolerant of anything malformed, like every other reader in this project that only
+    ever holds a preference: a payload that cannot be read is "not armed", with the
+    failure as the reason, rather than an exception on the render thread.
+    """
+    if "armed" not in payload:
+        return None
+    if not payload.get("armed"):
+        return None, str(payload.get("reason") or "")
+    try:
+        target = ApplyTarget(hwnd=int(payload.get("target_hwnd") or 0),
+                             title=str(payload.get("target_title") or ""),
+                             chars=int(payload.get("chars") or 0),
+                             stem=payload.get("stem") or None)
+    except (TypeError, ValueError) as exc:
+        return None, f"the armed target could not be read ({exc})"
+    if not target.hwnd:
+        return None, "the armed target has no window"
+    return target, ""
+
+
+def apply_blocked_reason(target: ApplyTarget | None, text: str, *,
+                         target_alive: bool) -> str | None:
+    """Why Apply must be greyed out, or None if it may be pressed.
+
+    Order matters only in that the most informative reason wins: an empty pane with no
+    target armed is first of all a window with nothing armed.
+    """
+    if target is None:
+        return "nothing is armed -- press F2 right after a dictation"
+    if not target_alive:
+        return f"the target window ({target.title or 'unnamed'}) is gone"
+    if not text.strip():
+        return "this pane is empty"
+    return None
+
+
+def apply_hint(target: ApplyTarget | None, *, target_alive: bool,
+               reason: str = "") -> str:
+    """The one line above the panes that says what Apply would overwrite.
+
+    It names the window, the size of what is there now and the recording it came from,
+    because Apply replaces text in somebody else's document and "which document" is not
+    a detail. When nothing is armed it says why, when there is a why.
+    """
+    if target is None:
+        tail = f" ({reason})" if reason else ""
+        return ("Apply: nothing armed -- press F2 right after a dictation, with the "
+                f"window you dictated into in front{tail}")
+    where = target.title or f"window {target.hwnd:#x}"
+    if not target_alive:
+        return f"Apply: the target window ({where}) is gone"
+    stem = f", from {target.stem}" if target.stem else ""
+    return (f"Apply replaces the {target.chars} characters last pasted into "
+            f"{where}{stem}")
+
+
 def _matches_query(haystack: str, query: str) -> bool:
     """Case-insensitive substring match; an empty (or all-whitespace) query matches
     everything, which is what an untouched search box should do."""
@@ -430,6 +548,49 @@ def capture_source_text(decode: dict) -> str:
     if value == "archived_mp3":
         return "mp3"
     return "—"
+
+
+def is_reference(decode: dict, reference: str | None) -> bool:
+    """Whether this decode's text *is* the recording's saved reference.
+
+    Exact, after the same strip `archive.set_correction` already applies on the way in --
+    so a decode that produced the reference matches it byte for byte, and one that merely
+    resembles it does not. Anything but a string on either side is "no": a decode with no
+    text and a recording with no reference are both "nothing to match", not a match.
+
+    **Several decodes can match, and all of them are marked.** The record stores the
+    reference as *text*, not as a pointer to the decode it came from (see the note in
+    CLAUDE.md's repair-bench section and BACKLOG item 22), so when two Runs produced the
+    same string there is genuinely no fact on file about which of them was kept. Marking
+    both is the honest answer; picking one would be an invention.
+    """
+    if not isinstance(reference, str) or not isinstance(decode.get("text"), str):
+        return False
+    return decode["text"].strip() == reference.strip()
+
+
+def reference_text(decode: dict, reference: str | None) -> str:
+    """The runs table's Ref column: "ref" for the decode (or decodes) whose text is what
+    is saved as this recording's reference, an em dash for the rest. The one thing that
+    makes "make this the reference" legible afterwards -- without it, one click writes a
+    field nothing on screen reflects."""
+    return "ref" if is_reference(decode, reference) else "—"
+
+
+def reference_status(buffer: str, reference: str | None) -> str:
+    """The line beside "Save as Reference": whether the editable buffer is what is on
+    file.
+
+    Three states, because they call for three different next actions -- save it, nothing
+    to do, or decide which of the two you meant (that last one is what "Revert to saved"
+    is for). Compared stripped, the same way `is_reference` and `archive.verdict` compare,
+    so a trailing newline typed into the box never reads as an unsaved edit.
+    """
+    if reference is None:
+        return "no reference saved for this recording yet"
+    if buffer.strip() == reference.strip():
+        return "my text is the saved reference"
+    return "my text differs from the saved reference (unsaved)"
 
 
 def pane_options(decodes: list[dict]) -> list[str]:
@@ -797,6 +958,16 @@ class _Review:
         self._left = MY_TEXT
         self._right = MY_TEXT
         self._my_text = ""
+        # The selected recording's saved reference (its record's `correction`), or None.
+        # Cached rather than re-read, because `reference_status` is recomputed on every
+        # keystroke in "My text" and `archive.entry_correction` stats a legacy sidecar.
+        # Every write goes through `_after_reference_write`, which refreshes both this
+        # and the `Entry` it came from.
+        self._reference: str | None = None
+        # (popup window, item-handler registry) per decode row -- see _build_run_menu.
+        # Neither is a child of the row, so neither goes when the runs table is rebuilt,
+        # and the runs table is rebuilt on every selection.
+        self._run_menus: list[tuple] = []
         self._engine = None  # asr.Engine, constructed lazily on the first Run
         # An in-flight Run. The decode happens off the render thread so the window keeps
         # painting a progress bar; `_run` is the only thing the two threads share, and the
@@ -813,8 +984,14 @@ class _Review:
         self._wndproc = None
         self._hidden = False
         # Show/hide requests from app.py, put here by reviewipc's accept thread and acted
-        # on by the render thread -- the only one that may touch Dear PyGui.
-        self._commands: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+        # on by the render thread -- the only one that may touch Dear PyGui. A
+        # (command, payload) pair since 2026-09-07: F2's armed target rides along on the
+        # show, and plain data on a queue is exactly as thread-safe as a bare string was.
+        self._commands: "queue.SimpleQueue[tuple[str, dict]]" = queue.SimpleQueue()
+        # What Apply would paste over, as last described by the app (see
+        # `_absorb_payload`), and why there is nothing when there is nothing.
+        self._apply_target: ApplyTarget | None = None
+        self._apply_reason = ""
         self._ui_server = None  # reviewipc.Server for those commands
         # Filled in by run(), after the process is DPI aware -- see micui.py for why.
         self._scale = 1.0
@@ -909,7 +1086,7 @@ class _Review:
         @W.WNDPROC
         def _proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
             if msg == W.WM_CLOSE:
-                self._commands.put("hide")
+                self._commands.put(("hide", {}))
                 return 0
             return W.CallWindowProcA(self._prev_wndproc, hwnd, msg, wparam, lparam)
 
@@ -944,37 +1121,62 @@ class _Review:
                         "new window instead of raising this one",
                         cfg.REVIEW_IPC_HOST, cfg.REVIEW_UI_PORT, exc)
 
-    def _on_command(self, command: str, _payload: dict) -> dict:
+    def _on_command(self, command: str, payload: dict) -> dict:
         """reviewipc's accept thread, so it touches nothing but the queue: Dear PyGui is
         single-threaded and the render loop is the only place the window may be shown,
-        hidden or repopulated."""
-        self._commands.put(command)
+        hidden or repopulated.
+
+        The payload (F2's armed target) goes on the queue with the command rather than
+        being read here, for exactly that reason -- absorbing it repaints two widgets.
+        """
+        self._commands.put((command, payload))
         return {"ok": True}
 
     def _drain_commands(self) -> None:
         while True:
             try:
-                command = self._commands.get_nowait()
+                command, payload = self._commands.get_nowait()
             except queue.Empty:
                 return
             if command == "hide":
                 self._hide()
             elif command == "show":
+                self._absorb_payload(payload)
                 self._show()
             elif command == "cleanup":
                 # "show, switch to the Cleanup tab, and bring the selected recording's
                 # transcript with you" -- the tray item's whole point.
+                self._absorb_payload(payload)
                 self._show()
                 text = (archive.entry_text(self._selected) if self._selected is not None
                         else self._llm_source)
                 self.set_cleanup_source(text)
             elif command == "toggle":
                 if self._is_in_front():
+                    # A toggle that hides deliberately ignores the payload: this window
+                    # being in front is *why* the app could not arm anything (its
+                    # keystrokes would have landed here), so the "not armed" that comes
+                    # with it says nothing about the target and must not clear it.
                     self._hide()
                 else:
+                    self._absorb_payload(payload)
                     self._show()
             else:
                 log.warning("ignoring unknown review command %r", command)
+
+    def _absorb_payload(self, payload: dict) -> None:
+        """Take an armed target off a show command, if it carries one."""
+        read = apply_target_from_payload(payload or {})
+        if read is None:
+            return  # says nothing about a target; leave what we knew
+        self._apply_target, self._apply_reason = read
+        if self._apply_target is not None:
+            log.info("review: Apply armed on %r (%d chars, %s)",
+                     self._apply_target.title, self._apply_target.chars,
+                     self._apply_target.stem)
+        else:
+            log.info("review: Apply not armed (%s)", self._apply_reason or "no reason")
+        self._refresh_apply()
 
     def _is_in_front(self) -> bool:
         """Visible *and* the foreground window. F2 is a toggle, and a window sitting
@@ -1104,6 +1306,11 @@ class _Review:
         self._install_close_hook()
         self._set_fields(default_field_values())
         self._populate_table()
+        # So the Apply line reads "nothing armed -- press F2 ..." from the first frame
+        # rather than sitting empty next to two greyed buttons with no explanation. The
+        # build never selects a row (only a show command does, see _show_newest), so
+        # nothing else would have refreshed it yet.
+        self._refresh_apply()
 
     def _build_recordings_tab(self) -> None:
         """The original review screen, unchanged, now the first tab."""
@@ -1136,24 +1343,41 @@ class _Review:
             for token, label in RATING_BUTTONS:
                 dpg.add_button(label=label, user_data=token,
                                callback=self._on_rating_clicked)
-        dpg.add_text("Decodes -- tick A and B to compare any two",
+        dpg.add_text("Decodes -- right-click a row to make it the reference, or to "
+                     "load it into My text and edit it first",
                      color=(150, 150, 150))
         dpg.add_text(
-            "Capture = which file this decode read (archived mp3 vs the raw-capture "
-            "ring) -- separate from the Settings column's audio_source, which review "
-            "always forces to \"raw\" preprocessing and so never appears there.",
+            "Ref marks the decode whose text is what is saved as this recording's "
+            "reference. Capture = which file this decode read (archived mp3 vs the "
+            "raw-capture ring) -- separate from the Settings column's audio_source, "
+            "which review always forces to \"raw\" preprocessing and so never appears "
+            "there.",
             color=(150, 150, 150), wrap=int(1100 * self._scale))
         with dpg.child_window(tag=_RUNS_HOST, height=int(150 * self._scale)):
             pass
 
         dpg.add_spacer(height=4)
         dpg.add_text("", tag=_DIFF_SUMMARY, color=(150, 150, 150))
+        # Above the panes because the Apply buttons are in their header rows, and because
+        # a button that is greyed out has to say why somewhere a click cannot reach.
+        dpg.add_text("", tag=_APPLY_HINT, color=(150, 150, 150),
+                     wrap=int(1100 * self._scale))
         self._build_panes()
         with dpg.group(horizontal=True):
             dpg.add_button(label="Save as Reference",
                            callback=self._on_save_reference_clicked)
+            # The way back. "My text" is seeded from the reference and then overwritten
+            # by typing, by "-> mine" and by the row menu's "Convert to reference and
+            # edit"; before this the only undo was reselecting the recording, which
+            # throws away the rest of the screen with it.
+            dpg.add_button(label="Revert to saved",
+                           callback=self._on_revert_reference_clicked)
             dpg.add_button(label="Mark correct as-is",
                            callback=self._on_mark_correct_clicked)
+            # Which of the three states the buffer is in, next to the button that would
+            # change it -- so "did I save that?" is answered on screen rather than by
+            # pressing Save again. See reference_status.
+            dpg.add_text("", tag=_REF_LABEL, color=(150, 150, 150))
             # Explicit rather than clever: the Cleanup tab can pull the selection
             # itself, but the direction people actually want is "I am looking at this
             # phrase, take it there".
@@ -1190,9 +1414,9 @@ class _Review:
             dpg.add_table_column(init_width_or_weight=1)
             dpg.add_table_column(init_width_or_weight=1)
             with dpg.table_row():
-                for source_tag, host_tag, diff_tag, mine_tag, side in (
-                    (_L_SOURCE, _L_HOST, _L_DIFF, _L_MINE, "left"),
-                    (_R_SOURCE, _R_HOST, _R_DIFF, _R_MINE, "right"),
+                for source_tag, host_tag, diff_tag, mine_tag, apply_tag, side in (
+                    (_L_SOURCE, _L_HOST, _L_DIFF, _L_MINE, _L_APPLY, "left"),
+                    (_R_SOURCE, _R_HOST, _R_DIFF, _R_MINE, _R_APPLY, "right"),
                 ):
                     with dpg.group():
                         with dpg.group(horizontal=True):
@@ -1205,6 +1429,14 @@ class _Review:
                                            user_data=side)
                             dpg.add_button(label="-> mine",
                                            callback=self._on_use_as_mine_clicked,
+                                           user_data=side)
+                            # Disabled until the app says something is armed -- see
+                            # _refresh_apply. The label says where it goes, because
+                            # "Apply" alone next to Copy reads like it applies something
+                            # to this window.
+                            dpg.add_button(label="Apply -> window", tag=apply_tag,
+                                           enabled=False,
+                                           callback=self._on_apply_clicked,
                                            user_data=side)
                         with dpg.child_window(tag=host_tag, height=height):
                             dpg.add_input_text(tag=mine_tag, multiline=True, width=-1,
@@ -1328,7 +1560,12 @@ class _Review:
                         user_data=index,
                     )
                     dpg.add_text(preview_text(text))
-                    dpg.add_text(archive.verdict(entry))
+                    # Tagged for the same reason the Rating cell below it is: making a
+                    # decode the reference changes this recording's verdict, and
+                    # repopulating a table of hundreds of rows to show it would reset the
+                    # selection and whatever is in "My text".
+                    dpg.add_text(archive.verdict(entry),
+                                 tag=self._verdict_cell_tag(index))
                     # Tagged so a rating saved from the buttons above can update this one
                     # cell, rather than repopulating a table of hundreds of rows (which
                     # would also reset the selection and the editable text).
@@ -1346,6 +1583,18 @@ class _Review:
     @staticmethod
     def _rating_cell_tag(index: int) -> str:
         return f"review_row_rating_{index}"
+
+    @staticmethod
+    def _verdict_cell_tag(index: int) -> str:
+        return f"review_row_verdict_{index}"
+
+    @staticmethod
+    def _run_row_tag(index: int) -> str:
+        return f"review_run_row_{index}"
+
+    @staticmethod
+    def _run_ref_cell_tag(index: int) -> str:
+        return f"review_run_ref_{index}"
 
     def _highlight_row(self, index: int) -> None:
         """Light up row `index` and clear whichever row was lit before it.
@@ -1374,10 +1623,78 @@ class _Review:
         # The editable box starts from the recorded correction, or from the transcript if
         # there is none: the common case is "this is nearly right, fix a word", not "type
         # it out again".
-        self._my_text = archive.entry_correction(entry) or text
+        self._reference = archive.entry_correction(entry)
+        self._my_text = self._reference or text
         dpg.set_value(_STATUS, "")
+        self._set_reference_status()
         self._refresh_raw_capture_option()
+        # After `_reference`: `_populate_runs` marks the Ref column from it.
         self._load_decodes(reset_panes=True)
+
+    def _set_reference_status(self) -> None:
+        """Repaint the one line that says whether "My text" is what is saved. Called from
+        everywhere the buffer or the saved reference can move -- selection, typing,
+        "-> mine", a save, a revert -- because an indicator that is only sometimes right
+        is worse than none."""
+        self._dpg.set_value(_REF_LABEL,
+                            reference_status(self._my_text, self._reference))
+
+    def _after_reference_write(self, index: int | None = None) -> None:
+        """Repaint exactly what a newly saved reference changed, and nothing else.
+
+        Not `_reload_keeping_selection()`: that rebuilds a table of hundreds of rows and
+        goes back through `_select`, which resets "My text" -- the same reason the rating
+        buttons repaint one cell through `_rating_cell_tag` instead. What actually moved
+        is this recording's `correction`, so: the `Entry`'s cached record (it is a
+        snapshot taken when the row was loaded, so `entry_correction` on the old object
+        would keep answering with the pre-write value), the Ref column on *every* decode
+        row (the previous reference row loses its mark as the new one gains it), this
+        recording's verdict in two places, the status line, and any pane pointed at
+        `Reference (saved)`.
+
+        `index`, when given, is the decode the reference was taken from -- used only to
+        say so in the log.
+        """
+        dpg = self._dpg
+        self._refresh_selected_entry()
+        self._reference = (None if self._selected is None
+                           else archive.entry_correction(self._selected))
+        for row, decode in enumerate(self._decodes):
+            tag = self._run_ref_cell_tag(row)
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, reference_text(decode, self._reference))
+        if self._selected is not None:
+            verdict = archive.verdict(self._selected)
+            dpg.set_value(_SELECTED_LABEL, f"{self._selected.stem}   ({verdict})")
+            if self._selected_index is not None:
+                tag = self._verdict_cell_tag(self._selected_index)
+                if dpg.does_item_exist(tag):
+                    dpg.set_value(tag, verdict)
+            log.info("review: reference for %s is now %s (%d chars)",
+                     self._selected.stem,
+                     "decode #%d" % (index + 1) if index is not None else "my text",
+                     len(self._reference or ""))
+        self._set_reference_status()
+        self._render_panes()
+
+    def _refresh_selected_entry(self) -> None:
+        """Re-read the selected recording's `Entry` in place, so its cached record
+        reflects a write just made through `archive`.
+
+        `archive.entry_for` returns a new object; both `_rows` and `_visible` hold the old
+        one (`_visible` is a filtered view over the same tuples), so both are repointed,
+        or the next `_populate_table` would paint a stale verdict.
+        """
+        if self._selected is None:
+            return
+        fresh = archive.entry_for(self._data_dir, self._selected.stem)
+        if fresh is None:
+            return
+        for bucket in (self._rows, self._visible):
+            for position, (entry, text) in enumerate(bucket):
+                if entry.stem == fresh.stem:
+                    bucket[position] = (fresh, text)
+        self._selected = fresh
 
     def _refresh_raw_capture_option(self) -> None:
         """Show or hide the "decode from the raw capture instead" checkbox for whichever
@@ -1442,6 +1759,7 @@ class _Review:
     def _populate_runs(self) -> None:
         dpg = self._dpg
         dpg.delete_item(_RUNS_HOST, children_only=True)
+        self._delete_run_menus()
         if not self._decodes:
             dpg.add_text("No decodes recorded for this recording.",
                          parent=_RUNS_HOST, color=(150, 150, 150))
@@ -1457,7 +1775,7 @@ class _Review:
         with dpg.table(parent=_RUNS_HOST, header_row=True, row_background=True,
                        policy=dpg.mvTable_SizingStretchProp, resizable=True):
             dpg.add_table_column(label="#", width_fixed=True,
-                                 init_width_or_weight=int(30 * self._scale))
+                                 init_width_or_weight=int(40 * self._scale))
             dpg.add_table_column(label="When", width_fixed=True,
                                  init_width_or_weight=int(145 * self._scale))
             dpg.add_table_column(label="Source", width_fixed=True,
@@ -1471,9 +1789,23 @@ class _Review:
                                  init_width_or_weight=int(60 * self._scale))
             dpg.add_table_column(label="Chars", width_fixed=True,
                                  init_width_or_weight=int(55 * self._scale))
+            dpg.add_table_column(label="Ref", width_fixed=True,
+                                 init_width_or_weight=int(45 * self._scale))
             for index, decode in enumerate(self._decodes):
                 with dpg.table_row():
-                    dpg.add_text(f"#{index + 1}")
+                    # A selectable rather than a plain `add_text` for the `#` cell, and
+                    # `span_columns=True` so the whole row is the hover target: a
+                    # `dpg.popup` has to hang off a real clickable item. Measured against
+                    # dearpygui 2.3.1 rather than assumed -- `dpg.popup(parent=<table_row>)`
+                    # is refused outright ("Item Handler Registry includes inapplicable
+                    # handler: mvClickedHandler"), and the popup created here is a
+                    # top-level window in the item tree (`parent: None`), not a fourth
+                    # cell, so the row still lays out as the columns declared above.
+                    dpg.add_selectable(label=f"#{index + 1}",
+                                       tag=self._run_row_tag(index), span_columns=True,
+                                       callback=self._on_run_row_clicked,
+                                       user_data=index)
+                    self._build_run_menu(index, decode)
                     dpg.add_text(when_text(decode))
                     dpg.add_text(str(decode.get("source") or "—"))
                     dpg.add_text(str(decode.get("preset") or "—"))
@@ -1481,6 +1813,66 @@ class _Review:
                     dpg.add_text(settings_summary(decode.get("settings"), keys))
                     dpg.add_text(ms_text(decode.get("asr_ms")))
                     dpg.add_text(str(len(decode.get("text") or "")))
+                    dpg.add_text(reference_text(decode, self._reference),
+                                 tag=self._run_ref_cell_tag(index))
+
+    def _build_run_menu(self, index: int, decode: dict) -> None:
+        """The right-click menu on one decode row.
+
+        The reason this exists at all: **a reference is usually a decode, not a typed
+        correction.** Most of the time the good text is already on file -- it came out of
+        a Run under other settings -- and turning it into the reference used to be three
+        deliberate steps (point a pane at it, "-> mine", "Save as Reference"). One click
+        here, or one click and an edit, is the same write through the same two archive
+        functions.
+
+        Built per row and torn down by `_delete_run_menus` on the next `_populate_runs`
+        -- *not* by the table's own `delete_item`, for the measured reason in the comment
+        at the end of this method. The items are `add_selectable`s because that is Dear
+        PyGui's own idiom for a popup menu (see its `demo.py`); the leading `add_text` is
+        the row it belongs to, since a popup opens away from the row that spawned it and
+        there is otherwise nothing on screen saying which decode is about to be written.
+        """
+        dpg = self._dpg
+        row = self._run_row_tag(index)
+        with dpg.popup(row, mousebutton=dpg.mvMouseButton_Right) as popup:
+            dpg.add_text(decode_label(index, decode))
+            dpg.add_separator()
+            dpg.add_selectable(label="Make this the reference",
+                               callback=self._on_make_reference_clicked,
+                               user_data=index)
+            dpg.add_selectable(label="Convert to reference and edit",
+                               callback=self._on_convert_reference_clicked,
+                               user_data=index)
+            dpg.add_separator()
+            dpg.add_selectable(label="Copy text",
+                               callback=self._on_copy_decode_clicked, user_data=index)
+            dpg.add_selectable(label="Show in the left pane",
+                               callback=self._on_show_decode_clicked,
+                               user_data=(index, "left"))
+            dpg.add_selectable(label="Show in the right pane",
+                               callback=self._on_show_decode_clicked,
+                               user_data=(index, "right"))
+        # `dpg.popup` builds *two* things that are not children of the row: a top-level
+        # window (`parent: None` in the item tree, which is also why it is not a fourth
+        # cell) and an item-handler registry bound to the row, carrying the clicked
+        # handler that shows the window. Measured against dearpygui 2.3.1 rather than
+        # assumed: three repopulates of a three-row table went from 3 to 9 registries and
+        # from 3 to 9 popup windows, because `delete_item(_RUNS_HOST, children_only=True)`
+        # takes neither -- and this table is rebuilt on every selection, in a window that
+        # is now never closed. Deleting the popup does take its items with it, but leaves
+        # the registry, so both ids are kept and both are deleted next time round.
+        self._run_menus.append((popup, dpg.get_item_info(row).get("handlers")))
+
+    def _delete_run_menus(self) -> None:
+        """Drop the previous rows' popups and their handler registries. Called from
+        `_populate_runs` before it builds new ones -- see `_build_run_menu` for what
+        Dear PyGui leaves behind and why this is not free."""
+        dpg = self._dpg
+        for item in (i for pair in self._run_menus for i in pair):
+            if item is not None and dpg.does_item_exist(item):
+                dpg.delete_item(item)
+        self._run_menus = []
 
     # ------------------------------------------------------------------ the two panes
     def _decode_index(self, label: str) -> int | None:
@@ -1529,6 +1921,33 @@ class _Review:
         self._render_summary()
         self._render_pane("left")
         self._render_pane("right")
+        self._refresh_apply()
+
+    def _target_alive(self) -> bool:
+        """Whether the armed window still exists. Asked of Windows on every refresh
+        rather than cached: the whole point of the check is that the window can go away
+        while this one sits there hidden."""
+        target = self._apply_target
+        return bool(target is not None and target.hwnd and W.IsWindow(target.hwnd))
+
+    def _refresh_apply(self) -> None:
+        """Repaint the Apply hint and each button's enabled state.
+
+        Both buttons, because the two panes can differ on the only per-pane condition
+        (an empty pane), and cheap enough to run on every pane repaint and every
+        keystroke in "My text": two `configure_item`s, one `set_value` and one
+        `IsWindow`.
+        """
+        dpg = self._dpg
+        if dpg is None or not dpg.does_item_exist(_APPLY_HINT):
+            return  # not built yet
+        alive = self._target_alive()
+        dpg.set_value(_APPLY_HINT, apply_hint(self._apply_target, target_alive=alive,
+                                              reason=self._apply_reason))
+        for side, tag in (("left", _L_APPLY), ("right", _R_APPLY)):
+            text = self._pane_text(self._pane_label(side))
+            blocked = apply_blocked_reason(self._apply_target, text, target_alive=alive)
+            dpg.configure_item(tag, enabled=blocked is None)
 
     def _render_summary(self) -> None:
         left, right = self._left, self._right
@@ -1586,6 +2005,7 @@ class _Review:
         wrapped = textdiff.soft_wrap(text, self._mine_wrap_width())
         for tag in (_L_MINE, _R_MINE):
             self._dpg.set_value(tag, wrapped)
+        self._set_reference_status()
         self._render_panes()
 
     # ------------------------------------------------------------------ settings panel
@@ -1625,7 +2045,7 @@ class _Review:
     def _on_hide_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """The Hide button and Escape. Queued rather than done here for the same reason
         the WM_CLOSE handler queues it: this runs inside Dear PyGui's own frame."""
-        self._commands.put("hide")
+        self._commands.put(("hide", {}))
 
     def _on_rating_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """One of the three rating buttons. `user_data` is the token, not the label --
@@ -1674,9 +2094,14 @@ class _Review:
         one being typed into would delete the widget mid-keystroke."""
         self._my_text = textdiff.unwrap(app_data or "")
         other = "right" if user_data == "left" else "left"
+        # One set_value against a cached string -- `_reference` is not re-read from disk
+        # per keystroke, which is why it is cached at all.
+        self._set_reference_status()
         self._render_summary()
         if self._pane_label(other) != MY_TEXT:
             self._render_pane(other)
+        # An empty pane cannot be applied, and this is where it stops being empty.
+        self._refresh_apply()
 
     def _on_copy_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """That pane's text to the system clipboard. The coloured panes are `add_text`
@@ -1700,6 +2125,63 @@ class _Review:
             return
         self._set_my_text(self._pane_text(label))
         self._status(f"copied {label} into my text")
+
+    def _on_apply_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Paste this pane's text over the last dictation, in the window it went into.
+
+        The paste itself belongs to the running app -- it is the process that remembers
+        the target, holds the verified selection and owns the worker thread everything
+        else is serialised on -- so this is one loopback request and a status line
+        (`reviewipc.send_apply`). Nothing here is written to `dataset/`: Apply is not a
+        verdict, and "Save as Reference" is still the only thing that records one.
+
+        Blocked rather than queued while a decode is in flight, because both would want
+        the app's worker thread and the render thread is the one that would wait.
+
+        This blocks the render thread for the round trip -- measured well under a second
+        for a paste of this size (see config.py's REVIEW_APPLY_TIMEOUT_SEC, which only
+        bounds a hang). Unlike Run, which can take minutes and therefore has a worker
+        thread and a progress bar, a click that pauses for a few hundred milliseconds is
+        not worth a second concurrency mechanism.
+        """
+        label = self._pane_label(user_data)
+        text = self._pane_text(label)
+        if self._run is not None and not self._run.done:
+            self._status("a decode is running -- wait for it to finish")
+            return
+        blocked = apply_blocked_reason(self._apply_target, text,
+                                       target_alive=self._target_alive())
+        if blocked is not None:
+            self._status(f"cannot apply: {blocked}")
+            self._refresh_apply()
+            return
+        log.info("review: applying %d chars from %s to %r", len(text), label,
+                 self._apply_target.title)
+        response = reviewipc.send_apply(
+            text, host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_IPC_PORT,
+            timeout=cfg.REVIEW_APPLY_TIMEOUT_SEC)
+        if response is None:
+            # Nothing listening: no PushToTalk, or it went away since it armed this.
+            self._apply_target, self._apply_reason = None, "PushToTalk is not running"
+            self._refresh_apply()
+            self._status("cannot apply: PushToTalk is not running")
+            return
+        if not response.get("ok"):
+            # Left armed on purpose: most refusals are momentary ("a dictation is in
+            # progress"), and the app is the authority on the ones that are not -- it
+            # will refuse again with the same reason rather than pasting anywhere wrong.
+            self._status(f"could not apply: {response.get('error') or 'refused'}")
+            return
+        target = response.get("target")
+        if isinstance(target, dict):
+            # The app re-armed itself on what it just pasted, so a second Apply needs no
+            # second F2.
+            self._absorb_payload(target)
+        else:
+            self._refresh_apply()
+        where = str(response.get("target_title") or "the target window")
+        self._status(f"applied {label} to {where} "
+                     f"({response.get('chars', len(text))} chars)")
 
     def _on_play_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         audio = self._audio_for_selected()
@@ -1737,6 +2219,158 @@ class _Review:
         saved = archive.confirm_correct(self._selected)
         self._reload_keeping_selection()
         self._status(f"saved the transcript as the reference in {saved.name}")
+
+    def _on_revert_reference_clicked(self, sender=None, app_data=None,
+                                     user_data=None) -> None:
+        """Put the saved reference back into "My text", discarding whatever is in the box.
+
+        The way back the buffer did not have: it is seeded from the reference on
+        selection and then overwritten by typing, by "-> mine" and by the context menu's
+        "Convert to reference and edit", and until now nothing short of reselecting the
+        recording could undo that -- which also throws away the rest of the screen's
+        state. Reads the cached `_reference`, so "there is none" is answered with no disk
+        read.
+        """
+        if self._selected is None:
+            self._status("nothing selected")
+            return
+        if self._reference is None:
+            self._status("no reference saved for this recording yet -- "
+                         "nothing to revert to")
+            return
+        self._set_my_text(self._reference)
+        self._status("my text reset to the saved reference")
+
+    # ------------------------------------------- the decode row's right-click menu
+    def _decode_at(self, user_data) -> dict | None:
+        """The decode a menu item's `user_data` names, or None with the reason on screen.
+
+        Every item on that menu is built against a row of the table as it was when
+        `_populate_runs` last ran, and the table is rebuilt whenever the selection or the
+        decode list changes -- so an out-of-range index means the menu outlived its rows,
+        which is something to report rather than to index into.
+        """
+        if self._selected is None:
+            self._status("nothing selected")
+            return None
+        index = int(user_data)
+        if not 0 <= index < len(self._decodes):
+            self._status("that decode is no longer on screen -- rescan and try again")
+            return None
+        return self._decodes[index]
+
+    def _on_run_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """A left click on a decode row.
+
+        Deliberately not a selector: the pane combos are the one mechanism for choosing
+        what is compared (see CLAUDE.md's repair-bench decision), and reviving a second
+        one here is exactly what that decision refused. The row is a selectable only
+        because a `dpg.popup` needs a clickable item to hang off, so the click is answered
+        by clearing the highlight it just set and saying where the actions are -- silence
+        would read as a dead row.
+        """
+        tag = self._run_row_tag(int(user_data)) if user_data is not None else None
+        if tag is not None and self._dpg.does_item_exist(tag):
+            self._dpg.set_value(tag, False)
+        self._status("right-click a decode row for reference actions")
+
+    def _on_make_reference_clicked(self, sender=None, app_data=None,
+                                   user_data=None) -> None:
+        """One click: this decode's text becomes the recording's reference.
+
+        The point of the whole menu. A reference is usually *a decode that came out right
+        under other settings*, not a hand-typed correction, and that case deserves one
+        click rather than "point a pane at it, -> mine, Save as Reference".
+
+        `confirm_correct` when the decode is what the recording already transcribed to,
+        `write_correction` otherwise -- the same two functions `ptt fix` and the two
+        buttons below the panes call, still the only two ways a verdict is recorded. The
+        branch is what keeps `archive.verdict`'s three states meaning what they mean:
+        marking the live transcript as the reference is "confirmed", marking a different
+        decode is "corrected", and reaching the first through `write_correction` would
+        land the same bytes in the same field by a route that does not say which of the
+        two happened.
+        """
+        decode = self._decode_at(user_data)
+        if decode is None:
+            return
+        text = decode.get("text") or ""
+        if not text.strip():
+            self._status("that decode is empty -- nothing to save as the reference")
+            return
+        transcript = archive.entry_text(self._selected)
+        try:
+            if text.strip() == transcript.strip():
+                saved = archive.confirm_correct(self._selected)
+                what = "the transcript"
+            else:
+                saved = archive.write_correction(self._selected, text)
+                what = f"decode #{int(user_data) + 1}"
+        except Exception as exc:  # noqa: BLE001 -- reported in the window, not raised
+            log.exception("saving the reference for %s failed", self._selected.stem)
+            self._status(f"could not save the reference: {exc}")
+            return
+        # The buffer follows the reference, so the indicator does not immediately claim
+        # an unsaved edit nobody made.
+        self._set_my_text(archive.entry_correction(self._selected) or text.strip())
+        self._after_reference_write(int(user_data))
+        self._status(f"{what} is now the reference in {saved.name}")
+
+    def _on_convert_reference_clicked(self, sender=None, app_data=None,
+                                      user_data=None) -> None:
+        """Load this decode into "My text" and leave the person in it -- **without
+        saving**.
+
+        The owner's second phrasing, "там я уже редактирую": the decode is nearly right
+        and wants a word changed before it is kept. Writing it first and then letting it
+        be edited would record a verdict nobody has reached yet, and would make the
+        difference between the two menu items invisible. So this only fills the buffer,
+        the status line says in so many words that nothing was written, and the indicator
+        beside "Save as Reference" immediately reads "differs ... (unsaved)".
+
+        Identical in effect to pointing a pane at the decode and pressing "-> mine",
+        which is the point: that path still exists, this one is one click from the row.
+        """
+        decode = self._decode_at(user_data)
+        if decode is None:
+            return
+        self._set_my_text((decode.get("text") or "").strip())
+        self._status(f"decode #{int(user_data) + 1} loaded into my text -- "
+                     "not saved yet, press Save as Reference to keep it")
+
+    def _on_copy_decode_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """That decode's text to the clipboard, without pointing a pane at it first --
+        the same service the per-pane Copy button does, one click from the row."""
+        decode = self._decode_at(user_data)
+        if decode is None:
+            return
+        try:
+            self._dpg.set_clipboard_text((decode.get("text") or "").strip())
+        except Exception as exc:  # noqa: BLE001 -- surfaced in the window
+            self._status(f"could not copy: {exc}")
+            return
+        self._status(f"copied decode #{int(user_data) + 1} to the clipboard")
+
+    def _on_show_decode_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Point one pane at this decode.
+
+        Not a second selection mechanism: it sets the very same pane label the combo
+        holds, and syncs the combo, so there is still one piece of state and one way of
+        reading it -- this is a second way of *typing* it, from the row you are already
+        looking at.
+        """
+        index, side = user_data
+        decode = self._decode_at(index)
+        if decode is None:
+            return
+        label = decode_label(int(index), decode)
+        if side == "left":
+            self._left = label
+        else:
+            self._right = label
+        self._sync_pane_combos(pane_options(self._decodes))
+        self._render_panes()
+        self._status(f"{label} shown in the {side} pane")
 
     # ------------------------------------------------------------------ Run
     def _on_run_clicked(self, sender=None, app_data=None, user_data=None) -> None:

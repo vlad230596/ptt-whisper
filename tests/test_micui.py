@@ -287,6 +287,17 @@ def test_combine_save_hints(asr_hint, capture_hint, expected) -> None:
     assert micui._combine_save_hints(asr_hint, capture_hint) == expected
 
 
+def test_combine_save_hints_joins_all_three_groups() -> None:
+    """Variadic since the model-lifetime pair became the third group under this one
+    button -- see _MODEL_FIELDS."""
+    assert micui._combine_save_hints(
+        "compute_type: restart PushToTalk to apply",
+        "Nothing changed.",
+        "model_policy: applies to the next dictation",
+    ) == ("compute_type: restart PushToTalk to apply; "
+          "model_policy: applies to the next dictation")
+
+
 # ------------------------------------------------------------------ batch_mode combo
 class _FakeDpg:
     """Just enough of the dearpygui surface for `_footer` / the ASR save button / the
@@ -325,6 +336,7 @@ def test_on_batch_mode_changed_hides_and_shows_the_batch_above_row(chooser) -> N
 def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file) -> None:
     chooser._refresh_asr_snapshot()
     chooser._refresh_capture_snapshot()
+    chooser._refresh_model_snapshot()
     snapshot = chooser._asr_snapshot
     chooser._dpg = _FakeDpg({
         micui._ASR_COMPUTE: "int8",
@@ -335,6 +347,8 @@ def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file)
         micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
         micui._ASR_AUDIO_SOURCE: snapshot["audio_source"][0],
         micui._ASR_RAW_KEEP: chooser._capture_snapshot["raw_capture_keep"][0],
+        micui._ASR_MODEL_POLICY: chooser._model_snapshot["model_policy"][0],
+        micui._ASR_MODEL_IDLE: chooser._model_snapshot["model_idle_min"][0],
     })
     chooser._on_asr_save_clicked()
     assert "restart PushToTalk to apply" in chooser._dpg.values[micui._ASR_HINT]
@@ -346,6 +360,7 @@ def test_on_asr_save_clicked_also_saves_raw_capture_keep(chooser, settings_file)
     field must land when both are touched in the same click."""
     chooser._refresh_asr_snapshot()
     chooser._refresh_capture_snapshot()
+    chooser._refresh_model_snapshot()
     snapshot = chooser._asr_snapshot
     chooser._dpg = _FakeDpg({
         micui._ASR_COMPUTE: snapshot["compute_type"][0],
@@ -356,12 +371,123 @@ def test_on_asr_save_clicked_also_saves_raw_capture_keep(chooser, settings_file)
         micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
         micui._ASR_AUDIO_SOURCE: snapshot["audio_source"][0],
         micui._ASR_RAW_KEEP: 10,
+        micui._ASR_MODEL_POLICY: chooser._model_snapshot["model_policy"][0],
+        micui._ASR_MODEL_IDLE: chooser._model_snapshot["model_idle_min"][0],
     })
     chooser._on_asr_save_clicked()
     hint = chooser._dpg.values[micui._ASR_HINT]
     assert "applies to the next dictation" in hint
     assert "restart" not in hint
     assert settings.effective_raw_capture_keep() == (10, settings.SETTINGS_SOURCE)
+
+
+# ------------------------------------------------------------------ model lifetime
+def test_model_snapshot_reflects_the_effective_settings(chooser, settings_file) -> None:
+    chooser._refresh_model_snapshot()
+    assert chooser._model_snapshot["model_policy"] == (cfg.MODEL_POLICY,
+                                                       settings.CONFIG_SOURCE)
+    assert chooser._model_snapshot["model_idle_min"] == (cfg.MODEL_IDLE_MIN,
+                                                        settings.CONFIG_SOURCE)
+
+
+def test_model_snapshot_picks_up_an_existing_override(chooser, settings_file) -> None:
+    settings.set_model_override(model_policy="always")
+    chooser._refresh_model_snapshot()
+    assert chooser._model_snapshot["model_policy"] == ("always",
+                                                       settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("policy,visible", [
+    ("always", False), ("cached", True), ("per_dictation", False),
+])
+def test_model_idle_visible_only_for_cached(policy, visible) -> None:
+    assert micui._model_idle_visible(policy) is visible
+
+
+def test_on_model_policy_changed_hides_and_shows_the_idle_row(chooser) -> None:
+    chooser._dpg = _FakeDpg()
+    chooser._on_model_policy_changed(app_data="always")
+    assert chooser._dpg.configured[micui._ASR_MODEL_IDLE_ROW] == {"show": False}
+    chooser._on_model_policy_changed(app_data="cached")
+    assert chooser._dpg.configured[micui._ASR_MODEL_IDLE_ROW] == {"show": True}
+
+
+def test_applying_model_values_saves_and_says_it_is_live(chooser, settings_file) -> None:
+    chooser._refresh_model_snapshot()
+    hint = chooser._apply_model_values("per_dictation", cfg.MODEL_IDLE_MIN)
+    assert hint == "model_policy: applies to the next dictation"
+    assert settings.effective_model_policy() == ("per_dictation",
+                                                 settings.SETTINGS_SOURCE)
+
+
+def test_applying_unchanged_model_values_saves_nothing(chooser, settings_file) -> None:
+    chooser._refresh_model_snapshot()
+    hint = chooser._apply_model_values(cfg.MODEL_POLICY, cfg.MODEL_IDLE_MIN)
+    assert hint == "Nothing changed."
+    assert not settings_file.exists()
+
+
+def test_saving_updates_the_model_snapshot_so_a_second_save_is_a_no_op(
+    chooser, settings_file,
+) -> None:
+    chooser._refresh_model_snapshot()
+    chooser._apply_model_values("always", 30)
+    assert chooser._apply_model_values("always", 30) == "Nothing changed."
+
+
+def test_an_invalid_idle_min_is_reported_in_the_hint_rather_than_raised(
+    chooser, settings_file,
+) -> None:
+    """Same as the ASR tab: a bad value typed into a field is a line under the button,
+    not a traceback out of a Dear PyGui callback."""
+    chooser._refresh_model_snapshot()
+    hint = chooser._apply_model_values(cfg.MODEL_POLICY, 0)
+    assert hint.startswith("Could not save:")
+    assert not settings_file.exists()
+
+
+def test_a_fractional_idle_min_still_opens_on_a_saveable_number(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    """0.5 minutes is hand-written (it is what makes the watchdog testable), the field is
+    whole minutes, and int(0.5) is 0 -- the one value set_model_override() rejects. So the
+    widget must open on 1, not on a number that cannot be saved."""
+    settings.set_model_override(model_idle_min=0.5)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.values[micui._ASR_MODEL_IDLE] == 1
+
+
+def test_the_model_fields_are_not_asr_fields() -> None:
+    """They go through settings.set_model_override(), not set_asr_override() -- see the
+    _MODEL_FIELDS comment in micui.py."""
+    assert set(micui._MODEL_FIELDS).isdisjoint(micui._ASR_FIELDS)
+    assert set(micui._MODEL_FIELDS).isdisjoint(micui._CAPTURE_FIELDS)
+
+
+def test_on_asr_save_clicked_also_saves_the_model_policy(chooser, settings_file) -> None:
+    """One Save button, three settings.py calls."""
+    chooser._refresh_asr_snapshot()
+    chooser._refresh_capture_snapshot()
+    chooser._refresh_model_snapshot()
+    snapshot = chooser._asr_snapshot
+    chooser._dpg = _FakeDpg({
+        micui._ASR_COMPUTE: snapshot["compute_type"][0],
+        micui._ASR_MODEL_DIR: snapshot["model_dir"][0],
+        micui._ASR_BATCH_MODE: snapshot["batch_mode"][0],
+        micui._ASR_BATCH_ABOVE: snapshot["batch_above_sec"][0],
+        micui._ASR_BATCH_SIZE: snapshot["batch_size"][0],
+        micui._ASR_SPEECH_PAD: snapshot["speech_pad_ms"][0],
+        micui._ASR_AUDIO_SOURCE: snapshot["audio_source"][0],
+        micui._ASR_RAW_KEEP: chooser._capture_snapshot["raw_capture_keep"][0],
+        micui._ASR_MODEL_POLICY: "per_dictation",
+        micui._ASR_MODEL_IDLE: 5,
+    })
+    chooser._on_asr_save_clicked()
+    assert settings.effective_model_policy() == ("per_dictation",
+                                                 settings.SETTINGS_SOURCE)
+    assert settings.effective_model_idle_min() == (5, settings.SETTINGS_SOURCE)
+    assert "model_policy" in chooser._dpg.values[micui._ASR_HINT]
+    assert micui._ASR_MODEL_POLICY in chooser._dpg.values
 
 
 # ------------------------------------------------------------------ mic reset
@@ -567,6 +693,8 @@ def test_model_widgets_live_under_the_model_tab(chooser, monkeypatch) -> None:
     for tag in (micui._ASR_COMPUTE, micui._ASR_MODEL_DIR, micui._ASR_BATCH_MODE,
                micui._ASR_BATCH_ABOVE_ROW, micui._ASR_BATCH_ABOVE, micui._ASR_BATCH_SIZE,
                micui._ASR_AUDIO_SOURCE, micui._ASR_RAW_KEEP,
+               micui._ASR_MODEL_POLICY, micui._ASR_MODEL_IDLE_ROW,
+               micui._ASR_MODEL_IDLE,
                micui._ASR_SOURCES, micui._ASR_HINT):
         assert dpg.tag_tab[tag] == "Model"
 
@@ -595,6 +723,24 @@ def test_batch_above_row_starts_visible_when_override_is_adaptive(
     settings.set_asr_override(batch_mode="adaptive")
     dpg = _run_build(chooser, monkeypatch)
     assert dpg.item_config[micui._ASR_BATCH_ABOVE_ROW] == {"show": True}
+
+
+def test_the_idle_row_starts_visible_for_the_default_cached_policy(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    """`MODEL_POLICY`'s default is `"cached"`, the one policy that actually waits -- so
+    the idle-minutes row is on screen out of the box."""
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ASR_MODEL_IDLE_ROW] == {"show": True}
+
+
+@pytest.mark.parametrize("policy", ["always", "per_dictation"])
+def test_the_idle_row_starts_hidden_for_the_other_policies(
+    chooser, settings_file, monkeypatch, policy,
+) -> None:
+    settings.set_model_override(model_policy=policy)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ASR_MODEL_IDLE_ROW] == {"show": False}
 
 
 def test_build_creates_exactly_three_tabs_in_order(chooser, monkeypatch) -> None:

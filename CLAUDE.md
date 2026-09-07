@@ -3,8 +3,11 @@
 Local Russian push-to-talk dictation for Windows 11. Hold F1, speak, release — the
 recognised text is pasted into the window that was focused when you started speaking.
 Press F2 afterwards to show the review window on that dictation — replay it, rate it,
-correct it, decode it again under other settings — and F2 again to hide it. Nothing leaves
-the machine.
+correct it, decode it again under other settings — and F2 again to hide it. F2 also goes
+back and **selects what it just pasted**, in the window it went into, so the review
+window's Apply button can paste a repaired version straight over it. No audio and
+no text ever leaves the machine; the only thing that goes out is a `git fetch` asking
+whether this checkout is behind `origin/main` — described below, and switchable off.
 
 User-facing documentation is [README.md](README.md); ideas not yet done are in
 [BACKLOG.md](BACKLOG.md); installing on another machine is
@@ -17,7 +20,12 @@ broken, and why each decision is what it is.
 
 Set by the project owner and not up for silent revision:
 
-- **Fully local.** No cloud STT, no telemetry.
+- **Fully local.** No cloud STT, no telemetry. **One named exception, added
+  2026-09-07 and switchable off:** the update check. On a git checkout -- the normal case
+  -- it is a `git fetch` and a local commit count, carrying nothing about the user, the
+  machine or the dictations; on an install with no `.git` it is one anonymous GET of the
+  public GitHub releases API. See *"A new version" means commits on `origin/main`* below
+  for what goes out and why that bullet and this one are not in conflict.
 - **GPU inference** on an RTX 5080 (Blackwell, sm_120 / CC 12.0).
 - **Model `large-v3`**, Russian, with English technical terms coming out in latin script
   and correct case.
@@ -35,7 +43,7 @@ below under *History*.
 
 | Layer | Component | Version |
 |---|---|---|
-| ASR | faster-whisper (CTranslate2), model resident in VRAM | 1.2.1 / ct2 4.8.1 |
+| ASR | faster-whisper (CTranslate2), model in VRAM for as long as `MODEL_POLICY` says | 1.2.1 / ct2 4.8.1 |
 | Model | faster-whisper-large-v3, float16, local copy | 2.88 GB |
 | CUDA | cuBLAS + cuDNN from pip, no toolkit installed | cu12 ≥12.8 / cudnn ≥9.7 |
 | Audio in | sounddevice (PortAudio, WASAPI first) | 0.5.5 |
@@ -48,31 +56,36 @@ below under *History*.
 No pywin32, no AutoHotkey, no external processes on the dictation path. The one
 exception is deliberate and quarantined: the review window's experimental Cleanup
 tab runs a `llama-server` child while that tab is open -- see the decision below
-and LOCAL_LLM.md.
+and LOCAL_LLM.md. Nothing here talks to the network either, with one equally named
+exception: the update check -- a `git fetch` on a checkout, and on an install with no
+`.git` one anonymous GET on stdlib `urllib`. No new dependency either way; the update
+*action* shells out to `git` and `uv`, both of which the project already requires. See the
+two update decisions below.
 
 ## Layout
 
 ```
-D:\Git\ptt-whisper\
+D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             859 unit + integration tests, pytest  (all green)
+├─ tests\             1379 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
 ├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 2)
-├─ logs\              pushtotalk.log (rotating)
-├─ assets\            generated .ico files
+├─ logs\              pushtotalk.log (rotating) + update.log + update_state.json (see the update check)
+├─ assets\            generated .ico files (idle, recording, update-badged)
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
 ├─ .gitattributes     one line: export-subst on pushtotalk/_build_stamp.txt (see version.py)
-├─ settings.json      written by the app: mic + ASR + the two hotkey overrides (absent until any is set)
+├─ settings.json      written by the app: mic + ASR + model lifetime + the two hotkey overrides + the update check (absent until any is set)
 └─ pyproject.toml     + uv.lock, .python-version
 ```
 
 A git repository since 2026-08-13, when the project moved out of `C:\Software\Whisper` —
 the working copy *is* the checkout, model and all. `.gitignore` keeps out what must not
 travel: the venv (rebuilt by `uv sync`), the 3 GB model (fetched by `ptt setup`), the
-logs, `settings.json` (this machine's microphone and whichever ASR/hotkey overrides are set) and
+logs, `settings.json` (this machine's microphone and whichever ASR/model-lifetime/hotkey
+overrides are set) and
 `dataset/` — the owner's voice
 recordings, which stay on the machine that produced them and are the material for tuning
 `HOTWORDS` and `HALLUCINATIONS`. So a fresh clone is code only, and `ptt setup` fills in
@@ -136,6 +149,130 @@ The subprocess engine mapped ~1.5 GB of DLLs and the 3 GB model on *every* utter
 startup and each utterance costs only inference. Same 35.4 s recording: **20.9 s → 2.06 s
 sequential, 11.2 s → 1.54 s batched.** Real dictations in the log run 0.3–0.7 s of ASR
 for 2.5–8.7 s of speech.
+
+Still true, and since 2026-09-07 no longer unconditional: `MODEL_POLICY` decides how long
+"resident" lasts, and its default (`"cached"`) drops the model after an idle hour
+and reloads it in 2.4-2.7 s on the next dictation. The 6-11 s floor this paragraph is
+about was per *utterance* and included mapping the DLLs; a reload inside a live process
+does not. See the next decision.
+
+### The model does not have to stay in VRAM (2026-09-07)
+The owner's ask, and the reason it is not a micro-optimisation: *"я хочу, чтобы
+приложение всегда было в автозапуске, но на некоторых компьютерах я его специально не
+добавлял, потому что не хочу, чтобы у меня была загруженная модель постоянно"*. The
+decision above -- keep it resident -- is what makes dictation fast, and it is also the
+reason the app is *not* in autostart on the machines where it is used twice a day.
+`MODEL_POLICY` makes that a setting instead of an either/or: `"always"` (the old
+behaviour), `"cached"` (load on first use, drop after `MODEL_IDLE_MIN` idle minutes) and
+`"per_dictation"` (drop as soon as the text is pasted). The default is **`"cached"` at 60
+minutes**, the owner's call; unlike almost everything else in `config.py`, the hour is a
+*preference, not a measurement*, and its comment says so. It was 15 for a day: the owner
+raised it after using it, on the grounds that their dictations are genuinely sparse and a
+half-hour gap is still one session -- the failure mode of too short is paying 2.5 s that
+was avoidable, which is exactly the cost this setting exists to avoid.
+
+**`Engine.unload()` was the load-bearing part, because this file used to say outright
+that it could not be done** -- "unclear whether the old model's CUDA/VRAM handles would
+even be released". So it was measured before anything was built on it, with
+`llmclean.gpu_used_mib()` (nvidia-smi) around a real load / decode / unload / reload of
+`dataset/ptt_20260819_150725_24.mp3` (36.7 s), on the reference RTX 5080, float16,
+large-v3. The baseline is not zero because the owner's own PushToTalk was running
+throughout, holding its own copy:
+
+| | VRAM |
+|---|---|
+| idle (a running instance already resident) | 5105 MiB |
+| after `load()` | 8198 MiB |
+| after `warm_up()` and a real decode | 8344 MiB |
+| after `unload()` | 5240 MiB |
+| after `load()` again | 8216 MiB |
+| after `unload()` again | 5248 MiB |
+
+**3104 of the 3239 MiB come back**, an unload costs **0.04 s** and a reload **2.4-2.7 s**
+with a warm file cache, and four load/decode/unload rounds in one process decoded that
+clip to **byte-identical** text every time. The end-to-end path was then run through the
+real `App` (scratch `SETTINGS_FILE`/`DATA_DIR`, `paste.deliver` stubbed): under
+`per_dictation` a fresh `App` starts with `engine.ready` False, `_transcribe` loads on
+demand and decodes (2.6 s load + 4.3 s decode for that clip), the model is still resident
+at the paste and gone 0.04 s after it, 9051 -> 5947 MiB; under `cached` with
+`model_idle_min` set to 0.05 the model survives the dictation, `_model_is_idle()` is False
+immediately after it and True three seconds later, and the next dictation reloads and
+produces the same transcript again.
+
+**`gc.collect()` is in `unload()` and is not what frees the memory.** Measured: dropping
+`_batched` and `_model` alone already returned it (5240 MiB before the collect, 5240 MiB
+after), because CPython refcounting reaches CTranslate2's C++ destructor the moment the
+last reference goes. It stays as insurance -- the two objects reference each other, so a
+traceback or a stray frame holding one of them is exactly the cycle a collection breaks --
+and because the whole call costs 0.04 s. Note which half of `unload()` is inside the
+`try`: the reference drops cannot fail and are what does the work, so only the collection
+is guarded, and a collection that raises still reports a successful unload.
+
+**What does *not* come back: ~8 MiB per load->decode->unload round, linear, no plateau
+over 30 rounds.** Isolated rather than guessed at -- ten load/unload rounds *without*
+decoding do not creep at all (flat at +115 MiB), and ten decodes on one *resident* model
+do not creep either (flat at ~8340-8390 MiB), so it is something the first decode after
+each load allocates that the unload does not reclaim. At 8 MiB it is a footnote against
+the 3.1 GB being reclaimed, but it is real and it scales with the number of *rounds*,
+which is the strongest argument for `"cached"` over `"per_dictation"` as the default:
+`"cached"` pays it once per burst of work rather than once per sentence. BACKLOG item 25
+has the per-round tables and what to try next.
+
+**A fourth restart tier, and it is the "no restart at all" one.** `compute_type`/
+`model_dir` need a restart, the two `hotkey_*` keys need a restart, the ASR/capture keys
+apply to the next dictation -- and `model_policy`/`model_idle_min` are read fresh on every
+dictation *and* every watchdog tick, so the only part of a policy change a restart decides
+is whether `"always"` got to preload. That is also why `_ensure_model()` deliberately does
+**not** branch on the policy: it asks whether the model is resident, then whether a
+startup preload is in flight, and loads it itself otherwise. Branching on the policy would
+strand a dictation the moment someone switched `"cached"` -> `"always"` in a running
+session, because nothing would ever preload and it would wait for a preload that was never
+going to come.
+
+One side effect of there being a reload path at all: under `"cached"`/`"per_dictation"`,
+`compute_type` and `model_dir` *do* reach the running process, at the next load after an
+unload, since `Engine.load()` re-reads both. The chooser still says "restart to apply",
+because that is the answer that is true under every policy.
+
+**The lazy load does not warm up, and that is measured rather than a shortcut.** On a
+fresh process, load + `warm_up()` + decode of that clip was 2.74 + 0.50 + 2.61 s against
+2.72 + 2.73 s for load + decode alone: the warm-up does not make the first decode cheaper,
+it only moves the cost in front of the person waiting for their own words. `WARMUP` still
+governs the startup preload, where nobody is waiting.
+
+**The watchdog decides and queues; the worker unloads.** `_IdleUnloader` is a daemon
+thread on a coarse `MODEL_IDLE_TICK_SEC` (30 s) tick -- coarse because the thing being
+measured is tens of *minutes*, and a thread of its own because the two threads that could
+otherwise have carried it (the keyboard hook's, and the OSD's live tick which runs on it)
+are the two with the 300 ms `LowLevelHooksTimeout` over them. It puts
+`_ACTION_UNLOAD_MODEL` on the existing action queue, so the unload runs on the **worker**
+thread and is serialised against every `Engine.transcribe()` in the process, exactly the
+way a review decode already is. `_model_is_idle()` checks `engine.ready` first, so on a
+machine that is not dictating the tick never even opens `settings.json`; it re-checks the
+policy on the worker side too, because minutes pass between the tick and the handler and
+an `"always"` arriving meanwhile has to win. `per_dictation`'s own unload is in
+`_finish_recording`'s `finally` -- after the paste, never before it, and reached even by a
+dictation that failed on the way, since a policy that only released after *successful*
+dictations would hold the model for the worst possible reason.
+
+**A review decode counts as use, and that needed the IPC's decline rule fixed.**
+`_handle_review_decode` used to refuse whenever `engine.ready` was False. Under a lazy
+policy that is the normal state, and refusing would send the review window off to load a
+*second* copy of large-v3 into VRAM -- precisely what this feature exists to prevent. It
+now declines only while the **startup preload** is in flight (the old condition's actual
+meaning: the app is about to have the model anyway), and otherwise queues as usual;
+`_run_review_decode` calls `_ensure_model()` on the worker thread. The contract is
+unchanged -- the accept thread still never touches the engine and never blocks on it
+beyond `REVIEW_IPC_TIMEOUT_SEC`, which is 120 s against a 2.4-2.7 s load -- and the decode
+resets the idle clock, because "idle" means nothing has used the model, not that nobody
+has dictated.
+
+**What is deliberately not built.** `ptt doctor` reports the policy (in the *model files*
+step, so it survives `--skip-inference`) but not whether a *running* instance is holding
+the model right now: doctor is a separate process, the instance publishes only its build
+in the tray window's text, and inventing an IPC for one line of output is not worth it.
+`ptt devices` prints the policy the same way it already prints `compute_type`/`batch_mode`,
+and `model_idle_min` only under `"cached"`, where it means something.
 
 ### `vad_filter=True` is not optional, and it is not the default
 faster-whisper's Python API leaves it off; the bundled exe had it on. Without it, an
@@ -396,30 +533,43 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only file outside `config.py` the app writes to — fifteen keys now
+### `settings.json` is the only file outside `config.py` the app writes to — nineteen keys now
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
 settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
-overriding `MIC`) and now holds fifteen: `mic`, eight ASR keys (`compute_type`,
+overriding `MIC`) and now holds nineteen: `mic`, eight ASR keys (`compute_type`,
 `model_dir`, `batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`,
 `audio_source`, for the reasons under "float16 is mandatory on this GPU..." above, "The
 review window ... and `HOTWORDS` had to become live first" below, and "audio_source /
 raw_capture_keep" below), one key in a small group of its own (`raw_capture_keep` — not an
-ASR decoding option, see that same decision), and two hotkey keys (`hotkey_rec`,
-`hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision below). **Down from
+ASR decoding option, see that same decision), **two model-lifetime keys** (`model_policy`,
+`model_idle_min` — when the model is in VRAM at all rather than how it decodes, see "The
+model does not have to stay in VRAM" above), two hotkey keys (`hotkey_rec`,
+`hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision below), three for
+the experimental cleanup layer (`llm_model`, `llm_models_dir`, `llamacpp_dir` — see the
+Cleanup tab decision below; these were part of the count before but were never enumerated
+here), and **two for the update check** (`update_check`, `update_check_hours` — whether to
+check for a newer version at all and how often, `_UPDATE_KEYS`, added 2026-09-07;
+`update_check` is the only boolean in the file, hence `_effective_bool`, see *"A new
+version" means commits on `origin/main`* below). **Down from
 eleven, and down from four hotkey keys to two**, since the 2026-08-20 change that moved
 Settings/Review/Quit off global chords entirely (tray-click only) removed
 `hotkey_mic`/`hotkey_quit`/`hotkey_review` outright — there is nothing left to override
 for an action with no chord — and added a second one for F2. That second key was
 `hotkey_mark` (the rating popup) until 2026-08-28 and is `hotkey_review` now that F2 shows
 the review window; `hotkey_mark` is still read as a fallback when the new one is absent
-(`settings._LEGACY_HOTKEY_KEYS`). `config.py` remains the default for all twelve and the hand-edited file. What
+(`settings._LEGACY_HOTKEY_KEYS`). `config.py` remains the default for all of them except
+`mic` and `llm_model` (neither has one any more -- see `MIC`'s removal below and
+`_LLM_KEYS`), and remains the hand-edited file. What
 keeps that from being confusing is that **the source is always reported**: every
 `effective_*()` accessor in `settings.py` (`effective_mic`, `effective_compute_type`,
 `effective_model_dir`, `effective_batch_mode`, `effective_batch_above_sec`,
 `effective_batch_size`, `effective_hotwords`, `effective_speech_pad_ms`,
-`effective_audio_source`, `effective_raw_capture_keep`, `effective_hotkey_rec`,
-`effective_hotkey_review`) returns the value *and* which file it came from. The microphone
+`effective_audio_source`, `effective_raw_capture_keep`, `effective_model_policy`,
+`effective_model_idle_min`, `effective_hotkey_rec`, `effective_hotkey_review`,
+`effective_llm_model`, `effective_llm_models_dir`, `effective_llamacpp_dir`,
+`effective_update_check`, `effective_update_check_hours`) returns the
+value *and* which file it came from. The microphone
 one is logged at startup, printed by `ptt devices` and `ptt doctor`, and shown in the
 chooser; the ASR ones are shown in the chooser's "Model" tab and by `ptt doctor` (except
 `audio_source`, `speech_pad_ms`, `batch_above_sec`/`batch_size` and `hotwords`, none of
@@ -444,8 +594,8 @@ the two settings.py calls apart while sharing the screen real estate). Nothing i
 `settings.py` raises when *reading* — a
 truncated or hand-mangled file, or an invalid value for one key, degrades that one value
 to its `config.py` default and says so in the log, since the file only ever holds a
-preference. `set_mic`/`set_asr_override`/`set_capture_override`/`set_hotkeys` *do* raise on
-an invalid value being written, same distinction `micui.py` and `cli.py` already made for
+preference. `set_mic`/`set_asr_override`/`set_capture_override`/`set_model_override`/`set_hotkeys`/`set_update_override`
+*do* raise on an invalid value being written, same distinction `micui.py` and `cli.py` already made for
 the microphone. Writes go through a temp file and `os.replace`. Do not add a second
 override mechanism (registry, env vars); extend this one.
 
@@ -476,11 +626,15 @@ The running instance re-reads `mic` on every key-down, which is what lets `ptt m
 console repoint a background instance without a restart — see `App._sync_mic()`. The
 same is true of `batch_mode`/`batch_above_sec`/`batch_size`/`hotwords`/`speech_pad_ms`/
 `audio_source`, read fresh by `asr.py` on every `transcribe()` call, and of
-`raw_capture_keep`, read fresh by `app.py` before every raw-capture write. `compute_type`
-and `model_dir` are not: the resident model is
-built once in `Engine.load()` at process startup and there is no reload/unload path, so
-those two need an actual restart of PushToTalk, same as editing `config.py` always did —
-the chooser says so in its hint text after saving. The two `hotkey_*` keys are a third
+`raw_capture_keep`, read fresh by `app.py` before every raw-capture write, and of
+`model_policy`/`model_idle_min`, read fresh on every dictation and every idle-watchdog
+tick (see "The model does not have to stay in VRAM" above). `compute_type`
+and `model_dir` are not: `Engine.load()` reads them, and under the historical
+`model_policy = "always"` that happens once at process startup, so those two need an
+actual restart of PushToTalk, same as editing `config.py` always did —
+the chooser says so in its hint text after saving. (Under `"cached"`/`"per_dictation"`
+there is a later `load()` after each unload, so they do eventually reach a running
+process; the hint still says restart because that is true under every policy.) The two `hotkey_*` keys are a third
 restart tier, for a different reason again: `App.__init__` reads both
 `effective_hotkey_*()` accessors exactly once, and `App.run()` builds `HookListener` and
 the tray menu from that snapshot — there is no live teardown/reinstall of
@@ -490,7 +644,12 @@ restart/live the way the ASR tab's is.
 
 The chooser window itself is a `dpg.tab_bar()` with three tabs — "Microphone" (the
 device table, level meter, and its buttons/footer, unchanged), "Model" (the ASR section,
-unchanged apart from the new `batch_mode` combo), and "Hotkeys" (view/edit/restart-only
+the capture field, and since 2026-09-07 a "Model lifetime" block: a `model_policy` combo
+and a `model_idle_min` input, hidden for the two policies that never wait —
+`micui._model_idle_visible`, the same call `_batch_above_visible` makes for
+`batch_above_sec`; saved by the same one Save button through a *third* settings.py call,
+`set_model_override`, with `_combine_save_hints` now variadic to join the three hint
+parts), and "Hotkeys" (view/edit/restart-only
 for the two chords that still exist, see below). Viewport title is "PushToTalk -
 settings". Pure layout: no new mechanism, same `_build()`, same callbacks, same tags. The
 `batch_mode` combo hides only `batch_above_sec` when set to `"sequential"` (it plays no
@@ -757,6 +916,163 @@ trampoline does take the child with it — verified on the live window — so
 `_stop_review_process` stays a plain `terminate()` plus a bounded `wait()`, but anything
 later that tries to identify the review process by pid must not use `proc.pid`.
 
+### F2 arms the last paste, and Apply pastes the repair back over it (2026-09-07)
+The owner's ask, and the sentence in it that is the whole design: *"я постоянно сейчас ищу,
+где что вставилось, и это не очень удобно"* — press F2, have what was pasted already
+selected, work on it in the review window, and then *"нажимаю кнопочку применить изменения,
+и она применяется прямо там"*. Before this, F2 showed the window and the owner then had to
+find where the text had landed and retype or re-paste it by hand.
+
+Two halves, and they are separate mechanisms on purpose: `app.py` arms a target, and the
+review window applies a string to it. The app is the only process that can do either — it
+remembers the target window, it owns the worker thread everything else is serialised on,
+and it is the one holding the verified selection.
+
+**The selection is `Shift+Left` × len(text), and the verification is what makes it
+safe.** Right after a paste the caret sits at the end of what was pasted, so the last
+`len(text)` characters *are* the paste — if nothing has moved since. That "if" is the
+entire risk, so it is never assumed: a synthetic `Ctrl+C` reads the selection back and it
+is compared **byte for byte** with what was pasted (`paste.select_back` +
+`paste.copy_selection`, built out of `send_ctrl_c`/`read_clipboard_text`/
+`GetClipboardSequenceNumber` — the three primitives deliberately kept alive with no caller
+when the rating popup was deleted, which is exactly what they are for). Match: the
+selection is **left standing** (that is the visible half of the feature — the owner sees
+what Apply will replace) and the target is armed. Mismatch: the selection is collapsed
+back to where the caret was and **nothing is armed**. Guessing would mean Apply
+overwriting whatever happened to be selected, which is worse than making them press F2
+again — so `arm_refusal` is a pure function with one branch per way this can be wrong, and
+every one of them ends in "arm nothing".
+
+**Never injected into the wrong window, and the check that guarantees it is not the one
+you would expect.** The keystrokes go to whatever is focused *now*, not to a handle, so
+arming requires the foreground window to *be* the paste target. That single condition also
+answers the F2-is-a-toggle problem for free: when the review window is in front — the case
+where F2 means "hide", and where the keys would land in "My text" — the foreground window
+is not the target, so nothing is injected. No extra round trip asking the review process
+whether it is visible, which CLAUDE.md already rejected for the toggle decision itself.
+Arming happens **before** the command is sent, for the same reason: once that window is
+up, it has the focus.
+
+**The cost is real, it is the hook chain, and it is why there is a ceiling.** Measured end
+to end (select back, Ctrl+C, read the clipboard, compare) against a real EDIT control with
+one low-level keyboard hook installed on this machine:
+
+| chars | 40 | 159 | 300 | 500 | 700 | 900 | 1200 |
+|---|---|---|---|---|---|---|---|
+| select + verify | 85 ms | 428 ms | 853 ms | 1385 ms | 1944 ms | 2577 ms | 3499 ms |
+
+Linear, ~2.8 ms per character, and byte-identical at every size. It is **not** the ctypes
+array or the `SendInput` call as such: injected events walk the LL keyboard hook chain
+synchronously, one at a time — and this program is itself a member of that chain — so
+~0.5 ms/char is paid getting them in and ~2.3 ms/char is the target processing them. So
+`SELECT_BACK_MAX_CHARS = 500` is a **latency** limit, not a correctness one: it keeps the
+delay in front of the window (which itself takes 100–150 ms to appear) at 1.4 s worst
+case, and still covers 331 of the 402 archived dictations (82%; median 159 characters, p90
+837). Past it F2 shows the window with nothing armed and says why, which is the honest
+answer — a four-second wait for a selection is worse than no selection. The verification
+copy's timeout has to scale for the same reason (`SELECT_BACK_COPY_TIMEOUT_SEC` + 3 ms per
+character): the Ctrl+C is queued *behind* the 2N arrow keys.
+
+**The obvious halving does not work, and that was measured rather than reasoned about.**
+Sending N Left key-*downs* with no key-ups (N+3 events instead of 2N+2) is twice as fast
+to issue and selects the wrong thing — the verification copy came back non-identical at
+40, 159, 300 and 500 characters — and worse, it leaves the target in a state where the
+*next*, correct attempt fails too: a clean re-run of the up/down form verified at 900 and
+1200 characters where the run immediately after the down-only form had not. That is also
+what made the first measurement of the 900-character case look like a hard wall that is
+not there.
+
+**Collapsing is one plain `Right`, not a symmetric `Shift+Right` × N.** Windows collapses
+a selection to the arrow's own end, and `select_back` always selects *backwards* from the
+caret, so the right-hand end is where the caret was. That still holds when the selection
+came up short because the text began sooner than expected — the case the symmetric undo
+gets wrong, since once its selection collapsed it would carry on selecting *forwards* and
+leave a wrong selection standing, the one outcome this path must never produce. Verified
+on a real EDIT control in both shapes (`tests/test_paste.py`). It is only ever sent with a
+selection standing, because with nothing selected `Right` *moves* the caret.
+
+**The verification copy clobbers the clipboard, deliberately.** Snapshotting and restoring
+around it would reintroduce exactly the race in "The clipboard is not restored afterwards"
+above, and what it would restore is, in the normal case, the dictation itself. Stated here
+and in `paste.py`'s docstring rather than done quietly. It also means the arm path has to
+catch `paste.ClipboardBusy` — a `RuntimeError`, not an `OSError`, so naming it is the
+whole fix: without it, another application holding the clipboard open turned F2 into the
+worker's "Error: ..." banner and no review window at all.
+
+**Apply sits next to the pane and applies that pane's text** — the owner's call
+(*"Кнопка рядом с правой панелью"*), and the reason it is not one button somewhere central
+is that the two panes are usually a reference and an attempt, so *which one* is being
+applied is the whole question. It is beside each pane's existing `Copy` / `-> mine`
+(`review._L_APPLY`/`_R_APPLY`), greyed out with the reason on a line above the panes when
+there is nothing armed, when the armed window has gone, when this is a standalone `ptt
+review` with no instance to ask, or when that pane is empty (`apply_blocked_reason` /
+`apply_hint`, both pure). The hint names the window, the character count and the stem,
+because Apply overwrites text in somebody else's document and *which* document is not a
+detail.
+
+**Apply re-verifies before every paste, even one F2 verified thirty seconds ago.** The
+owner may have typed in that window since; the comparison is the only thing standing
+between "replace my bad dictation" and "replace whatever is selected now". Which half of
+the check runs depends on whether a selection is standing: with one (F2 armed it and
+nothing has pasted since) a `Ctrl+C` alone answers it, and re-selecting there would be
+wrong rather than merely wasteful — `Shift+Left` from an existing selection *extends* it,
+so it would select twice the text and then correctly report a mismatch. After a paste has
+collapsed it, the characters are selected again first. **One retry sits between the two**
+(`_verify_last_paste`): a single click anywhere in that window collapses the selection
+without telling this process, and answering "nothing was selected" to that would make the
+owner press F2 twice for one question — so the belief is dropped and the characters are
+selected properly. It cannot turn a mismatch into a false match, because the second
+attempt selects from wherever the caret is *now*. That second path is what makes a
+*second* Apply work with no second F2: the paste's own text becomes the new "last paste",
+the app re-arms itself on it, and it says so in the response so the review window can
+follow (`_apply_text` → `{"ok": True, ..., "target": armed_payload(...)}`).
+
+**The wire is the existing review→app port with an `op` field, not a third socket.**
+`reviewipc.serve` gained an optional `apply_call` and `_handle_one` dispatches on
+`header["op"]`, defaulting to `"decode"` — which is what every review window built before
+this sent, so an old peer is read exactly as before. In the other direction `send_apply`
+deliberately omits `n_samples`: an *older* app reads that key unconditionally, so leaving
+it out makes that server drop the connection and `send_apply` answer `None` ("nothing
+listening"), instead of the alternative — an `n_samples: 0` an old server would hand the
+engine as an empty decode and answer `ok` to, which would read here as a paste that never
+happened. `send_apply` also differs from `try_transcribe` in returning a *refusal* as-is
+rather than flattening it to `None`: there is no local fallback to hide behind, and the
+reason ("a dictation is in progress", "the text has changed — press F2 again") is the whole
+message the person needs.
+
+**The threading is the review decode's, unchanged.** The accept thread only stashes the
+request and queues `_ACTION_REVIEW_APPLY`; the **worker** thread does the activate,
+verify and paste, so it is serialised against every dictation and every review decode
+exactly as `_ACTION_REVIEW_DECODE` already is. A dictation in flight (`_recording` or
+`_busy`) is **refused rather than queued**: by the time the worker got to it, the next
+dictation would have pasted over the very text it was going to replace. On the review
+side the click blocks the render thread for the round trip (measured well under a second;
+`REVIEW_APPLY_TIMEOUT_SEC` only bounds a hang) — unlike Run, which can take minutes and
+therefore has a worker thread and a progress bar, a click that pauses for a few hundred
+milliseconds is not worth a second concurrency mechanism.
+
+**Two smaller things that are load-bearing.** The command queue in `review.py` now carries
+`(command, payload)` rather than a bare string — still plain data put by the socket thread
+and read by the render thread, so the "nothing crosses a thread boundary into Dear PyGui"
+rule is intact — and a **payload that says nothing about a target is different from one
+that says "not armed"**: the tray's own Show sends no `armed` key and leaves whatever the
+window knew alone, while F2 always sends one or the other. A toggle that *hides* ignores
+the payload for the same reason, since the "not armed" riding along with it is a
+description of this window being in front, not of the target.
+
+**And Apply never records a verdict.** "Save as Reference" and "Mark correct as-is" stay
+the only two ways a correction is written (see the repair-bench decision below); pasting a
+repair into an editor is not a decision about the transcript. There is a test on each side
+that asserts nothing in the apply path calls `archive.write_correction`/`confirm_correct`.
+
+**What is deliberately not solved**, all three in BACKLOG item 27: the very first F2 of a
+run has to *spawn* the review process, and there is nothing listening yet to hand the
+payload to, so that one opens with Apply disabled and the next F2 arms it; a paste over
+`SELECT_BACK_MAX_CHARS` is never armed at all; and the ~2.8 ms/char is a hook-chain cost
+that a `PostMessage`-based injection could largely avoid — at the price of a mechanism that
+would need testing against every kind of editor before it could be trusted, which is
+exactly the sort of thing this project does not ship on a hypothesis.
+
 ### The tray's "Choose microphone" became "Settings" — but still a subprocess, never in-process
 Once the settings window grew a "Model" tab (and later "Hotkeys"), the tray item that
 opens it — `f"Choose microphone ({...})"` — was describing only a third of what it does.
@@ -933,6 +1249,99 @@ let `fraction()` run during the load; a cold load walked the bar to 99% before d
 started, which is exactly the lie a progress bar must not tell. `_Run.decoding` gates it:
 until the decode itself begins the overlay is elapsed seconds and the bar is a sawtooth
 (`indeterminate`), which is honest about knowing nothing and still visibly alive.
+
+### The reference is usually a decode, not a typed correction (2026-09-07)
+The owner's reframing, and it is the whole insight here: *"иногда это исправленная мной
+диктовка, но зачастую это просто сделано на других параметрах. И хочется ее просто правой
+кнопкой мыши кликнуть на нее и сказать, что ты теперь референс. А если это не устраивает,
+то так же быстро одним кликом, какой-нибудь Convert to Reference, и там я уже
+редактирую."*
+
+Everything above was built as though a reference were something typed. It is not, most of
+the time -- it is one of the decodes already on file, produced by a Run under other
+settings, and nobody edited anything. Reaching it took three deliberate steps (point a
+pane at it, `-> mine`, `Save as Reference`) for a case that deserves one click.
+
+**No new concept and no new field, deliberately.** The owner floated *"возможно стоит
+вообще внедрить новое понятие референс"*; the honest answer is that the record already
+*is* that -- `correction`, written only by `archive.confirm_correct` /
+`archive.write_correction`, read by `archive.verdict`, shared with `ptt fix`. So this is
+UI affordances over the existing field, not schema 3. The one thing the field genuinely
+cannot answer is *which decode* a reference came from, which is why several rows can be
+marked at once (below) and why that gap is now written down as BACKLOG item 28 rather than
+patched over.
+
+**A right-click menu on a decode row**, from `_build_run_menu`: "Make this the reference"
+(one click, writes), "Convert to reference and edit" (loads it into "My text" and writes
+**nothing** -- the owner's own *"там я уже редактирую"*, and the status line says in so
+many words that nothing was saved), then "Copy text" and "Show in the left/right pane".
+The last two are not a second selection mechanism: they set the same pane label the combo
+holds and sync the combo to it, so there is still one piece of state -- a second way of
+typing it, from the row you are already looking at. Left-clicking a row is deliberately
+*not* a selector; the combos stay the one selector (see the paragraph above about the
+decodes table being informational), so the click clears its own highlight and says where
+the actions are, because silence would read as a dead row.
+
+**"Make this the reference" branches between the two archive functions, and that branch is
+load-bearing.** A decode whose text is what the recording already transcribed to goes
+through `confirm_correct`; anything else through `write_correction`. Both would land the
+same bytes in the same field, but `archive.verdict`'s three states have to keep meaning
+what they mean -- "confirmed" for *it was already right*, "corrected" for *another decode
+was better* -- and reaching the first through `write_correction` would say neither. Those
+two remain the only ways a verdict is recorded.
+
+**Four things measured against a real dearpygui 2.3.1 context rather than read in the
+docs**, which is the rule this project already learned twice (`add_input_text`'s
+non-existent `wrap`):
+
+* **`dpg.popup(parent=<table_row>)` is refused outright** -- *"Item Handler Registry
+  includes inapplicable handler: mvClickedHandler"*, item type `mvTableRow`. A popup needs
+  a real clickable item, so the `#` cell is now an `add_selectable(span_columns=True)`,
+  the same construct the recordings table already uses, and the whole row is the hover
+  target (rect 662 px wide against the `When` cell's own 112 px).
+* **The popup is *not* a fourth cell.** It is created as a top-level `mvWindowAppItem`
+  with `parent: None`; the row's children slot holds exactly the cells declared. So the
+  columns lay out as before -- checked, because a popup rendered inline would have shifted
+  every row.
+* **And because it is top-level, `delete_item(_RUNS_HOST, children_only=True)` does not
+  take it.** Neither does it take the *item-handler registry* `dpg.popup` binds to the row
+  to carry the clicked handler. Three repopulates of a three-row table went **3 -> 9**
+  popup windows and **3 -> 9** registries, and this table is rebuilt on every selection,
+  in a window that is now never closed. `_build_run_menu` therefore remembers both ids
+  (the registry is read back from `get_item_info(row)["handlers"]`, since `dpg.popup` does
+  not hand it over) and `_delete_run_menus` drops them before the next build. Deleting the
+  popup does take its menu items; it leaves the registry, which is why both are tracked
+  and not just the window.
+* **The clicked handler really is bound to the right button** (`button == 1` on the
+  registry's child), which is the one thing a wrong `mousebutton=` would turn into a menu
+  that swallows left clicks instead of opening.
+
+**A saved reference repaints five things and not the table.** `_after_reference_write`
+follows `_rating_cell_tag`'s precedent -- repopulating the recordings table would reset the
+selection and whatever is in "My text", and going through `_reload_keeping_selection` would
+do both. So: the selected `Entry` is re-read (`_refresh_selected_entry`, because
+`archive.Entry` carries the record it was built from as a *snapshot* -- `entry_correction`
+on the old object keeps answering with the pre-write value, pinned by a test in
+`tests/test_archive.py`), the **Ref** column on every decode row, the verdict in the
+recordings table's own cell and in the selected-recording label, the indicator, and any
+pane pointed at `Reference (saved)`.
+
+**The Ref column marks *every* decode whose text is the reference, and that is honest
+rather than lazy.** The record stores the reference as text, not as a pointer to a decode,
+so when two Runs produced the same string there is no fact on file about which was kept.
+`is_reference`/`reference_text` are the usual one-pure-function-per-column pair, tested
+individually like `capture_source_text` and `rating_text`.
+
+**Editing the reference got an indicator and a way back, not more buttons.** The editable
+buffer was already seeded from `correction` on selection, but nothing said whether what is
+in it is what is on file, and nothing could put it back once typing, `-> mine` or
+"Convert to reference and edit" had overwritten it -- short of reselecting the recording,
+which throws the rest of the screen away with it. So: `reference_status` (three states --
+none saved, is the saved one, differs and unsaved), one grey line next to the button that
+would change it, and a "Revert to saved" button. The status is recomputed on every
+keystroke, which is why `_reference` is *cached* on the `_Review` rather than re-read:
+`archive.entry_correction` stats a legacy sidecar, and this is next to a full word diff
+that already runs per keystroke.
 
 ### The review window (`ptt review`) is a separate window, not a third tab — and `HOTWORDS`/`INITIAL_PROMPT` had to become live first
 `dataset/` accumulates a `.mp3` + `.json` pair per successful dictation (386 and growing)
@@ -1625,6 +2034,314 @@ app's only reason to take the dependency. It accepts a local `.gguf`, an https U
 `owner/repo:file.gguf` form the model cards use, downloads to `<name>.part` and renames,
 so an interrupted download is never offered as an installed model.
 
+### "A new version" means commits on `origin/main`, not a release (2026-09-07)
+The owner's ask: *"я хочу уведомление, ну или хотя бы да, в идеале значочек, что есть
+новая версия, периодически ее проверять на гитхабе."* The cadence is theirs too — **at
+startup and then every four hours, on by default.** What "a new version" *is* changed once
+the first implementation measured the ground, and that change is the important part of this
+section.
+
+**Two measurements killed the release-based check as the primary path.**
+
+* **This repository has no tags and no releases at all** — verified against the live API:
+  `GET /repos/vlad230596/ptt-whisper` answers 200 (public and reachable), `/tags` returns
+  `[]`, and `/releases/latest` answers **HTTP 404**, which is what that endpoint does when
+  there is nothing published (it also excludes drafts and pre-releases). The owner pushes
+  commits straight to `main`. So a release check could only ever answer "unknown", forever.
+* **The unauthenticated API allows 60 requests per hour per IP, and this machine's is
+  already spent.** Six checks a day is 0.4% of one hour's allowance *from this process* —
+  but the limit is per **IP**, and `GET /rate_limit` reported `X-RateLimit-Used: 60`,
+  `Remaining: 0` before this feature existed, from other traffic behind the same corporate
+  NAT. The first real call of `latest_release()` against the finished code came back
+  **HTTP 403 in 228 ms**, not the 404 the empty repository would have given.
+
+So the owner's decision: **for a git checkout — the normal case, since the working copy
+*is* the checkout on every machine they use — ask git.** `git fetch` quietly, then count
+how far behind the tracking branch this checkout is. **No GitHub API call on that path at
+all**: no rate limit, no `urllib`, and it works on a private repository or behind a proxy
+where the API would not. The release API stays as the fallback for an install with **no
+`.git`** (an unpacked release zip), where there is no other source and nothing to pull
+anyway; `latest_release()`, `parse_version()`, `parse_build()` and `compare()` are
+unchanged, and their tests still mean what they meant.
+
+**One `git status`, not three commands.** `git status --porcelain=v2 --branch` returns the
+oid, the branch, the upstream, `# branch.ab +N -M` *and* the dirtiness in one subprocess —
+**42–45 ms** over three runs on this checkout — where `rev-parse` + `rev-list --count` +
+`describe --dirty` would have been three or four. `--porcelain=v2` specifically, because
+the `branch.ab` header does not exist in v1. The counts were **cross-checked against
+`git rev-list --left-right --count HEAD...@{upstream}`** — the formulation the task
+proposed — in a throwaway clone driven through behind / ahead / diverged / dirty /
+untracked / detached / no-upstream, and the two agreed on every one of them.
+
+**`git fetch` is still a network operation and a write into `.git`,** so it keeps
+everything the HTTP call had: the same daemon-thread cadence, the same `is_due` gate, and
+an explicit timeout — `UPDATE_FETCH_TIMEOUT_SEC` (30 s) against a measured 783 ms for a
+real `git fetch --dry-run` here, and `UPDATE_GIT_TIMEOUT_SEC` (10 s) for the local reads.
+It also gets `GIT_TERMINAL_PROMPT=0` and `stdin=DEVNULL`: a repository wanting credentials
+must fail fast rather than block a background thread on a prompt nobody can see — or
+worse, block the apply path with the app already stopped. And **every git subprocess passes
+`CREATE_NO_WINDOW`**, for the reason `version.py` documents at length; there is a test that
+the number is the same one that module uses.
+
+**The vocabulary is five verdicts now, not three, and the two new ones exist because a
+development machine must never be nagged.**
+
+| this checkout | verdict | what it says |
+|---|---|---|
+| 3 behind, 0 ahead | **available** | `3 commits behind origin/main` — the only verdict that badges the tray |
+| 0 behind, 0 ahead | **current** | `up to date with origin/main` |
+| 0 behind, 2 ahead | **ahead** | `2 commits ahead of origin/main -- nothing to pull` |
+| 3 behind, 2 ahead | **diverged** | `... have diverged -- 2 commits here, 3 commits there; nothing to pull` |
+| detached HEAD, no upstream, git could not answer, no `.git` | **unknown** | which one it was, in words |
+
+`available` means precisely *"there is something this program could pull"*, which is what
+keeps the badge and the clickable menu line honest: `ahead` and `diverged` are real
+differences from the remote with nothing to fetch forward, and `git pull --ff-only` would
+refuse the second outright. `-dirty` never changes the verdict — uncommitted edits say
+nothing about what is on the remote — but it is named in the reason, because "up to date
+(with local edits)" is a materially different sentence and because it is why an *apply*
+will refuse.
+
+**Dirtiness is tracked changes only, and untracked files are counted but never a
+refusal.** `dirty` deliberately means what `git describe --dirty` means, so the word says
+the same thing here as it does in this build's own version string. `git pull --ff-only`
+only fails on an untracked file it would actually have to overwrite, and refusing on any
+untracked file at all would make the update unusable on a machine with a stray note in the
+tree — if it does fail for that reason, git says so in the console.
+
+**On a checkout the counts are never cached, and that asymmetry is the point.** The state
+file (`logs/update_state.json`) holds only `checked_at` — when we last *fetched* — and
+`announced`. The behind/ahead numbers are read out of `.git` every single time, because a
+42 ms local command cannot go stale and a cached copy could disagree with the repository.
+So a restart, a tray click or a menu opening gets the current truth for free, and only the
+network half is on a four-hour clock; a tick *inside* the window still re-reads the counts,
+which is how a pull done by hand shows up within ten minutes rather than four hours. The
+API fallback still caches the tag, because there the answer genuinely lives on the other
+side of the network — and it is **re-judged against the current build** rather than stored
+as a verdict, since what a remembered tag means changes the moment this checkout moves past
+it.
+
+`announced` is the **upstream commit** on the git path (the tag on the API path), so three
+new commits announce once, five newer ones announce again, and a pull takes `behind` to
+zero, which ends the question rather than resetting it. `announce_key()` falls back to
+`origin/main~3` when `rev-parse --short` failed, so a failed second subprocess costs the
+precision and not the feature.
+
+**Nothing on the checking side raises.** A missing git, an offline machine, a proxy eating
+the connection, a rate limit, a corrupted `.git`, a repository with no releases: all of
+them are one `log.info` and a `Status` reading `unknown` or the last-known counts. A failed
+fetch does not erase anything — the counts are still read from whatever the previous
+successful fetch left in `refs/remotes/`, so an offline machine keeps the badge it earned
+and only the clock moves.
+
+**Two settings keys, in a group of their own** (`settings._UPDATE_KEYS`: `update_check`,
+`update_check_hours`), kept apart from `_ASR_KEYS` for the same reason `_CAPTURE_KEYS`,
+`_MODEL_KEYS` and `_LLM_KEYS` are: neither reaches `Engine.transcribe()` or the keyboard
+hook. `update_check` is the only **boolean** in that file, which is why it needed an
+accessor of its own (`settings._effective_bool`), and why it is strictly a JSON
+`true`/`false`: every non-empty string is truthy in Python, so accepting `"false"` — the
+most likely way to hand-edit this wrongly — would do the exact opposite of what was meant.
+Both are read fresh on every watchdog tick, so switching the check off stops the next fetch
+without a restart.
+
+**The thread is a fourth daemon of the same shape as the three tickers, and the reason it
+is a thread of its own is one step stronger than theirs: it does network I/O.** Neither
+thread that could otherwise have carried it can afford that — the keyboard hook's thread
+has Windows' 300 ms `LowLevelHooksTimeout` over it, and the worker thread is the one a
+dictation queues behind. `_UpdateWatcher` publishes an immutable `updater.Status` through
+one callback and asks a second whether a banner may go up; it decides nothing about the UI.
+Its first act is the no-network publish; then it sleeps `UPDATE_FIRST_CHECK_SEC` (15 s) so
+that the seconds in which the hook is installed, the model is mapped and the tray icon
+appears belong entirely to those; then it ticks every `UPDATE_CHECK_TICK_SEC` (10 minutes)
+and asks `is_due`. The tick is coarse for the same reason `_IdleUnloader`'s 30 s tick is
+coarse against fifteen minutes: the thing being measured is hours. A tick that raises is
+logged and the loop continues — a dead watchdog costs the badge forever, a tick that failed
+once costs nothing.
+
+**Four indications, and each one had a decision in it.**
+
+* **The tray icon gets a third variant.** `tools/make_icon.py` writes
+  `pushtotalk-update.ico` as well: the same microphone with a green disc in the upper-right
+  corner, the one part of the glyph the microphone does not reach. Green rather than
+  another blue, because at 16x16 the badge is about six pixels across and hue is all that
+  is left to tell it apart from the thing it sits on. A gap is knocked out of the glyph
+  around the badge *before* the 4x downsample, or the two merge and it reads as a bulge on
+  the cradle rather than as a separate mark. The compositing is straight-alpha source-over
+  done by hand, because the ICO payload is straight BGRA and premultiplying here would
+  show as a dark halo. **A missing badge file falls back to `ICON_IDLE`, not to the stock
+  Windows icon** — `Tray._load_icon` grew a `fallback` argument for exactly this: the tray
+  is the only always-visible sign the app is alive, so an unbuilt badge must cost the
+  badge, never the microphone. **Recording wins over the badge** (`Tray._icon_key`): the
+  red microphone answers "is it listening to me right now", which is the question being
+  asked while the key is held, and news about a commit four hours old can wait the few
+  seconds.
+* **The tooltip carries it as a suffix**, `PushToTalk — idle — 3 commits behind
+  origin/main`, never as a replacement: the state is what someone hovering the icon
+  mid-dictation is looking for, and Windows gives the tooltip 127 characters.
+  `Tray.set_update` touches the **icon only** and leaves the text to `set_status`, because
+  it runs on the watchdog's thread, which does not know what the app is currently doing;
+  `App._publish_update` then rewrites the tooltip from the state it remembers — except
+  while a recording is running, where `_TrayTicker` owns the tooltip and rewrites it every
+  second anyway. `set_update` is also a no-op when the flag has not changed, so a check
+  every four hours that finds the same answer never talks to explorer at all.
+* **The tray menu line had to make `MenuItem.enabled` a callable too.** The menu is built
+  once and shown for the life of the app — the same constraint that made `label` a callable
+  for the build/uptime line (see the version decision above) — and this line has to
+  *become clickable* when an answer arrives that did not exist when the menu was built. So
+  `enabled: bool | Callable[[], bool]`, resolved by `is_enabled()` exactly the way `text()`
+  resolves the label, and degrading to **disabled** if it raises: an item whose own
+  precondition could not be evaluated must not be clickable. It sits directly under the
+  build line, because it answers the next question about the same subject. With no news it
+  is a greyed `No new version`; with news, `Update — 3 commits behind origin/main`,
+  clickable. Verified on a real Win32 menu rather than only against the test stubs — built
+  through the real `CreatePopupMenu`/`AppendMenuW` and read back with `GetMenuStringW` +
+  `GetMenuState`. `TrackPopupMenu` itself is the one call that could not be driven here,
+  because it needs `SetForegroundWindow` to succeed and a background console process cannot
+  make that happen.
+* **One OSD banner per newly-discovered commit.** Not `error=True`: the red banner was
+  measured into being loud for *failures* (see the alert decision above), and a newer
+  commit existing is not one — spending the loudest thing on screen on it would make it
+  mean less the next time capture dies. `cfg.UPDATE_BANNER_MS` is 6 s, between an ordinary
+  status line and `NOTHING_HEARD_MS`. It is refused outright while `_recording` or `_busy`
+  is set: the OSD during those seconds is the recording line, the progress bar and the
+  paste result, and none of them may be displaced by news that will still be true in ten
+  minutes. A refused banner is **not** recorded as announced, and the watchdog re-offers
+  the same status on its next tick, so a deferral costs ten minutes rather than four hours.
+  "Once per version" lives in the state file rather than in a flag on the `App`, so the
+  same commit does not announce itself again at every startup — and the initial publish
+  deliberately does not announce at all, because nothing was discovered there.
+
+### The Update action: `git pull --ff-only` + `uv sync` + restart, in a separate process (2026-09-07)
+The owner's ask and their own prescription: *"я хочу кнопку обновить прямо из приложения,
+то есть там где вот кликаю на правую кнопку мыши на контекст"*, updating by `git pull
+--ff-only` + `uv sync` + restart. `updater.apply()` and `ptt update --apply` are that;
+the tray line's click is what starts it.
+
+**It has to be a separate process, and that is mechanical rather than stylistic.** The
+running instance cannot update itself: `service.stop()` is about to end it, and `uv sync`
+may have to replace files inside `.venv` that a live PushToTalk holds open — the
+interpreter, `python313.dll`, every loaded `.pyd`. So `App._show_update` spawns and returns
+to its action loop; a Windows child outlives its parent and nothing here is in a job
+object, so the updater survives the stop it performs.
+
+**And the spawned process runs the *base* interpreter, not the venv's.** `service.base_python()`
+returns `sys.base_prefix / "python.exe"` — the uv-managed CPython the venv was created
+from, `...\uv\python\cpython-3.13-windows-x86_64-none\python.exe` here — which holds
+nothing in `.venv` at all, so `uv sync` is never asked to replace a file its own
+interpreter has open. That works because the update path needs **no third-party package**:
+`pushtotalk.cli`, `config`, `settings`, `version` and `updater` are standard library only,
+and `python -m pushtotalk` with the project root as the cwd finds the package there.
+Verified by running that interpreter and importing both modules, not assumed. It falls
+back to `sys.executable` if there is no base interpreter to find.
+
+**The refusals are the feature, and they are worked out *before* anything is stopped.**
+`updater.blockers()` returns every reason in plain words — no `.git`, git could not read
+the checkout, detached HEAD, no upstream, diverged, a dirty tree, and `uv` not on `PATH` —
+and `apply()` returns without touching a thing if there are any. Two details:
+
+* **All of them, not the first.** A tree that is both dirty and diverged has two problems,
+  and the person is going to meet the second one the moment they fix the first.
+* **The `uv` check is in `blockers()` rather than discovered later**, because `apply()`
+  stops the running instance *before* it pulls, and a missing `uv` found after that point
+  would leave the machine with a half-updated checkout and no dictation. Everything
+  knowable in advance is asked in advance.
+
+**A dirty tree is the common case on the owner's own machine, so the refusal is a sentence
+and not a failed merge.** `the working tree has uncommitted changes -- commit or stash them
+first`. And the refusal is computed **in the app's own process**, on the worker thread, at
+the cost of one 42 ms `git status` — *not* by spawning a console that then refuses, which
+would be a window appearing and closing for the most likely outcome of a click. Only a
+state that can actually proceed gets a spawn. There is a test per refusal reason asserting
+that `stop()` was never called and nothing ran.
+
+**Order, and why it is this order:** read the state and refuse → nothing to pull is
+**`ok=True`**, not a failure (`git pull` would print "Already up to date" and a restart for
+nothing is worse than no restart) → stop the instance *if one was running*, remembering
+that it was, because a machine where the app was not running must not have it started by an
+update → `git pull --ff-only`, never a merge → `uv sync`, after the pull because that is
+where the new lockfile came from → start it again. A **stop that fails aborts before the
+pull**: pulling underneath a live process is the state this whole dance exists to avoid.
+A pull or sync that fails still **starts the app again**, because leaving the owner with no
+dictation is worse than leaving them on a checkout that at least runs, and the failure is
+on screen and in the log either way.
+
+**Never over a dictation.** `App._show_update` refuses while `_recording` or `_busy` is set
+and says so, rather than queueing — queueing would mean the app vanishing some seconds
+later for a reason the person had stopped connecting to their click. Note the one gap,
+stated rather than papered over: `ptt update --apply` **typed into a console** cannot see
+those flags (there is no IPC for them and inventing one for this is not worth it), and
+`service.stop()` goes through the app's own shutdown, which aborts a recording in progress.
+That path is a deliberate human action; the tray path, which is the one that exists for
+convenience, has the guard.
+
+**The update process shows a real console window, and that is a documented exception to
+the stray-console work above rather than a regression of it.** `service.CREATE_NEW_CONSOLE`,
+asked for by name. The argument: this is a rare, user-initiated, multi-minute operation
+whose output belongs to third-party tools — there is no OSD line that can carry `uv sync`
+resolving two hundred packages, and the app that would have shown one is about to be
+stopped. So the console is where progress and failure are visible. `_stream` runs each
+command with `stderr` folded into `stdout` and reports **line by line as it arrives**,
+because a console that shows nothing for two minutes and then everything at once is the
+console this exists to avoid. There is deliberately **no timeout** on those two steps:
+`uv sync` on a cold cache pulls ~2 GB of CUDA wheels, so any wall-clock ceiling would be a
+guess that breaks a legitimately slow install — and unlike the background fetch, this runs
+where a hang is visible and closing the window is the escape. `--pause` (which is what the
+tray spawn passes, a flag rather than a heuristic, the same argument `run --hide-console`
+made) keeps the window up afterwards: on **failure** it waits for Enter, because a failure
+nobody saw is exactly what the console is for; on success it lingers
+`UPDATE_CONSOLE_LINGER_SEC` (6 s) so "restarted" can be read.
+
+**Everything printed also goes to `logs/update.log`**, per line rather than buffered to the
+end, so a transcript survives a process that dies inside `uv sync`. A **file of its own,
+not `pushtotalk.log`**, and the reason is mechanical: the update runs in a second process
+while the instance that owns `pushtotalk.log`'s `RotatingFileHandler` is still alive, and
+two processes on one rotating file means a rename that fails when the other holds the
+handle — and the moment they overlap is exactly the beginning of an update. It is also the
+one file worth handing over whole when an update goes wrong. Plain append, no rotation: a
+few KB per update, a few updates a month.
+
+**An install with no `.git` gets a browser instead** — the owner's own call, *"если .git
+нет — просто открывает страницу релиза"*. `os.startfile(updater.releases_page())`, no new
+import, and a failure to open is logged rather than raised out of the worker thread's
+action loop. A real self-update for such an install (download, verify, replace files that
+are in use) is BACKLOG item 26 and is deliberately not attempted here.
+
+**`ptt update` with no flags checks and says how to apply**, rather than acquiring the
+meaning "install it": `--check` was spelled out as a flag in the first version precisely so
+that `--apply` could join it without the command's meaning changing underneath anyone.
+`--check` **exits 0 for every answer** — up to date, behind, ahead, diverged, unreachable
+are five answers, not one answer and four errors, and a non-zero exit would report a
+development machine's own normal state as a failure. `--apply` is the opposite rule and
+exits **non-zero when it refuses**, because a refusal is the answer to an action somebody
+asked for and a caller has to be able to tell. Typing either asks git even when
+`update_check` is false: the setting governs the *background* watchdog, and refusing an
+explicit request would be answering a question nobody asked.
+
+**After a successful update the restarted instance is a different build, and `ptt status`
+already says so** — its `this checkout:` / `running build:` pair exists for exactly this,
+and it reads correctly across an update because `service.instance_build()` asks the running
+window rather than the checkout.
+
+**What is deliberately not built.** A chooser tab for the two settings (they are
+`settings.json`-only, like `hotwords`); an `update_check` line in `ptt doctor` (doctor
+decides whether something is *wrong*, and not having checked yet is not); any notification
+API beyond the OSD (`Shell_NotifyIcon`'s balloon tips would be a new Win32 surface for
+something the badge and one banner already say); live rebinding of anything; and a
+self-update for the no-`.git` install (BACKLOG item 26).
+
+**What is verified and what is not.** The read-only half was run for real on this checkout:
+`ptt update --check` does a live `git fetch` and reports `0 behind, 0 ahead` /
+`current: up to date with origin/main (with local edits)` in **1.09 s**, with no API call.
+The counting, every verdict and every refusal were driven against **real git** in a
+throwaway clone (behind, behind+dirty, untracked-only, ahead, diverged, detached,
+no-upstream, no-`.git`), cross-checked against `git rev-list --left-right --count`, and a
+**real `git pull --ff-only`** was streamed through `_stream` there with `uv sync` and
+`service` faked. `App._show_update` was driven against the live dirty checkout and produced
+the dirty refusal and the two "not while dictating" refusals with nothing spawned. **The
+real end-to-end apply — an actual `uv sync` and an actual stop/start of the owner's running
+instance — is unverified**, deliberately: running it would have stopped a live instance and
+changed a working tree holding three tasks' worth of uncommitted work.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the
@@ -1651,7 +2368,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 859 tests, ~24 s
+uv run pytest                        # 1379 tests, ~46 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone

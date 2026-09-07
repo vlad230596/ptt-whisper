@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -15,7 +16,7 @@ import pytest
 from pushtotalk import app as app_module
 from pushtotalk import archive
 from pushtotalk import config as cfg
-from pushtotalk import paste, service, settings
+from pushtotalk import paste, service, settings, updater
 from pushtotalk.app import App, format_elapsed, level_fraction
 from pushtotalk.hotkeys import HookListener
 
@@ -314,14 +315,58 @@ def test_a_review_process_that_will_not_stop_does_not_break_shutdown(app: App) -
 
 
 # ------------------------------------------------------------------ review-IPC (shared engine)
-def test_review_decode_declines_immediately_when_the_model_is_not_ready(app: App) -> None:
+def test_review_decode_declines_while_the_startup_preload_is_still_running(app: App) -> None:
+    """The only case that still declines: the app is about to have the model anyway, so
+    the review window is better off with its own than queued behind a cold load."""
+    app._preloading.set()
     result = app._handle_review_decode(np.zeros(10, dtype=np.float32), {})
     assert result == {"ok": False, "error": "model not loaded yet"}
     assert app._actions.empty()  # never even queued -- nothing to wait for
 
 
+def test_review_decode_is_queued_rather_than_declined_under_a_lazy_policy(
+    app: App, monkeypatch,
+) -> None:
+    """Declining because the engine is merely unloaded would send the review window off
+    to load a *second* copy of large-v3 into VRAM -- exactly what model_policy=
+    "cached"/"per_dictation" exists to avoid. With no preload in flight the request is
+    queued instead, and _run_review_decode's own _ensure_model() loads it on the worker
+    thread."""
+    app._engine = _FakeReviewEngine()
+    app._engine.ready = False  # unloaded, not still loading
+    outcome = {}
+
+    def call_from_accept_thread():
+        outcome["result"] = app._handle_review_decode(np.zeros(10, dtype=np.float32), {})
+
+    caller = threading.Thread(target=call_from_accept_thread)
+    caller.start()
+    try:
+        assert app._actions.get(timeout=5.0) == app_module._ACTION_REVIEW_DECODE
+        app._run_review_decode()  # the worker thread's side, run here synchronously
+        caller.join(timeout=5.0)
+    finally:
+        caller.join(timeout=5.0)
+
+    assert outcome["result"]["ok"] is True
+    assert app._engine.loads == 1, "the worker loaded it, on demand, exactly once"
+
+
 class _FakeReviewEngine:
-    ready = True
+    def __init__(self) -> None:
+        self.ready = True
+        self.loads = 0
+        self.unloads = 0
+
+    def load(self) -> float:
+        self.loads += 1
+        self.ready = True
+        return 0.0
+
+    def unload(self) -> bool:
+        was, self.ready = self.ready, False
+        self.unloads += was
+        return was
 
     def effective_options(self, overrides=None, *, vad=True) -> dict:
         return {"compute_type": "float16", **(overrides or {})}
@@ -375,6 +420,23 @@ def test_review_decode_reports_a_transcribe_failure_without_raising(app: App) ->
 # ------------------------------------------------------------------ archiving a dictation
 class _FakeEngine:
     """Just enough of asr.Engine's surface for _transcribe() to run without CUDA."""
+
+    def __init__(self) -> None:
+        self.ready = True
+        self.loads = 0
+        self.unloads = 0
+
+    def load(self) -> float:
+        """`_ensure_model` calls this under a lazy model_policy -- see the model-lifetime
+        tests below."""
+        self.loads += 1
+        self.ready = True
+        return 0.0
+
+    def unload(self) -> bool:
+        was, self.ready = self.ready, False
+        self.unloads += was
+        return was
 
     def transcribe(self, audio, on_start=None, on_progress=None):
         if on_start is not None:
@@ -458,6 +520,254 @@ def test_a_recording_that_recognised_nothing_puts_up_the_red_banner(
     assert "Settings" in message
     # Nothing was archived: there is no transcript to keep.
     assert archive.list_entries(tmp_path) == []
+
+
+# ------------------------------------------------------------------ model lifetime
+# The policy (config.py's MODEL_POLICY, settings.json's `model_policy`) decides how long
+# the model stays in VRAM: "always" preloads and keeps it, "cached" loads on demand and
+# drops it after `model_idle_min`, "per_dictation" drops it as soon as the text is
+# pasted. What a load and an unload actually cost was measured before any of this was
+# built -- 2.4-2.7 s and 0.04 s on the reference RTX 5080, giving 3104 of 3239 MiB back;
+# see asr.Engine.unload()'s docstring and CLAUDE.md's "The model does not have to stay in
+# VRAM".
+@pytest.fixture
+def lazy_app(tmp_path, monkeypatch) -> App:
+    """An app with a scratch settings.json and a fake engine that counts loads and
+    unloads -- nothing here touches CUDA."""
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.delattr(cfg, "MIC", raising=False)
+    app = App()
+    app._osd = None
+    app._engine = _FakeEngine()
+    return app
+
+
+def test_a_resident_model_is_not_loaded_again(lazy_app: App) -> None:
+    assert lazy_app._ensure_model() is True
+    assert lazy_app._engine.loads == 0
+
+
+def test_a_dictation_loads_the_model_on_demand(lazy_app: App) -> None:
+    """"cached"/"per_dictation" have no startup preload at all, so the worker thread is
+    where the load happens -- and it must happen, or the audio has nothing to decode
+    with."""
+    lazy_app._engine.ready = False
+    assert lazy_app._ensure_model() is True
+    assert lazy_app._engine.loads == 1
+    assert lazy_app._model_ready.is_set()
+
+
+def test_a_dictation_during_the_startup_preload_waits_instead_of_loading_a_second_copy(
+    lazy_app: App,
+) -> None:
+    """Two copies of large-v3 in VRAM to answer one dictation is the failure this
+    branch exists to prevent."""
+    lazy_app._engine.ready = False
+    lazy_app._preloading.set()
+
+    def finish_the_preload() -> None:
+        lazy_app._engine.ready = True
+        lazy_app._model_ready.set()
+
+    threading.Timer(0.05, finish_the_preload).start()
+    assert lazy_app._ensure_model() is True
+    assert lazy_app._engine.loads == 0, "it waited for the loader thread, it did not load"
+
+
+def test_a_lazy_load_does_not_warm_up(lazy_app: App) -> None:
+    """Measured, not assumed: on a fresh process load + warm-up + decode of a 36.7 s clip
+    was 2.74 + 0.50 + 2.61 s against 2.72 + 2.73 s for load + decode alone -- the warm-up
+    does not make the first decode cheaper, it only moves the cost in front of someone
+    who is waiting for their own words. See WARMUP in config.py."""
+    lazy_app._engine.ready = False
+    lazy_app._engine.warm_up = lambda: pytest.fail("a lazy load must not warm up")
+    lazy_app._ensure_model()
+
+
+def test_the_idle_clock_starts_at_now_not_at_zero(lazy_app: App) -> None:
+    """time.monotonic() is time since boot on Windows, so a 0.0 here would read as
+    "idle for days" the instant a model appeared and unload it immediately."""
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    assert lazy_app._model_is_idle() is False
+
+
+@pytest.mark.parametrize("elapsed_min,expected", [
+    (0, False), (14.9, False), (15.0, True), (60, True),
+])
+def test_the_idle_watchdog_waits_the_configured_minutes(
+    lazy_app: App, elapsed_min, expected,
+) -> None:
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = 1000.0
+    assert lazy_app._model_is_idle(1000.0 + elapsed_min * 60) is expected
+
+
+def test_a_shorter_idle_timeout_is_honoured_live(lazy_app: App) -> None:
+    """Read fresh on every tick, so editing settings.json does not need a restart."""
+    settings.set_model_override(model_policy="cached", model_idle_min=1)
+    lazy_app._model_used = 1000.0
+    assert lazy_app._model_is_idle(1000.0 + 90) is True
+
+
+@pytest.mark.parametrize("policy", ["always", "per_dictation"])
+def test_only_cached_has_an_idle_timeout(lazy_app: App, policy) -> None:
+    """"always" never drops it, and "per_dictation" has already dropped it by the time
+    any idle stretch could begin -- so neither has anything for the watchdog to do."""
+    settings.set_model_override(model_policy=policy)
+    lazy_app._model_used = 1000.0
+    assert lazy_app._model_is_idle(1000.0 + 86400) is False
+
+
+def test_an_unloaded_model_is_never_idle(lazy_app: App) -> None:
+    """The cheap check, and the one that keeps the usual tick from opening settings.json
+    at all on a machine that is not dictating."""
+    lazy_app._engine.ready = False
+    lazy_app._model_used = 1000.0
+    assert lazy_app._model_is_idle(1000.0 + 86400) is False
+
+
+@pytest.mark.parametrize("state", ["_recording", "_busy"])
+def test_a_dictation_in_progress_is_never_idle(lazy_app: App, state) -> None:
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = 1000.0
+    if state == "_recording":
+        lazy_app._recording = True
+    else:
+        lazy_app._busy.set()
+    assert lazy_app._model_is_idle(1000.0 + 86400) is False
+
+
+def test_unloading_drops_the_model_and_clears_ready(lazy_app: App) -> None:
+    settings.set_model_override(model_policy="cached")
+    lazy_app._model_ready.set()
+    lazy_app._unload_model()
+    assert lazy_app._engine.unloads == 1
+    assert lazy_app._engine.ready is False
+    assert not lazy_app._model_ready.is_set()
+
+
+def test_a_policy_changed_to_always_wins_over_a_queued_unload(lazy_app: App) -> None:
+    """Minutes pass between the watchdog tick that queued the unload and the worker
+    reaching it, and an "always" that arrived in settings.json meanwhile has to win."""
+    settings.set_model_override(model_policy="always")
+    lazy_app._unload_model()
+    assert lazy_app._engine.unloads == 0
+    assert lazy_app._engine.ready is True
+
+
+def test_unloading_an_already_unloaded_model_does_nothing(lazy_app: App) -> None:
+    lazy_app._engine.ready = False
+    lazy_app._unload_model()
+    assert lazy_app._engine.unloads == 0
+
+
+def test_the_worker_thread_is_what_performs_the_unload(lazy_app: App) -> None:
+    """The safety property: the watchdog only *queues* `_ACTION_UNLOAD_MODEL`, and the
+    worker -- the one thread that ever calls Engine.transcribe() -- is what runs it, so
+    an unload cannot land in the middle of a decode."""
+    settings.set_model_override(model_policy="cached")
+    threading.Thread(target=lazy_app._worker, name="worker", daemon=True).start()
+    lazy_app._actions.put_nowait(app_module._ACTION_UNLOAD_MODEL)
+    deadline = time.monotonic() + 5.0
+    while lazy_app._engine.unloads == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert lazy_app._engine.unloads == 1
+
+
+@pytest.mark.parametrize("policy,unloads", [
+    ("always", 0), ("cached", 0), ("per_dictation", 1),
+])
+def test_only_per_dictation_releases_the_model_after_a_dictation(
+    lazy_app: App, policy, unloads,
+) -> None:
+    settings.set_model_override(model_policy=policy)
+    lazy_app._release_model_if_per_dictation()
+    assert lazy_app._engine.unloads == unloads
+
+
+def test_a_failed_unload_never_costs_a_dictation(lazy_app: App) -> None:
+    """`Engine.unload()` does not raise, but the wrapper does not rely on that: the text
+    is already in the target window by the time this runs."""
+    settings.set_model_override(model_policy="per_dictation")
+
+    def boom() -> bool:
+        raise RuntimeError("cuda went away")
+
+    lazy_app._engine.unload = boom
+    lazy_app._release_model_if_per_dictation()  # must not raise
+
+
+def test_the_model_is_released_after_the_paste_not_before_it(
+    tmp_path, monkeypatch,
+) -> None:
+    """The ordering that matters under "per_dictation": the paste is the only part of a
+    dictation anyone is waiting on, so even 0.04 s does not belong in front of it."""
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.delattr(cfg, "MIC", raising=False)
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    monkeypatch.setattr(cfg, "TAIL_MS", 0)
+    monkeypatch.setattr(cfg, "PAUSE_MEDIA", False)
+    order = []
+    monkeypatch.setattr(paste, "deliver",
+                        lambda text, target: (order.append("paste"), paste.Outcome.OK)[1])
+    app = App()
+    app._osd = None
+    app._engine = _FakeEngine()
+    unload = app._engine.unload
+    app._engine.unload = lambda: (order.append("unload"), unload())[1]
+    settings.set_model_override(model_policy="per_dictation")
+    recorder_stub = MagicMock()
+    recorder_stub.stop.return_value = np.ones(16000, dtype=np.float32)
+    app._recorder = recorder_stub
+    app._recording = True
+    app._rec_started = time.monotonic() - 1.0
+
+    app._finish_recording()
+
+    assert order == ["paste", "unload"]
+
+
+# ------------------------------------------------------------------ the idle watchdog thread
+def test_the_watchdog_calls_back_when_it_sees_an_idle_model() -> None:
+    fired = threading.Event()
+    watchdog = app_module._IdleUnloader(0.01, lambda: True, fired.set)
+    try:
+        assert fired.wait(5.0)
+    finally:
+        watchdog.stop()
+
+
+def test_the_watchdog_does_not_call_back_while_the_model_is_in_use() -> None:
+    calls = []
+    watchdog = app_module._IdleUnloader(0.01, lambda: False, lambda: calls.append(1))
+    try:
+        time.sleep(0.1)
+    finally:
+        watchdog.stop()
+    assert calls == []
+
+
+def test_a_tick_that_raises_does_not_kill_the_watchdog(caplog) -> None:
+    """An idle model left resident costs VRAM; a dead watchdog thread costs it for the
+    rest of the session."""
+    ticks = []
+
+    def flaky() -> bool:
+        ticks.append(1)
+        if len(ticks) == 1:
+            raise RuntimeError("settings.json vanished")
+        return False
+
+    with caplog.at_level(logging.ERROR):
+        watchdog = app_module._IdleUnloader(0.01, flaky, lambda: None)
+        try:
+            deadline = time.monotonic() + 5.0
+            while len(ticks) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            watchdog.stop()
+    assert len(ticks) >= 3
 
 
 # ------------------------------------------------------------------ OSD RTF calibration
@@ -1085,3 +1395,1063 @@ def test_build_line_moves_as_the_run_ages() -> None:
 
 def test_app_started_is_wall_clock_so_the_line_can_print_a_time_of_day(app: App) -> None:
     assert abs(app._app_started - time.time()) < 5
+
+
+# ------------------------------------------------------------------ the update check
+# Detection lives in updater.py and is tested there (tests/test_updater.py). What is
+# tested here is only the app's half: the indications built from one immutable Status,
+# the tray action's refusals, and a watchdog thread that in this suite never runs git and
+# never opens a socket.
+#
+# Everything here speaks the *commit* vocabulary, because that is what a checkout gets --
+# "3 commits behind origin/main", not "v1.3.0 is out". The release wording is only
+# reachable by an install with no `.git`, and has one test of its own below.
+def _git_state(**kwargs) -> updater.GitState:
+    defaults = dict(repo=True, branch="main", upstream="origin/main")
+    defaults.update(kwargs)
+    return updater.GitState(**defaults)
+
+
+def _status(verdict: str = updater.UPDATE_AVAILABLE, behind: int = 3,
+            build: str = "b417c76-dirty", oid: str = "1a2b3c4"):
+    return updater.Status(verdict, build, f"{behind} commits behind origin/main",
+                          updater.FROM_GIT, behind=behind, branch="main",
+                          upstream="origin/main", upstream_oid=oid)
+
+
+def test_the_tooltip_says_nothing_about_updates_when_there_are_none(app: App) -> None:
+    assert app._tooltip("idle") == "PushToTalk — idle"
+    for verdict in (updater.UP_TO_DATE, updater.AHEAD, updater.DIVERGED,
+                    updater.UNKNOWN):
+        app._update = _status(verdict)
+        assert app._tooltip("idle") == "PushToTalk — idle", verdict
+
+
+def test_the_tooltip_carries_the_news_without_displacing_the_state(app: App) -> None:
+    """The state is what someone hovering the icon mid-dictation is looking for, so the
+    news is a suffix and never a replacement."""
+    app._update = _status()
+    tooltip = app._tooltip("recording")
+    assert tooltip.startswith("PushToTalk — recording")
+    assert "3 commits behind origin/main" in tooltip
+    # Windows truncates the tooltip at 127 characters; the whole line fits with room.
+    assert len(tooltip) < 127
+
+
+def test_the_menu_line_is_neutral_until_there_is_news(app: App) -> None:
+    """It cannot be absent -- the menu is built once for the life of the app -- so what
+    changes is the text and whether it is clickable. And the three states a development
+    machine is normally in are all "no new version" here: ahead, diverged and up to date
+    with local edits."""
+    assert app._update_line() == "No new version"
+    assert app._update_available() is False
+    for verdict in (updater.UP_TO_DATE, updater.AHEAD, updater.DIVERGED,
+                    updater.UNKNOWN):
+        app._update = _status(verdict)
+        assert app._update_line() == "No new version", verdict
+        assert app._update_available() is False, verdict
+
+
+def test_the_menu_line_says_how_far_behind_when_there_is_news(app: App) -> None:
+    """And it reads as an action, because clicking it is one."""
+    app._update = _status()
+    assert app._update_line() == "Update — 3 commits behind origin/main"
+    assert app._update_available() is True
+    app._update = _status(behind=1)
+    assert app._update_line() == "Update — 1 commit behind origin/main"
+
+
+def test_publishing_an_answer_badges_the_tray_and_rewrites_the_tooltip(app: App) -> None:
+    app._tray = MagicMock()
+    app._tray_status = "idle"
+    app._publish_update(_status())
+    app._tray.set_update.assert_called_once_with(True)
+    tooltip = app._tray.set_status.call_args.args[0]
+    assert "3 commits behind origin/main" in tooltip
+
+
+def test_publishing_leaves_the_tooltip_alone_while_recording(app: App) -> None:
+    """`_TrayTicker` owns the tooltip for those seconds and rewrites it every second;
+    writing "PushToTalk - recording" from here, without the elapsed time, would make it
+    flicker backwards."""
+    app._tray = MagicMock()
+    app._recording = True
+    app._publish_update(_status())
+    app._tray.set_update.assert_called_once_with(True)
+    app._tray.set_status.assert_not_called()
+
+
+def test_publishing_with_no_tray_yet_does_not_raise(app: App) -> None:
+    app._tray = None
+    app._publish_update(_status())
+    assert app._update is not None
+
+
+def test_the_banner_goes_up_once_when_nothing_is_in_flight(app: App, monkeypatch) -> None:
+    shown = []
+    monkeypatch.setattr(app, "_status",
+                        lambda msg, timeout=1500, **kw: shown.append((msg, timeout, kw)))
+    assert app._announce_update(_status()) is True
+    message, timeout, kwargs = shown[0]
+    assert "3 commits behind origin/main" in message
+    # And it says where the button is, since the news is only useful with the action.
+    assert "tray menu" in message
+    assert timeout == cfg.UPDATE_BANNER_MS
+    # Not the red banner: that is measured to be loud for failures, and a newer commit
+    # existing is not one -- spending it here would make it mean less the next time
+    # capture dies (CLAUDE.md's alert decision).
+    assert not kwargs.get("error")
+
+
+@pytest.mark.parametrize("state", ["_recording", "_busy"])
+def test_the_banner_never_lands_on_top_of_a_dictation(app: App, monkeypatch,
+                                                      state) -> None:
+    """The OSD is the recording line, then the progress bar, then the paste result. None
+    of them may be replaced by news that will still be true in ten minutes."""
+    shown = []
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: shown.append(a))
+    if state == "_recording":
+        app._recording = True
+    else:
+        app._busy.set()
+    assert app._announce_update(_status()) is False
+    assert shown == []
+
+
+# ---------------------------------------------------------- the Update action (the click)
+@pytest.fixture
+def clicking(app: App, monkeypatch):
+    """The tray click, with everything it could reach faked out.
+
+    `spawn_apply` is the one that matters: a test that let it through would start a real
+    update of the owner's checkout. It is replaced by a recorder, and several tests below
+    assert it was *not* called.
+    """
+    shown: list[tuple[str, dict]] = []
+    spawns: list[bool] = []
+    opened: list[str] = []
+    monkeypatch.setattr(app, "_status",
+                        lambda msg, timeout=1500, **kw: shown.append((msg, kw)))
+    monkeypatch.setattr(updater, "spawn_apply",
+                        lambda **kw: (spawns.append(True), (True, "updating in a new "
+                                                            "window"))[1])
+    monkeypatch.setattr(app_module.os, "startfile", opened.append)
+    monkeypatch.setattr(updater, "is_git_checkout", lambda root=None: True)
+    return shown, spawns, opened
+
+
+def test_the_click_spawns_a_separate_process_and_returns(app: App, monkeypatch,
+                                                          clicking) -> None:
+    """The running instance cannot update itself: its own venv is in use and it is about
+    to be stopped by the updater. So the click starts a process and comes straight back
+    to the action loop."""
+    shown, spawns, _opened = clicking
+    monkeypatch.setattr(updater, "git_state", lambda root=None: _git_state(behind=3))
+    monkeypatch.setattr(updater, "blockers", lambda state, which=None: [])
+    app._show_update()
+    assert spawns == [True]
+    assert "updating in a new window" in shown[0][0]
+    assert not shown[0][1].get("error")
+
+
+@pytest.mark.parametrize("state", ["_recording", "_busy"])
+def test_the_click_is_refused_while_a_dictation_is_in_flight(app: App, clicking,
+                                                             state) -> None:
+    """An update stops the app. Doing that mid-word would lose the dictation, and
+    queueing it would mean the app vanishing some seconds later for a reason the person
+    had stopped connecting to their click."""
+    shown, spawns, _opened = clicking
+    if state == "_recording":
+        app._recording = True
+    else:
+        app._busy.set()
+    app._show_update()
+    assert spawns == []
+    assert "Not while dictating" in shown[0][0]
+    assert shown[0][1]["error"] is True
+
+
+@pytest.mark.parametrize(("state", "expected"), [
+    (_git_state(behind=3, dirty=True), "uncommitted"),
+    (_git_state(behind=3, ahead=2), "diverged"),
+    (updater.GitState(repo=True, detached=True, oid="abc1234"), "detached"),
+    (_git_state(branch="wip", upstream="", behind=0), "no upstream"),
+])
+def test_the_click_reports_the_blocker_and_stops_nothing(app: App, monkeypatch,
+                                                          clicking, state,
+                                                          expected) -> None:
+    """The refusal is worked out **in this process** -- one 42 ms `git status` on the
+    worker thread -- rather than by spawning a console that then refuses. On the owner's
+    own machine a dirty tree is the common case, and a window appearing and closing is
+    not an answer."""
+    import shutil
+
+    shown, spawns, _opened = clicking
+    monkeypatch.setattr(updater, "git_state", lambda root=None: state)
+    # So the answer is the git state's own and does not depend on whether the machine
+    # running the suite happens to have uv on its PATH.
+    monkeypatch.setattr(shutil, "which", lambda name: "C:/uv/uv.exe")
+    app._show_update()
+    assert spawns == [], "nothing may be started, so nothing can be stopped"
+    message, kwargs = shown[0]
+    assert message.startswith("Cannot update:")
+    assert expected in message
+    assert kwargs["error"] is True
+
+
+def test_the_click_with_nothing_to_pull_says_which_way_round_it_is(app: App, monkeypatch,
+                                                                    clicking) -> None:
+    """Up to date, or ahead of the remote: a sentence rather than a spawn, and the
+    sentence is `compare_commits`' own so the two cannot drift apart."""
+    shown, spawns, _opened = clicking
+    monkeypatch.setattr(updater, "git_state", lambda root=None: _git_state(ahead=2))
+    monkeypatch.setattr(updater, "blockers", lambda state, which=None: [])
+    app._show_update()
+    assert spawns == []
+    assert "nothing to pull" in shown[0][0]
+
+
+def test_an_install_with_no_dot_git_opens_the_releases_page(app: App, monkeypatch,
+                                                             clicking) -> None:
+    """The owner's own call: an unpacked release zip has nothing to pull, so the honest
+    action is a browser rather than a spawn that would refuse."""
+    shown, spawns, opened = clicking
+    monkeypatch.setattr(updater, "is_git_checkout", lambda root=None: False)
+    app._show_update()
+    assert spawns == []
+    assert opened == [updater.releases_page()]
+    assert cfg.UPDATE_REPO in shown[0][0]
+
+
+def test_a_browser_that_will_not_open_is_logged_not_raised(app: App, monkeypatch,
+                                                            clicking) -> None:
+    shown, _spawns, _opened = clicking
+    monkeypatch.setattr(updater, "is_git_checkout", lambda root=None: False)
+
+    def explode(page):
+        raise OSError("no association")
+
+    monkeypatch.setattr(app_module.os, "startfile", explode)
+    app._show_update()  # must not raise out of the worker thread's action loop
+    assert shown
+
+
+def test_a_spawn_that_fails_is_shown_as_an_error(app: App, monkeypatch,
+                                                  clicking) -> None:
+    shown, _spawns, _opened = clicking
+    monkeypatch.setattr(updater, "git_state", lambda root=None: _git_state(behind=3))
+    monkeypatch.setattr(updater, "blockers", lambda state, which=None: [])
+    monkeypatch.setattr(updater, "spawn_apply",
+                        lambda **kw: (False, "could not start the updater: nope"))
+    app._show_update()
+    assert shown[0][1]["error"] is True
+
+
+def test_the_update_action_has_a_handler(app: App) -> None:
+    """The tray item queues a string; an action with no handler is only a log warning at
+    runtime, which is exactly the kind of thing a test should catch instead."""
+    assert app_module._ACTION_UPDATE not in (HookListener.PTT_DOWN, HookListener.PTT_UP)
+    app._actions.put(app_module._ACTION_UPDATE)
+    assert app._actions.get_nowait() == app_module._ACTION_UPDATE
+
+
+# ------------------------------------------------------- the update watchdog thread
+class _FixedBuild:
+    def __init__(self, version: str) -> None:
+        self._version = version
+
+    def short(self) -> str:
+        return self._version
+
+
+class _Remote:
+    """A stand-in for the remote and for git, so the watchdog can be driven end to end.
+
+    `git_state` and `fetch` are the module's only two impure entry points on this path,
+    so replacing exactly those two lets `updater.check()` itself run for real -- state
+    file, `is_due`, comparison, announcement bookkeeping and all -- with nothing at all
+    reaching the network or the owner's repository.
+    """
+
+    def __init__(self) -> None:
+        self.state = updater.GitState(repo=True, branch="main", upstream="origin/main",
+                                      behind=3, upstream_oid="1a2b3c4")
+        self.ok: tuple[bool, str] = (True, "")
+        self.fetches = 0
+
+    def fetch(self, root=None) -> tuple[bool, str]:
+        self.fetches += 1
+        return self.ok
+
+
+@pytest.fixture
+def watcher_env(tmp_path, monkeypatch):
+    """A scratch state file and a scratch settings file -- neither the real
+    logs/update_state.json nor the real settings.json may be touched -- plus a guarantee
+    that nothing here opens a socket or runs git against this checkout."""
+    monkeypatch.setattr(cfg, "UPDATE_STATE_FILE", str(tmp_path / "update_state.json"))
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(updater, "latest_release",
+                        lambda *a, **kw: pytest.fail("the watchdog opened a socket"))
+    monkeypatch.setattr(updater, "run_git",
+                        lambda *a, **kw: pytest.fail("the watchdog ran real git"))
+    monkeypatch.setattr(updater, "describe", lambda: _FixedBuild("b417c76-dirty"))
+    remote = _Remote()
+    monkeypatch.setattr(updater, "git_state", lambda root=None: remote.state)
+    monkeypatch.setattr(updater, "fetch", remote.fetch)
+    return remote
+
+
+def _watcher(on_status, on_news, last=None):
+    """A `_UpdateWatcher` with no thread and no sleeping.
+
+    Built with `__new__` for the same reason `_build_line`'s tests are: starting the real
+    thread would mean waiting out `UPDATE_FIRST_CHECK_SEC`, and the loop around the tick
+    is the same `threading.Event`-as-sleep three other tickers here already use.
+    """
+    watcher = app_module._UpdateWatcher.__new__(app_module._UpdateWatcher)
+    watcher._on_status = on_status
+    watcher._on_news = on_news
+    watcher._last = last
+    return watcher
+
+
+def test_a_due_check_fetches_publishes_and_announces(watcher_env, monkeypatch) -> None:
+    statuses, news = [], []
+    _watcher(statuses.append,
+             lambda status: (news.append(status), True)[1])._tick_once()
+    assert watcher_env.fetches == 1
+    assert [s.behind for s in statuses] == [3]
+    assert [s.news() for s in news] == ["3 commits behind origin/main"]
+    # And it is recorded against the *commit*, so a restart does not announce it again.
+    assert updater.read_state().announced == "1a2b3c4"
+
+
+def test_a_check_that_is_not_due_fetches_nobody(watcher_env) -> None:
+    """The reason the state file exists: an instance restarted six times in an afternoon
+    fetches once (updater.is_due) -- a fetch is a network round trip and a write into
+    `.git`."""
+    updater.write_state(updater.State(checked_at=time.time()))
+    _watcher(lambda status: None, lambda status: True)._tick_once()
+    assert watcher_env.fetches == 0
+
+
+def test_a_tick_that_is_not_due_still_re_reads_the_counts(watcher_env) -> None:
+    """The half of the change that makes the four-hour clock affordable: counting is a
+    local 42 ms `git status`, so a tick inside the window still shows the truth if the
+    checkout was pulled or committed to by hand meanwhile."""
+    updater.write_state(updater.State(checked_at=time.time()))
+    statuses = []
+    _watcher(statuses.append, lambda status: True)._tick_once()
+    assert watcher_env.fetches == 0
+    assert [s.behind for s in statuses] == [3]
+    # Somebody pulls by hand; the next tick says so without fetching anything.
+    watcher_env.state = updater.GitState(repo=True, branch="main",
+                                         upstream="origin/main")
+    _watcher(statuses.append, lambda status: True)._tick_once()
+    assert statuses[-1].verdict == updater.UP_TO_DATE
+    assert watcher_env.fetches == 0
+
+
+def test_a_deferred_banner_is_offered_again_on_a_later_tick(watcher_env) -> None:
+    """A banner refused because a dictation was in flight must not wait four hours for
+    the next check to come round."""
+    updater.write_state(updater.State(checked_at=time.time()))
+    news = []
+    _watcher(lambda status: None, lambda status: (news.append(status), True)[1],
+             last=updater.cached_status())._tick_once()
+    assert [s.news() for s in news] == ["3 commits behind origin/main"]
+    assert watcher_env.fetches == 0
+
+
+def test_a_refused_banner_is_not_recorded_as_announced(watcher_env) -> None:
+    _watcher(lambda status: None, lambda status: False)._tick_once()
+    assert updater.read_state().announced == ""
+
+
+def test_an_announced_commit_is_not_announced_again(watcher_env) -> None:
+    news = []
+    watcher = _watcher(lambda status: None,
+                       lambda status: (news.append(status), True)[1])
+    watcher._tick_once()
+    # A second due check, same answer -- one banner, not two.
+    updater.write_state(replace(updater.read_state(), checked_at=0.0))
+    watcher._tick_once()
+    assert len(news) == 1
+    # ...but newer commits are news again.
+    watcher_env.state = replace(watcher_env.state, behind=5, upstream_oid="9f8e7d6")
+    updater.write_state(replace(updater.read_state(), checked_at=0.0))
+    watcher._tick_once()
+    assert len(news) == 2
+
+
+def test_a_failed_fetch_does_not_lose_what_is_already_known(watcher_env) -> None:
+    """An offline machine keeps the badge it earned: the counts are still read out of
+    `.git`, from whatever the last successful fetch left there."""
+    watcher_env.ok = (False, "could not resolve host")
+    statuses = []
+    _watcher(statuses.append, lambda status: True)._tick_once()
+    assert watcher_env.fetches == 1
+    assert [s.behind for s in statuses] == [3]
+
+
+def test_switching_the_check_off_clears_the_badge(watcher_env) -> None:
+    """Off means off, including the indication: leaving a badge up would be indicating
+    something the app is no longer allowed to verify."""
+    settings.set_update_override(update_check=False)
+    statuses = []
+    _watcher(statuses.append, lambda status: True, last=_status())._tick_once()
+    assert len(statuses) == 1 and not statuses[0].available
+    assert watcher_env.fetches == 0
+
+
+def test_switching_the_check_off_with_no_badge_up_publishes_nothing(
+        watcher_env) -> None:
+    settings.set_update_override(update_check=False)
+    statuses = []
+    _watcher(statuses.append, lambda status: True)._tick_once()
+    assert statuses == []
+    assert watcher_env.fetches == 0
+
+
+def test_a_shorter_interval_makes_a_check_due_sooner(watcher_env) -> None:
+    settings.set_update_override(update_check_hours=0.25)
+    updater.write_state(updater.State(checked_at=time.time() - 20 * 60))
+    statuses = []
+    _watcher(statuses.append, lambda status: True)._tick_once()
+    assert watcher_env.fetches == 1
+    assert [s.behind for s in statuses] == [3]
+
+
+def test_the_watchdog_publishes_before_any_network(watcher_env) -> None:
+    """A restart must not lose the badge for up to four hours -- and on a checkout this
+    first answer is not a cached guess but the current truth, read out of `.git`."""
+    updater.write_state(updater.State(checked_at=time.time(), announced="1a2b3c4"))
+    statuses, news = [], []
+    watcher = _watcher(statuses.append,
+                       lambda status: (news.append(status), True)[1])
+    watcher._first_delay = 0.0
+    watcher._tick = 3600.0
+    watcher._stop = threading.Event()
+    watcher._stop.set()  # so the loop returns straight after the initial publish
+    watcher._run()
+    assert [s.behind for s in statuses] == [3]
+    assert watcher_env.fetches == 0
+    # ...and it is memory rather than a discovery, so nothing is announced at startup.
+    assert news == []
+
+
+def test_a_tick_that_raises_does_not_kill_the_watchdog(caplog) -> None:
+    """Same rule as the model-idle watchdog: a dead thread costs the badge forever, a tick
+    that failed once costs nothing."""
+    ticks = []
+
+    def explode() -> None:
+        ticks.append(1)
+        raise RuntimeError("no network stack at all")
+
+    watcher = _watcher(lambda status: None, lambda status: True)
+    watcher._first_delay = 0.0
+    watcher._tick = 0.01
+    watcher._stop = threading.Event()
+    watcher._tick_once = explode
+    with caplog.at_level(logging.ERROR):
+        thread = threading.Thread(target=watcher._run, daemon=True)
+        thread.start()
+        for _ in range(200):
+            if len(ticks) >= 2:
+                break
+            time.sleep(0.01)
+        watcher.stop()
+        thread.join(timeout=2)
+    assert len(ticks) >= 2, "the loop stopped after the first failure"
+    assert "update check tick failed" in caplog.text
+
+
+# ------------------------------------------------------------------ F2 arms the paste
+# The repair loop: a dictation lands wrong, F2 re-selects exactly what was pasted in the
+# window it went into and verifies it byte for byte, and the review window's Apply pastes
+# a corrected version back over that selection. Everything here is the decision half --
+# the keystrokes themselves are tests/test_paste.py's, against a real window.
+def _arm_env(monkeypatch, *, foreground: int, alive: bool = True,
+             copied: object = "", title: str = "Untitled - Notepad") -> dict:
+    """Stub out everything `_arm_paste_target` touches on the far side of the fence, and
+    record what it did. `copied` is what the verification Ctrl+C brings back."""
+    calls: dict = {"select_back": [], "collapsed": 0, "copy_timeouts": []}
+    monkeypatch.setattr(app_module.paste, "foreground_window", lambda: foreground)
+    monkeypatch.setattr(app_module.W, "IsWindow", lambda hwnd: alive)
+    monkeypatch.setattr(app_module.W, "window_title", lambda hwnd: title)
+    monkeypatch.setattr(app_module.paste, "select_back",
+                        lambda n: calls["select_back"].append(n))
+    monkeypatch.setattr(app_module.paste, "copy_selection",
+                        lambda timeout: (calls["copy_timeouts"].append(timeout), copied)[1])
+    monkeypatch.setattr(app_module.paste, "collapse_selection",
+                        lambda: calls.__setitem__("collapsed", calls["collapsed"] + 1))
+    return calls
+
+
+def _pasted(app: App, text: str = "продиктованный текст", hwnd: int = 4242,
+            stem: str = "ptt_20260907_120000_1") -> None:
+    app._remember_paste(text, hwnd, stem)
+
+
+# ---- the pure decision
+def test_nothing_pasted_yet_is_not_armed() -> None:
+    assert app_module.arm_refusal(None, foreground=1, target_alive=True,
+                                 max_chars=500) is not None
+
+
+def test_an_empty_paste_is_not_armed() -> None:
+    """There is nothing to select, and Shift+Left x 0 would verify against "" -- which
+    an empty selection would match."""
+    empty = app_module._Pasted(text="", hwnd=7, stem=None, at=0.0)
+    assert app_module.arm_refusal(empty, foreground=7, target_alive=True,
+                                 max_chars=500) is not None
+
+
+def test_a_gone_target_window_is_not_armed() -> None:
+    """Checked before a key is injected: that handle may belong to something else now."""
+    last = app_module._Pasted(text="abc", hwnd=7, stem=None, at=0.0)
+    reason = app_module.arm_refusal(last, foreground=7, target_alive=False,
+                                    max_chars=500)
+    assert reason is not None and "gone" in reason
+
+
+def test_moved_focus_is_not_armed_because_the_keys_would_go_there_instead() -> None:
+    """This is also what makes F2's *hide* safe: with the review window in front, the
+    foreground window is not the paste target, so nothing is injected into "My text"."""
+    last = app_module._Pasted(text="abc", hwnd=7, stem=None, at=0.0)
+    reason = app_module.arm_refusal(last, foreground=9, target_alive=True,
+                                    max_chars=500)
+    assert reason is not None and "focus" in reason
+
+
+def test_a_paste_over_the_ceiling_is_not_armed_and_the_reason_says_the_numbers() -> None:
+    """A latency limit, not a correctness one -- see config.py's SELECT_BACK_MAX_CHARS."""
+    last = app_module._Pasted(text="x" * 501, hwnd=7, stem=None, at=0.0)
+    reason = app_module.arm_refusal(last, foreground=7, target_alive=True, max_chars=500)
+    assert reason is not None and "501" in reason and "500" in reason
+
+
+def test_a_fresh_paste_in_the_focused_target_may_be_armed() -> None:
+    last = app_module._Pasted(text="x" * 500, hwnd=7, stem=None, at=0.0)
+    assert app_module.arm_refusal(last, foreground=7, target_alive=True,
+                                 max_chars=500) is None
+
+
+def test_the_armed_payload_describes_what_apply_would_overwrite() -> None:
+    """The review window has to be able to say *which* document and how much of it."""
+    last = app_module._Pasted(text="hello", hwnd=7, stem="ptt_1", at=0.0)
+    assert app_module.armed_payload(last, "Untitled - Notepad") == {
+        "armed": True, "target_hwnd": 7, "target_title": "Untitled - Notepad",
+        "chars": 5, "stem": "ptt_1"}
+
+
+def test_the_unarmed_payload_carries_the_reason() -> None:
+    assert app_module.unarmed_payload("focus has moved") == {
+        "armed": False, "reason": "focus has moved"}
+
+
+def test_the_copy_timeout_grows_with_the_selection() -> None:
+    """The copy is queued behind 2N arrow keys, so a fixed timeout would report "nothing
+    selected" for a long paste that was simply still being selected."""
+    assert app_module.copy_timeout_for(0) == pytest.approx(
+        cfg.SELECT_BACK_COPY_TIMEOUT_SEC)
+    assert app_module.copy_timeout_for(500) > app_module.copy_timeout_for(100)
+
+
+# ---- remembering the paste
+def test_a_successful_dictation_becomes_the_thing_f2_goes_back_to(
+        tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    monkeypatch.setattr(paste, "deliver", lambda text, target: paste.Outcome.OK)
+    app = App()
+    app._osd = None
+    app._model_ready.set()
+    app._engine = _FakeEngine()
+    app._target_hwnd = 4242
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=1000.0)
+
+    assert app._last_paste is not None
+    assert app._last_paste.text == "hello world"
+    assert app._last_paste.hwnd == 4242
+    assert app._last_paste.stem.startswith("ptt_")
+    # Nothing is armed until F2 has actually verified the selection.
+    assert app._armed is None
+    assert app._selection_standing is False
+
+
+def test_a_dictation_left_on_the_clipboard_is_not_remembered(tmp_path, monkeypatch) -> None:
+    """TARGET_GONE means the text is on the clipboard and in no window at all, so there
+    is nothing for a later F2 to select."""
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    monkeypatch.setattr(paste, "deliver",
+                        lambda text, target: paste.Outcome.TARGET_GONE)
+    app = App()
+    app._osd = None
+    app._model_ready.set()
+    app._engine = _FakeEngine()
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=1000.0)
+
+    assert app._last_paste is None
+
+
+def test_a_new_dictation_drops_whatever_f2_had_armed(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    monkeypatch.setattr(paste, "deliver", lambda text, target: paste.Outcome.OK)
+    app = App()
+    app._osd = None
+    app._model_ready.set()
+    app._engine = _FakeEngine()
+    _pasted(app, "старый текст")
+    app._armed = app._last_paste
+    app._selection_standing = True
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=1000.0)
+
+    assert app._armed is None and app._selection_standing is False
+
+
+# ---- arming, and refusing to arm
+def test_arming_leaves_the_selection_standing_when_it_matches(app: App, monkeypatch) -> None:
+    """The owner's own description: press F2 and what was pasted is already selected."""
+    _pasted(app, "продиктованный текст", hwnd=4242, stem="ptt_1")
+    calls = _arm_env(monkeypatch, foreground=4242, copied="продиктованный текст")
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is True
+    assert payload["chars"] == len("продиктованный текст")
+    assert payload["target_hwnd"] == 4242
+    assert payload["stem"] == "ptt_1"
+    assert calls["select_back"] == [len("продиктованный текст")]
+    assert calls["collapsed"] == 0, "a matching selection must be left standing"
+    assert app._armed is app._last_paste
+    assert app._selection_standing is True
+
+
+def test_a_changed_target_collapses_the_selection_and_arms_nothing(
+        app: App, monkeypatch) -> None:
+    """The owner typed since, or a different control has focus. Guessing would mean Apply
+    overwriting whatever happened to be selected."""
+    _pasted(app, "продиктованный текст", hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=4242, copied="что-то другое")
+    shown = []
+    monkeypatch.setattr(app, "_status", lambda msg, *a, **kw: shown.append(msg))
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is False
+    assert calls["collapsed"] == 1
+    assert app._armed is None and app._selection_standing is False
+    assert shown, "a mismatch has to say so somewhere"
+
+
+def test_nothing_selected_at_all_does_not_press_right_afterwards(
+        app: App, monkeypatch) -> None:
+    """`copy_selection` returning None means the caret is not in a text field, so there
+    is no selection to collapse -- and a plain Right there would *move* the caret."""
+    _pasted(app, "текст", hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=4242, copied=None)
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    payload = app._arm_paste_target()
+
+    assert payload == {"armed": False, "reason": "nothing was selected"}
+    assert calls["collapsed"] == 0
+    assert app._armed is None
+
+
+def test_a_refusal_injects_no_keystrokes_at_all(app: App, monkeypatch) -> None:
+    """Focus has moved: the keys would go to the wrong window, so none are sent."""
+    _pasted(app, "текст", hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=99, copied="текст")
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is False
+    assert calls["select_back"] == []
+    assert calls["copy_timeouts"] == []
+
+
+def test_a_paste_over_the_ceiling_injects_nothing(app: App, monkeypatch) -> None:
+    _pasted(app, "x" * (cfg.SELECT_BACK_MAX_CHARS + 1), hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=4242, copied="x")
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is False
+    assert calls["select_back"] == []
+
+
+def test_a_failed_injection_is_reported_not_raised(app: App, monkeypatch) -> None:
+    """SendInput can refuse (a UIPI boundary, a full input queue). F2 must still show the
+    window."""
+    _pasted(app, "текст", hwnd=4242)
+    _arm_env(monkeypatch, foreground=4242, copied="текст")
+
+    def refuse(_n):
+        raise OSError("SendInput sent 0 of 12 events")
+
+    monkeypatch.setattr(app_module.paste, "select_back", refuse)
+
+    payload = app._arm_paste_target()  # must not raise
+
+    assert payload["armed"] is False
+    assert "SendInput" in payload["reason"]
+
+
+def test_a_collapsed_selection_is_re_selected_rather_than_reported_as_missing(
+        app: App, monkeypatch) -> None:
+    """One click in the target window collapses the selection without telling us. F2
+    should still find the paste, not make the owner press it twice."""
+    _pasted(app, "продиктованный текст", hwnd=4242)
+    app._armed = app._last_paste
+    app._selection_standing = True          # ...but a click has since collapsed it
+    calls = {"select_back": [], "collapsed": 0, "copy_timeouts": []}
+    monkeypatch.setattr(app_module.paste, "foreground_window", lambda: 4242)
+    monkeypatch.setattr(app_module.W, "IsWindow", lambda hwnd: True)
+    monkeypatch.setattr(app_module.W, "window_title", lambda hwnd: "Notepad")
+    monkeypatch.setattr(app_module.paste, "select_back",
+                        lambda n: calls["select_back"].append(n))
+    # Nothing selected on the first (copy-only) attempt; the real text on the second.
+    answers = [None, "продиктованный текст"]
+    monkeypatch.setattr(app_module.paste, "copy_selection",
+                        lambda timeout: answers.pop(0))
+    monkeypatch.setattr(app_module.paste, "collapse_selection",
+                        lambda: calls.__setitem__("collapsed", calls["collapsed"] + 1))
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is True
+    assert calls["select_back"] == [len("продиктованный текст")]
+    assert calls["collapsed"] == 0
+    assert app._selection_standing is True
+
+
+def test_the_retry_does_not_run_twice(app: App, monkeypatch) -> None:
+    """With nothing standing to begin with, a mismatch is a mismatch -- re-selecting
+    again from the same caret would only select the same characters."""
+    _pasted(app, "текст", hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=4242, copied="совсем другое")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    payload = app._arm_paste_target()
+
+    assert payload["armed"] is False
+    assert calls["select_back"] == [len("текст")]
+    assert calls["collapsed"] == 1
+
+
+def test_a_clipboard_held_by_another_app_does_not_stop_f2(app: App, monkeypatch) -> None:
+    """`paste.ClipboardBusy` is a RuntimeError, not an OSError -- and F2 still has a
+    window to show, so it must not escape into the worker's "Error: ..." banner."""
+    _pasted(app, "текст", hwnd=4242)
+    _arm_env(monkeypatch, foreground=4242, copied="текст")
+
+    def busy(_timeout):
+        raise app_module.paste.ClipboardBusy("another application is holding it")
+
+    monkeypatch.setattr(app_module.paste, "copy_selection", busy)
+
+    payload = app._arm_paste_target()  # must not raise
+
+    assert payload["armed"] is False
+    assert "holding it" in payload["reason"]
+
+
+def test_the_verification_copy_timeout_matches_the_selection_length(
+        app: App, monkeypatch) -> None:
+    _pasted(app, "x" * 300, hwnd=4242)
+    calls = _arm_env(monkeypatch, foreground=4242, copied="x" * 300)
+
+    app._arm_paste_target()
+
+    assert calls["copy_timeouts"] == [app_module.copy_timeout_for(300)]
+
+
+def test_f2_sends_the_armed_target_along_with_the_toggle(app: App, monkeypatch) -> None:
+    """The payload rides the existing show/toggle command -- no third port."""
+    sent = []
+    monkeypatch.setattr(app_module.reviewipc, "send_command",
+                        lambda command, **kw: sent.append((command, kw)) or {"ok": True})
+    _pasted(app, "текст", hwnd=4242, stem="ptt_9")
+    _arm_env(monkeypatch, foreground=4242, copied="текст")
+
+    app._toggle_review()
+
+    command, kwargs = sent[0]
+    assert command == "toggle"
+    assert kwargs["armed"] is True and kwargs["stem"] == "ptt_9"
+
+
+def test_the_tray_item_sends_no_armed_key_at_all(app: App, monkeypatch) -> None:
+    """Clicking the tray means the taskbar has the foreground, so there is nothing to
+    arm -- and saying nothing leaves whatever the review window already knew intact."""
+    sent = []
+    monkeypatch.setattr(app_module.reviewipc, "send_command",
+                        lambda command, **kw: sent.append((command, kw)) or {"ok": True})
+
+    app._open_review()
+
+    assert sent[0][0] == "show"
+    assert "armed" not in sent[0][1]
+
+
+# ------------------------------------------------------------------ Apply, review -> app
+def test_the_apply_call_is_offered_alongside_the_decode_one(app: App, monkeypatch) -> None:
+    """One port, two ops (reviewipc.OP_DECODE/OP_APPLY) -- not a third listener."""
+    captured = {}
+
+    def serve(engine_call, host, port, apply_call=None):
+        captured.update(engine_call=engine_call, apply_call=apply_call, port=port)
+        return MagicMock()
+
+    monkeypatch.setattr(app_module.reviewipc, "serve", serve)
+    app._start_review_ipc()
+    assert captured["apply_call"] == app._handle_review_apply
+    assert captured["port"] == cfg.REVIEW_IPC_PORT
+
+
+def test_apply_is_refused_while_a_recording_is_in_flight(app: App) -> None:
+    """Refused rather than queued: by the time the worker got to it, the next dictation
+    would have pasted over the very text it was going to replace."""
+    _pasted(app)
+    app._armed = app._last_paste
+    app._recording = True
+    result = app._handle_review_apply("исправленный текст")
+    assert result["ok"] is False and "dictation" in result["error"]
+    assert app._actions.empty()
+
+
+def test_apply_is_refused_while_a_transcription_is_in_flight(app: App) -> None:
+    _pasted(app)
+    app._armed = app._last_paste
+    app._busy.set()
+    result = app._handle_review_apply("исправленный текст")
+    assert result["ok"] is False
+    assert app._actions.empty()
+
+
+def test_apply_is_refused_with_nothing_armed(app: App) -> None:
+    assert app._handle_review_apply("текст")["ok"] is False
+
+
+def test_apply_is_refused_for_empty_text(app: App) -> None:
+    _pasted(app)
+    app._armed = app._last_paste
+    assert app._handle_review_apply("   ")["ok"] is False
+
+
+def test_apply_queues_the_work_for_the_worker_thread(app: App, monkeypatch) -> None:
+    """The accept thread only stashes and queues -- the same contract the review decode
+    keeps, so every paste and every transcribe is serialised on the one worker."""
+    _pasted(app)
+    app._armed = app._last_paste
+    monkeypatch.setattr(cfg, "REVIEW_APPLY_TIMEOUT_SEC", 0.1)
+
+    result = app._handle_review_apply("новый текст")  # nothing running the queue
+
+    assert app._actions.get_nowait() == app_module._ACTION_REVIEW_APPLY
+    assert result["ok"] is False and "timed out" in result["error"]
+    # The stashed request is still there for the worker; it is cleared by the handler.
+    assert app._pending_review_apply is not None
+
+
+def test_apply_reaches_the_worker_and_answers_the_accept_thread(app: App, monkeypatch) -> None:
+    _pasted(app, "старый", hwnd=4242)
+    app._armed = app._last_paste
+    monkeypatch.setattr(app, "_apply_text", lambda text: {"ok": True, "chars": len(text)})
+
+    outcome: dict = {}
+
+    def caller():
+        outcome["result"] = app._handle_review_apply("новый")
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while app._actions.empty() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert app._actions.get_nowait() == app_module._ACTION_REVIEW_APPLY
+    app._run_review_apply()
+    thread.join(timeout=5.0)
+
+    assert outcome["result"] == {"ok": True, "chars": 5}
+
+
+def test_an_apply_that_raises_is_reported_over_the_socket(app: App) -> None:
+    _pasted(app)
+    app._armed = app._last_paste
+    result: dict = {}
+    done = threading.Event()
+    app._pending_review_apply = ("новый", result, done)
+
+    app._run_review_apply()  # must not raise out of the worker's action loop
+
+    assert done.is_set()
+    assert result["ok"] is False
+
+
+# ---- the paste itself
+def _apply_env(monkeypatch, *, activate: bool = True, copied: object = "",
+               outcome=None, alive: bool = True, title: str = "Code") -> dict:
+    calls: dict = {"select_back": [], "collapsed": 0, "delivered": [], "activated": []}
+    monkeypatch.setattr(app_module.W, "IsWindow", lambda hwnd: alive)
+    monkeypatch.setattr(app_module.W, "window_title", lambda hwnd: title)
+    monkeypatch.setattr(app_module.paste, "foreground_window", lambda: 777)
+    monkeypatch.setattr(app_module.paste, "activate",
+                        lambda hwnd, timeout=2.0: (calls["activated"].append(hwnd),
+                                                   activate)[1])
+    monkeypatch.setattr(app_module.paste, "select_back",
+                        lambda n: calls["select_back"].append(n))
+    monkeypatch.setattr(app_module.paste, "copy_selection", lambda timeout: copied)
+    monkeypatch.setattr(app_module.paste, "collapse_selection",
+                        lambda: calls.__setitem__("collapsed", calls["collapsed"] + 1))
+    monkeypatch.setattr(
+        app_module.paste, "deliver",
+        lambda text, target: (calls["delivered"].append((text, target)),
+                              outcome or paste.Outcome.OK)[1])
+    monkeypatch.setattr(cfg, "FOCUS_SETTLE", 0)
+    return calls
+
+
+def test_apply_pastes_over_a_selection_that_still_matches(app: App, monkeypatch) -> None:
+    _pasted(app, "плохой текст", hwnd=4242, stem="ptt_7")
+    app._armed = app._last_paste
+    app._selection_standing = True
+    calls = _apply_env(monkeypatch, copied="плохой текст")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    result = app._apply_text("хороший текст")
+
+    assert result["ok"] is True and result["chars"] == len("хороший текст")
+    assert calls["delivered"] == [("хороший текст", 4242)]
+    # A standing selection is verified by the copy alone: Shift+Left from an existing
+    # selection would *extend* it and select twice as much.
+    assert calls["select_back"] == []
+    assert calls["activated"][0] == 4242
+
+
+def test_apply_re_arms_itself_so_a_second_round_needs_no_second_f2(
+        app: App, monkeypatch) -> None:
+    _pasted(app, "плохой", hwnd=4242, stem="ptt_7")
+    app._armed = app._last_paste
+    app._selection_standing = True
+    _apply_env(monkeypatch, copied="плохой")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    result = app._apply_text("получше")
+
+    assert app._last_paste.text == "получше"
+    assert app._armed is app._last_paste
+    # The paste replaced the selection and collapsed it: the next round has to select
+    # again, and does so over the *new* length.
+    assert app._selection_standing is False
+    assert result["target"] == {"armed": True, "target_hwnd": 4242,
+                                "target_title": "Code", "chars": len("получше"),
+                                "stem": "ptt_7"}
+
+
+def test_a_second_apply_selects_the_text_the_first_one_pasted(app: App, monkeypatch) -> None:
+    _pasted(app, "второй заход", hwnd=4242, stem="ptt_7")
+    app._armed = app._last_paste
+    app._selection_standing = False  # a paste collapsed it
+    calls = _apply_env(monkeypatch, copied="второй заход")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    app._apply_text("третий заход")
+
+    assert calls["select_back"] == [len("второй заход")]
+
+
+def test_apply_refuses_and_disarms_when_the_text_has_changed(app: App, monkeypatch) -> None:
+    """Re-verified every time, even though F2 verified the same selection a minute ago:
+    the owner may have typed in that window since."""
+    _pasted(app, "плохой текст", hwnd=4242)
+    app._armed = app._last_paste
+    app._selection_standing = True
+    calls = _apply_env(monkeypatch, copied="я это уже поправил руками")
+
+    result = app._apply_text("хороший текст")
+
+    assert result["ok"] is False and "press F2 again" in result["error"]
+    assert calls["delivered"] == []
+    assert calls["collapsed"] == 1
+    assert app._armed is None
+
+
+def test_apply_refuses_when_the_target_window_is_gone(app: App, monkeypatch) -> None:
+    _pasted(app, "текст", hwnd=4242)
+    app._armed = app._last_paste
+    calls = _apply_env(monkeypatch, alive=False)
+
+    result = app._apply_text("новый")
+
+    assert result["ok"] is False and "gone" in result["error"]
+    assert calls["activated"] == [] and calls["delivered"] == []
+    assert app._armed is None
+
+
+def test_apply_refuses_when_the_target_will_not_take_focus(app: App, monkeypatch) -> None:
+    _pasted(app, "текст", hwnd=4242)
+    app._armed = app._last_paste
+    calls = _apply_env(monkeypatch, activate=False)
+
+    result = app._apply_text("новый")
+
+    assert result["ok"] is False
+    assert calls["delivered"] == []
+
+
+def test_a_failed_paste_stays_armed_so_apply_can_be_pressed_again(
+        app: App, monkeypatch) -> None:
+    """The selection is still standing and still verified, and the replacement is now on
+    the clipboard."""
+    _pasted(app, "текст", hwnd=4242)
+    app._armed = app._last_paste
+    app._selection_standing = True
+    _apply_env(monkeypatch, copied="текст", outcome=paste.Outcome.CLIPBOARD_BUSY)
+
+    result = app._apply_text("новый")
+
+    assert result["ok"] is False and "clipboard" in result["error"]
+    assert app._armed is not None
+    assert app._selection_standing is True
+
+
+def test_apply_hands_focus_back_to_whatever_had_it(app: App, monkeypatch) -> None:
+    """Normally the review window: it was in front when Apply was clicked, and
+    `paste.deliver` cannot hand focus back itself once the target is already foreground."""
+    _pasted(app, "текст", hwnd=4242)
+    app._armed = app._last_paste
+    app._selection_standing = True
+    calls = _apply_env(monkeypatch, copied="текст")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    app._apply_text("новый")
+
+    assert calls["activated"] == [4242, 777]
+
+
+def test_apply_never_records_a_verdict(app: App, monkeypatch) -> None:
+    """"Save as Reference" and "Mark correct as-is" stay the only two ways a correction
+    is written -- an applied paste is not a decision about the transcript."""
+    _pasted(app, "текст", hwnd=4242, stem="ptt_7")
+    app._armed = app._last_paste
+    app._selection_standing = True
+    _apply_env(monkeypatch, copied="текст")
+    monkeypatch.setattr(app, "_status", lambda *a, **kw: None)
+
+    def fail(*a, **kw):
+        raise AssertionError("apply must not write a correction")
+
+    monkeypatch.setattr(app_module.archive, "write_correction", fail)
+    monkeypatch.setattr(app_module.archive, "confirm_correct", fail)
+
+    assert app._apply_text("новый")["ok"] is True

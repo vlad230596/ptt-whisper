@@ -23,6 +23,15 @@ is worth more than the clipboard contents it replaced.
 
 When the text cannot be delivered at all it is likewise left on the clipboard: a Ctrl+V
 away is better than losing the dictation.
+
+**Reading the target back also costs the clipboard, and that is accepted here for the
+same reason.** `select_back` + `copy_selection` -- F2's "is what I pasted still standing
+there?" check, see app.py's `_arm_paste_target` -- copy the target's own selection onto
+the clipboard so it can be compared byte for byte with what was pasted. Snapshotting and
+restoring around that would reintroduce exactly the race the paragraphs above are about,
+and the thing it would restore is, in the overwhelmingly common case, the dictation
+itself. So the clipboard is clobbered, deliberately and documented, rather than restored
+on a timer.
 """
 
 from __future__ import annotations
@@ -227,12 +236,25 @@ def activate(hwnd: int, timeout: float = 2.0) -> bool:
 
 
 # ------------------------------------------------------------------ keystrokes
+# The arrow keys are extended keys: MapVirtualKeyW(VK_LEFT, 0) answers the *numpad's*
+# scan code, so an injected event has to say "extended" explicitly or anything that reads
+# the scan code rather than wVk sees numpad 4.
+_EXTENDED = frozenset({W.VK_LEFT, W.VK_RIGHT})
+
+# Modifiers that must not be held while we inject. Ctrl+Shift+V is a different command in
+# a lot of editors; Ctrl+Shift+Left selects a *word* rather than a character.
+_STRAY_WITH_SHIFT = (W.VK_CONTROL, W.VK_MENU, W.VK_LWIN, W.VK_RWIN)
+_STRAY_WITH_CTRL = (W.VK_SHIFT, W.VK_MENU, W.VK_LWIN, W.VK_RWIN)
+
+
 def _key(vk: int, *, up: bool = False) -> W.INPUT:
     item = W.INPUT()
     item.type = W.INPUT_KEYBOARD
     item.ki.wVk = vk
     item.ki.wScan = W.MapVirtualKeyW(vk, 0)
     item.ki.dwFlags = W.KEYEVENTF_KEYUP if up else 0
+    if vk in _EXTENDED:
+        item.ki.dwFlags |= W.KEYEVENTF_EXTENDEDKEY
     item.ki.time = 0
     # So our own hook ignores what we inject.
     item.ki.dwExtraInfo = INJECT_SIGNATURE
@@ -243,6 +265,29 @@ def _held(vk: int) -> bool:
     return bool(W.GetAsyncKeyState(vk) & 0x8000)
 
 
+def _release_strays(vks) -> list[W.INPUT]:
+    events: list[W.INPUT] = []
+    for stray in vks:
+        if _held(stray):
+            log.debug("releasing stray modifier 0x%02X before injecting", stray)
+            events.append(_key(stray, up=True))
+    return events
+
+
+def _send(events: list[W.INPUT]) -> None:
+    """One `SendInput` call for the whole batch.
+
+    One call rather than one per keystroke, and the reason is not only speed: a single
+    call is atomic against the rest of the system's input, so nothing can slip a
+    keystroke into the middle of a `Shift+Left` run and turn it into a different
+    selection. See `select_back` for the measured cost.
+    """
+    array = (W.INPUT * len(events))(*events)
+    sent = W.SendInput(len(events), array, ctypes.sizeof(W.INPUT))
+    if sent != len(events):
+        raise OSError(f"SendInput sent {sent} of {len(events)} events")
+
+
 def send_ctrl_v() -> None:
     """Ctrl+V, addressed by virtual-key code.
 
@@ -251,21 +296,12 @@ def send_ctrl_v() -> None:
     Any modifier the user happens to be holding is released first, so this cannot turn
     into Ctrl+Shift+V (a different command in a lot of editors).
     """
-    events: list[W.INPUT] = []
-    for stray in (W.VK_SHIFT, W.VK_MENU, W.VK_LWIN, W.VK_RWIN):
-        if _held(stray):
-            log.debug("releasing stray modifier 0x%02X before pasting", stray)
-            events.append(_key(stray, up=True))
-    events += [
+    _send(_release_strays(_STRAY_WITH_CTRL) + [
         _key(W.VK_CONTROL),
         _key(VK_V),
         _key(VK_V, up=True),
         _key(W.VK_CONTROL, up=True),
-    ]
-    array = (W.INPUT * len(events))(*events)
-    sent = W.SendInput(len(events), array, ctypes.sizeof(W.INPUT))
-    if sent != len(events):
-        raise OSError(f"SendInput sent {sent} of {len(events)} events")
+    ])
 
 
 def send_ctrl_c() -> None:
@@ -282,21 +318,95 @@ def send_ctrl_c() -> None:
     (`snapshot()`) and to restore it (`restore()`) once the copy has been observed, since
     unlike the dictation path this must not leave a side effect on the clipboard.
     """
-    events: list[W.INPUT] = []
-    for stray in (W.VK_SHIFT, W.VK_MENU, W.VK_LWIN, W.VK_RWIN):
-        if _held(stray):
-            log.debug("releasing stray modifier 0x%02X before copying", stray)
-            events.append(_key(stray, up=True))
-    events += [
+    _send(_release_strays(_STRAY_WITH_CTRL) + [
         _key(W.VK_CONTROL),
         _key(VK_C),
         _key(VK_C, up=True),
         _key(W.VK_CONTROL, up=True),
-    ]
-    array = (W.INPUT * len(events))(*events)
-    sent = W.SendInput(len(events), array, ctypes.sizeof(W.INPUT))
-    if sent != len(events):
-        raise OSError(f"SendInput sent {sent} of {len(events)} events")
+    ])
+
+
+# --------------------------------------------- reading the target's own text back
+def select_back(count: int) -> None:
+    """Select the `count` characters immediately before the caret: Shift+Left, `count`
+    times, as one batched `SendInput`.
+
+    This is how F2 finds the text it pasted a moment ago without asking the target
+    application anything: right after a paste the caret sits at the end of what was
+    pasted, so the last `len(text)` characters *are* it -- if nothing has moved since,
+    which is what `copy_selection` then verifies. Nothing here changes the target's
+    content; Shift and the arrow keys only move a selection.
+
+    Ctrl (and Alt, and Win) are released first if held, because Ctrl+Shift+Left selects a
+    *word* per press rather than a character -- which would select something else
+    entirely, and silently.
+
+    Cost, measured against a real EDIT control on this machine: this call alone is 27 ms
+    for 40 characters, 86 ms for 159, 147 ms for 300 and 251 ms for 500 -- ~0.5 ms per
+    character, and **not** because of the ctypes array. Injected events walk the
+    low-level keyboard hook chain synchronously, one at a time, and this program is
+    itself a member of that chain, so the price is paid per event on both sides of the
+    fence. The target then has to *process* the keystrokes, which is another ~2.3 ms per
+    character and is what `copy_selection`'s deadline waits on. See `config.py`'s
+    SELECT_BACK_MAX_CHARS for the full end-to-end curve and the ceiling above which
+    app.py does not try at all.
+
+    **The obvious halving does not work**, and it was measured rather than reasoned
+    about: sending N Left *key-downs* with no key-ups (N+3 events instead of 2N+2) is
+    twice as fast to issue and selects the wrong thing -- the copy came back
+    non-identical at 40, 159, 300 and 500 characters -- and worse, it leaves the target
+    in a state where the *next*, correct attempt fails too (a clean re-run of the
+    up/down form verified at 900 and 1200 characters where the run right after the
+    down-only form had not).
+    """
+    if count <= 0:
+        return
+    events = _release_strays(_STRAY_WITH_SHIFT)
+    events.append(_key(W.VK_SHIFT))
+    for _ in range(count):
+        events.append(_key(W.VK_LEFT))
+        events.append(_key(W.VK_LEFT, up=True))
+    events.append(_key(W.VK_SHIFT, up=True))
+    _send(events)
+
+
+def collapse_selection() -> None:
+    """Put the caret back where it was before `select_back`, with nothing selected.
+
+    One plain Right. Windows' convention is that an unmodified arrow key with a selection
+    standing collapses the caret to that end of it, and `select_back` always selects
+    *backwards* from the caret -- so the right-hand end is exactly where the caret was.
+    That still holds when the selection came up short because the text began sooner than
+    `count` characters back, which is the case a symmetric `Shift+Right` x N would get
+    wrong: once the selection collapsed it would carry on selecting *forwards*, leaving a
+    wrong selection standing, which is the one outcome this path must never produce.
+
+    Only ever called with a selection standing, for the same reason: with nothing
+    selected, Right moves the caret one character right instead of staying put.
+    """
+    _send([_key(W.VK_RIGHT), _key(W.VK_RIGHT, up=True)])
+
+
+def copy_selection(timeout: float) -> str | None:
+    """Ctrl+C, then whatever landed on the clipboard -- or None if nothing did.
+
+    None means "nothing was selected", told apart from "the copy has not arrived yet" by
+    `GetClipboardSequenceNumber`: copying a real selection always bumps it, and an
+    application with nothing selected leaves it alone (measured on a real EDIT control,
+    see tests/test_paste.py). That distinction is what the whole check rests on, so the
+    number is watched rather than slept on -- this returns as soon as it moves and only
+    spends the full `timeout` when the answer really is "nothing".
+
+    **This clobbers the clipboard**, deliberately -- see the module docstring.
+    """
+    before = W.GetClipboardSequenceNumber()
+    send_ctrl_c()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if W.GetClipboardSequenceNumber() != before:
+            return read_clipboard_text()
+        time.sleep(0.005)
+    return None
 
 
 # ------------------------------------------------------------------ the flow

@@ -115,11 +115,60 @@ COMPUTE_TYPE = "float16"
 LANGUAGE = "ru"
 DEVICE = "cuda"  # explicit, so a CPU fallback fails loudly instead of silently
 
-# The model is held in VRAM for the life of the process, so the 6-11 s per-utterance
-# engine start-up of the subprocess era is gone. What remains is a one-off cost the
-# first time CUDA kernels are selected: measured 2.3 s warm file cache, 8.9 s cold.
-# This runs one throwaway transcription of 0.3 s of silence at startup to pay it before
-# the first real dictation. Hotkeys are live while it runs.
+# How long the model stays in VRAM. Added 2026-09-07 on the owner's ask: they want
+# PushToTalk in autostart on every machine, and on the machines where dictation is used
+# twice a day, holding ~3.1 GB of VRAM from login to logout is the reason it is not
+# there. Three values, and app.py reads this (and MODEL_IDLE_MIN below) fresh, so
+# changing either applies without a restart -- except that "always"'s startup preload
+# has already happened or not by then:
+#
+#   "always"        load at startup and keep it -- what this project did from the Python
+#                   rewrite until now, and still the right answer for a machine that
+#                   dictates all day.
+#   "cached"        load on the first dictation that needs it, unload after
+#                   MODEL_IDLE_MIN idle minutes, load again next time.
+#   "per_dictation" load for each dictation and unload as soon as the text is pasted.
+#                   The lowest idle footprint and the highest per-utterance cost.
+#
+# What each one costs, measured on the reference RTX 5080 (float16, large-v3, warm file
+# cache -- see Engine.unload()'s docstring and CLAUDE.md's "The model does not have to
+# stay in VRAM"): the model is 3.1 GB of VRAM, a load is 2.4-2.7 s, an unload is 0.04 s
+# and gives 3104 of those 3239 MiB straight back. So "per_dictation" adds ~2.5 s to
+# every dictation before decoding starts, and leaves ~8 MiB behind per load/decode/
+# unload round (BACKLOG item 25) -- which is why "cached" and not "per_dictation" is the
+# default: it pays the 2.5 s once per burst of work rather than once per sentence.
+MODEL_POLICY = "cached"
+
+# Idle minutes before "cached" drops the model. Unlike most values in this file this one
+# is a *preference, not a measurement*: nothing was timed to arrive at 60. It is the
+# owner's answer to "how long a gap between two dictations still counts as the same
+# session", and the cost of getting it wrong in either direction is small and symmetric
+# -- too short and an occasional dictation pays 2.5 s it need not have, too long and the
+# VRAM is held for a few extra minutes. It was 15 for a day, and the owner raised it to
+# an hour after using it: dictations really are that sparse ("редкие диктовки могут
+# быть"), and a gap of half an hour is still the same working session. Change it freely;
+# settings.json's `model_idle_min` overrides it per machine and applies live (app.py
+# re-reads it on every watchdog tick).
+MODEL_IDLE_MIN = 60
+
+# How often the idle watchdog looks (app.py's _IdleUnloader). Coarse on purpose: what it
+# is measuring is a matter of *tens of minutes*, so a finer tick would only buy a
+# settings.json read
+# every few seconds. It runs on a daemon thread of its own -- never on the keyboard
+# hook's thread, which has a 300 ms ceiling over it.
+MODEL_IDLE_TICK_SEC = 30
+
+# The model is held in VRAM (for how long, see MODEL_POLICY above), so the 6-11 s
+# per-utterance engine start-up of the subprocess era is gone. What remains is a one-off
+# cost the first time CUDA kernels are selected: measured 2.3 s warm file cache, 8.9 s
+# cold. This runs one throwaway transcription of 0.3 s of silence at startup to pay it
+# before the first real dictation. Hotkeys are live while it runs.
+#
+# Only the *startup* preload warms up. A lazy load under "cached"/"per_dictation"
+# deliberately does not, because there someone is already waiting for their own words:
+# measured on a fresh process, load + warm-up + decode of a 36.7 s clip was
+# 2.74 + 0.50 + 2.61 s against 2.72 + 2.73 s for load + decode with no warm-up -- the
+# warm-up does not save the first decode anything, it only moves the cost in front of it.
 WARMUP = True
 
 # Project vocabulary. Add terms here and both `hotwords` and the initial prompt below
@@ -324,6 +373,107 @@ LLM_REQUEST_TIMEOUT_SEC = 300.0
 # process out of "not responding" territory.
 REVIEW_HIDDEN_TICK_MS = 100
 
+# ------------------------------- UPDATE CHECK -------------------------------
+# What "a newer version exists" means here is **commits on origin/main**, not releases:
+# this repository has no tags and no releases at all, the owner pushes straight to main,
+# and the GitHub API path below is only the fallback for an install with no `.git` (an
+# unpacked release zip). See updater.py and CLAUDE.md's update decision.
+#
+# The normal path talks to the network through `git fetch`, not through this program:
+# no API rate limit (the unauthenticated one is 60/h per IP and was already spent on
+# this machine's shared NAT before the feature existed), no urllib, and it works on a
+# private repository or behind a proxy where the API would not. `git fetch` *is* still a
+# network operation and a write into `.git`, so it keeps the same cadence and the same
+# never-raises contract as the API call it replaced.
+UPDATE_REPO = "vlad230596/ptt-whisper"
+
+# The human page, for the one case where this program cannot update itself: an install
+# with no `.git`. The tray action opens it in a browser instead of pretending to know
+# how to replace an unpacked zip in place (the owner's own call -- "если .git нет —
+# просто открывает страницу релиза").
+UPDATE_RELEASES_PAGE = "https://github.com/{repo}/releases"
+
+# `release.yml` publishes a `git archive` of every `v*` tag as a GitHub release; this is
+# the endpoint that names the newest one. **Only reached when there is no `.git`.** It
+# excludes drafts and pre-releases, and it answers 404 -- not an empty object -- for a
+# repository that has none at all, which is what this repository is today, so "unknown"
+# is the honest and expected answer from it.
+UPDATE_API = "https://api.github.com/repos/{repo}/releases/latest"
+
+UPDATE_CHECK = True
+
+# The owner's call, not a measurement: four hours. It gates the `git fetch`, which is
+# what makes the cadence matter at all -- the *comparison* is local and free, so a
+# restart or a tray click can re-read how far behind this checkout is without touching
+# the network. On the no-`.git` API fallback the same interval also keeps this well clear
+# of GitHub's 60-requests-per-hour-per-IP allowance, which is worth knowing about but is
+# no longer the reason the number exists.
+UPDATE_CHECK_HOURS = 4.0
+
+# Short on purpose. Nothing waits for this -- it runs on a daemon thread and its answer
+# is a tray badge -- so a connection that is going to be slow may as well be abandoned
+# and retried in four hours. Only the no-`.git` API fallback uses it.
+UPDATE_CHECK_TIMEOUT_SEC = 6.0
+
+# The two git timeouts, explicit because a git subprocess that never returns would hang
+# the watchdog thread that started it (and, on the apply path, would hang it with the app
+# already stopped). Measured on this checkout: `git status --porcelain=v2 --branch` is
+# 42-45 ms over three runs and a `git fetch --dry-run` against origin was 783 ms, so both
+# numbers are one to two orders of magnitude of headroom rather than a tight fit.
+#
+# Reading the state is local and cannot legitimately be slow; fetching crosses the
+# network and can be, on a hotel wifi or a VPN coming up.
+UPDATE_GIT_TIMEOUT_SEC = 10.0
+UPDATE_FETCH_TIMEOUT_SEC = 30.0
+
+# How long after startup the first check happens. Not a measurement of contention (an
+# HTTP GET does not compete with a CUDA load for anything but the GIL) -- it is there so
+# that the seconds in which the hook is being installed, the model is being mapped and
+# the tray icon is appearing belong entirely to those, and a machine that starts offline
+# has a moment to find its network before being asked.
+UPDATE_FIRST_CHECK_SEC = 15.0
+
+# How often the watchdog wakes to ask "is a check due yet". Coarse, because the thing
+# being measured is hours: the same reasoning as MODEL_IDLE_TICK_SEC, whose 30 s tick
+# watches for fifteen minutes. A tick costs one settings.json read and one stat of the
+# state file.
+UPDATE_CHECK_TICK_SEC = 600.0
+
+# Bookkeeping, not a setting -- when we last fetched and which upstream commit (or, on
+# the API fallback, which tag) has already had its banner. It lives beside the log rather
+# than in settings.json on purpose: settings.json holds preferences a person chose, and
+# rewriting it every four hours to record a timestamp would blur that. Deleting this file
+# costs one extra `git fetch`. Note what is deliberately *not* in it on the git path: the
+# behind/ahead counts, which are read out of the local repository every time instead --
+# see updater.cached_status.
+UPDATE_STATE_FILE = str(Path(LOG_DIR) / "update_state.json")
+
+# How long the "a new version is out" OSD line stays up. Between an ordinary status line
+# (1.2-1.8 s) and NOTHING_HEARD_MS (9 s): it is news worth reading, shown once per
+# version, but nothing was lost and nothing is waiting on it.
+UPDATE_BANNER_MS = 6000
+
+# How long a *refusal* stays up. Longer than the banner and shown as an alert, because it
+# is the answer to a click the person just made and the common one on the owner's own
+# machine (a dirty tree). It has to be readable, or the Update item reads as doing
+# nothing at all -- see App._show_update.
+UPDATE_REFUSED_MS = 9000
+
+# The transcript of `ptt update --apply`: every line git and uv printed, with timestamps.
+# A file of its own rather than pushtotalk.log, for a reason that is mechanical and not
+# tidiness: the update runs in a *second* process while the app that owns
+# pushtotalk.log's RotatingFileHandler is still running, and two processes on one
+# rotating file means a rename that fails when the other holds the handle. It is also
+# the one file worth handing over whole when an update goes wrong. Plain append, no
+# rotation: a few KB per update, a few updates a month.
+UPDATE_LOG_FILE = str(Path(LOG_DIR) / "update.log")
+
+# How long `ptt update --apply --pause` leaves its console up after a *success*, so
+# "done -- PushToTalk restarted" can be read before the window closes. A failure does not
+# use this: it waits for Enter instead, because a failure nobody saw is the thing that
+# console exists to prevent (see cli._update).
+UPDATE_CONSOLE_LINGER_SEC = 6.0
+
 # ------------------------------- HOTKEYS ------------------------------------
 # Held to dictate. Suppressed while the app runs, so it never reaches the focused app.
 # CHANGED from "F8": the owner moved Settings/Review/Quit off global chords entirely (tray
@@ -421,6 +571,48 @@ PASTE_DELAY = 120  # ms to let the target window consume Ctrl+V
 # previous contents instead of the dictation -- reproduced at a 900 ms stall and fixed by
 # not restoring at all. The dictation keeps the clipboard; see pushtotalk/paste.py.
 
+# ---- F2: re-select the last paste so the review window can replace it ----
+# Pressing F2 after a bad paste selects the text that was just pasted, in the window it
+# went into (Shift+Left x len(text), see paste.select_back), verifies it byte for byte
+# with a synthetic Ctrl+C, and hands the review window an "armed" target its Apply button
+# can paste over. See CLAUDE.md's "F2 arms the last paste" decision.
+#
+# **The ceiling above which F2 does not even try, and it is a latency limit, not a
+# correctness one.** Selecting N characters costs 2N+2 injected events, and the price per
+# event is not the SendInput call -- it is the low-level keyboard hook chain, which every
+# injected event walks synchronously, and which this very program is a member of. Timed
+# end to end (select back, Ctrl+C, read the clipboard, compare) against a real EDIT
+# control on this machine with one hook installed:
+#
+#   40 chars    85 ms      300 chars   853 ms      900 chars   2577 ms
+#   159 chars  428 ms      500 chars  1385 ms     1200 chars   3499 ms
+#
+# i.e. ~2.8 ms per character, linear, verified byte-identical at every size. The archive's
+# own dictations are 159 characters at the median and 837 at the p90, so 500 keeps the
+# added delay in front of the review window (which itself takes 100-150 ms to appear) at
+# 1.4 s worst case while still covering 82% of them -- 331 of 402. Past this, F2 shows the
+# window with nothing armed and says so, which is the honest answer: a four-second wait
+# for a selection is worse than no selection.
+SELECT_BACK_MAX_CHARS = 500
+
+# How long to wait for the synthetic Ctrl+C to land, before and per character.
+# `paste.copy_selection` watches GetClipboardSequenceNumber and returns the moment it
+# moves, so this is only ever spent in full when the answer really is "nothing was
+# selected" -- the caret was not in a text field at all. It has to scale with the count
+# because the copy is queued *behind* the 2N arrow keys and the target processes them at
+# its own pace: measured 58 ms to land at 40 characters, 342 ms at 159 and 1134 ms at 500
+# (~2.3 ms/char), so 3 ms/char plus a 0.25 s floor is ~1.5x headroom over what was
+# observed, without turning a dead F2 into a four-second stall.
+SELECT_BACK_COPY_TIMEOUT_SEC = 0.25
+SELECT_BACK_COPY_PER_CHAR_SEC = 0.003
+
+# How long the review window's Apply button waits for the running instance to activate
+# the target, re-verify the selection and paste over it. Only ever bounds a hang: the
+# measured round trip is a second or so at the top of the range above, and Apply runs on
+# the review window's render thread, so a real stall would freeze that window until this
+# expires.
+REVIEW_APPLY_TIMEOUT_SEC = 15.0
+
 # There is deliberately no rating-popup setting any more. F2's three-button popup
 # (MARK_COPY_DELAY_MS, MARK_POPUP_TIMEOUT_MS, pushtotalk/rating.py) was removed on
 # 2026-08-28 when F2 became "open the review window": rating a dictation you cannot replay
@@ -445,6 +637,12 @@ PAUSE_MEDIA_APPS: tuple[str, ...] = ()
 # A missing file falls back to the stock Windows application icon.
 ICON_IDLE = str(_ROOT / "assets" / "pushtotalk.ico")
 ICON_RECORDING = str(_ROOT / "assets" / "pushtotalk-rec.ico")
+# The same microphone with a green badge, shown while an update is waiting -- the tray is
+# the only always-visible sign this app is alive, so the news has to be legible there
+# without opening a menu. A missing file falls back to ICON_IDLE rather than to the stock
+# Windows icon: losing the badge is a missing hint, losing the microphone would look like
+# a different program (see tray.Tray._load_icon).
+ICON_UPDATE = str(_ROOT / "assets" / "pushtotalk-update.ico")
 
 # ------------------------------- STATUS OSD ---------------------------------
 # "cursor" puts the status near the mouse pointer (what the old ToolTip did);

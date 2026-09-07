@@ -70,6 +70,9 @@ _ASR_BATCH_SIZE = "asr_batch_size"
 _ASR_SPEECH_PAD = "asr_speech_pad_ms"
 _ASR_AUDIO_SOURCE = "asr_audio_source"
 _ASR_RAW_KEEP = "asr_raw_capture_keep"
+_ASR_MODEL_POLICY = "asr_model_policy"
+_ASR_MODEL_IDLE_ROW = "asr_model_idle_row"
+_ASR_MODEL_IDLE = "asr_model_idle_min"
 _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
 
@@ -111,6 +114,15 @@ _ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "ba
 # at all, unlike the ASR fields above.
 _CAPTURE_FIELDS = ("raw_capture_keep",)
 
+# And a third group on the same tab, for the same reason again: model_policy/
+# model_idle_min say *when* the model is in VRAM, not how it decodes, so they are
+# settings.set_model_override()'s (see settings.py's `_MODEL_KEYS`) rather than
+# set_asr_override()'s. Always live-apply, like the capture field and unlike
+# compute_type/model_dir: app.py re-reads both on every dictation and on every
+# idle-watchdog tick, so the only thing a restart decides is whether "always" got to
+# preload -- which is what the hint below says rather than "restart to apply".
+_MODEL_FIELDS = ("model_policy", "model_idle_min")
+
 
 def is_open() -> bool:
     return _open.locked()
@@ -142,13 +154,18 @@ def _asr_save_hint(changed: set[str]) -> str:
     return "; ".join(parts)
 
 
-def _combine_save_hints(asr_hint: str, capture_hint: str) -> str:
-    """Join the ASR half and the capture half of one Save click into the single line
-    shown under the button -- one panel, one button, but two independent
-    settings.set_*_override() calls underneath (see the _CAPTURE_FIELDS comment above for
-    why they stay separate calls). Without this, saving only a capture change while the
-    ASR fields were untouched would show two "Nothing changed."s glued together."""
-    parts = [hint for hint in (asr_hint, capture_hint) if hint and hint != "Nothing changed."]
+def _combine_save_hints(*hints: str) -> str:
+    """Join the three halves of one Save click into the single line shown under the
+    button -- one panel, one button, but three independent settings.set_*_override()
+    calls underneath (ASR, capture, model lifetime; see the _CAPTURE_FIELDS and
+    _MODEL_FIELDS comments above for why they stay separate calls). Without this, saving
+    only a capture change while the other fields were untouched would show three
+    "Nothing changed."s glued together.
+
+    Variadic rather than two fixed arguments since 2026-09-07: the model-lifetime pair
+    was the third caller, and a helper that has to grow a parameter per group is a helper
+    that will be forgotten the fourth time."""
+    parts = [hint for hint in hints if hint and hint != "Nothing changed."]
     return "; ".join(parts) if parts else "Nothing changed."
 
 
@@ -159,6 +176,14 @@ def _batch_above_visible(mode: str) -> bool:
     switch back to "adaptive", and simplicity wins here. A pure function, like
     _mic_footer_text/_asr_save_hint above, so it is testable without a context."""
     return mode != "sequential"
+
+
+def _model_idle_visible(policy: str) -> bool:
+    """Whether the idle-minutes field means anything for a given model_policy -- only
+    "cached" waits, so it is hidden outright for the other two rather than greyed, the
+    same call `_batch_above_visible` above makes for batch_above_sec under
+    "sequential". Pure, so it is testable without a context."""
+    return policy == "cached"
 
 
 def request_close() -> None:
@@ -238,6 +263,9 @@ class _Chooser:
         # Same idea for raw_capture_keep, kept apart because it is not an ASR setting --
         # see _refresh_capture_snapshot / _apply_capture_values.
         self._capture_snapshot: dict[str, tuple] = {}
+        # And again for the model-lifetime pair -- see _refresh_model_snapshot /
+        # _apply_model_values.
+        self._model_snapshot: dict[str, tuple] = {}
         # Same idea, for the two hotkeys -- see _refresh_hotkey_snapshot / _apply_hotkey_values.
         self._hotkey_snapshot: dict[str, tuple] = {}
         # Filled in by run(), *after* the process is DPI aware: GetDpiForSystem reports
@@ -546,10 +574,20 @@ class _Chooser:
             "raw_capture_keep": settings.effective_raw_capture_keep(),
         }
 
+    def _refresh_model_snapshot(self) -> None:
+        """Same idea as `_refresh_asr_snapshot`, for the two model-lifetime settings --
+        its own dict/function pair because they are saved through a different settings.py
+        call (see the _MODEL_FIELDS comment)."""
+        self._model_snapshot = {
+            "model_policy": settings.effective_model_policy(),
+            "model_idle_min": settings.effective_model_idle_min(),
+        }
+
     def _build_asr_section(self) -> None:
         dpg = self._dpg
         self._refresh_asr_snapshot()
         self._refresh_capture_snapshot()
+        self._refresh_model_snapshot()
         dpg.add_spacer(height=10)
         dpg.add_separator()
         dpg.add_text("ASR (this machine)")
@@ -615,6 +653,42 @@ class _Chooser:
                 default_value=int(self._capture_snapshot["raw_capture_keep"][0]),
                 width=int(100 * self._scale), min_value=0, min_clamped=True,
             )
+        dpg.add_spacer(height=6)
+        dpg.add_text("Model lifetime")
+        dpg.add_text(
+            "How long the model stays in VRAM. \"always\" loads it at startup and keeps "
+            "it (~3.1 GB here); \"cached\" loads it on the first dictation and drops it "
+            "after the idle minutes below; \"per_dictation\" loads it for each dictation "
+            "and drops it as soon as the text is pasted. A load costs about 2.5 s on this "
+            "machine, an unload 0.04 s -- see CLAUDE.md's \"The model does not have to "
+            "stay in VRAM\". Both apply to the next dictation, no restart.",
+            color=(150, 150, 150), wrap=int(780 * self._scale),
+        )
+        with dpg.group(horizontal=True):
+            dpg.add_text("model_policy  ", indent=int(4 * self._scale))
+            dpg.add_combo(list(settings.VALID_MODEL_POLICIES), tag=_ASR_MODEL_POLICY,
+                          default_value=self._model_snapshot["model_policy"][0],
+                          width=int(160 * self._scale),
+                          callback=self._on_model_policy_changed)
+            # Only "cached" waits, so the field is nested in its own taggable sub-group
+            # and hidden for the other two policies -- the same shape as the
+            # batch_above_sec row above, and for the same reason.
+            with dpg.group(horizontal=True, tag=_ASR_MODEL_IDLE_ROW):
+                dpg.add_text("model_idle_min", indent=int(4 * self._scale))
+                # Whole minutes on screen, the same compromise `batch_above_sec` above
+                # already makes for a setting that accepts any positive number. The
+                # `max(1, ...)` matters here and not there: a hand-written fractional
+                # value (0.5, which is only really useful for testing the watchdog) would
+                # truncate to 0, which is the one value set_model_override() rejects, so
+                # the field would open on a number that cannot be saved.
+                dpg.add_input_int(
+                    tag=_ASR_MODEL_IDLE,
+                    default_value=max(1, int(self._model_snapshot["model_idle_min"][0])),
+                    width=int(100 * self._scale), min_value=1, min_clamped=True)
+        dpg.configure_item(
+            _ASR_MODEL_IDLE_ROW,
+            show=_model_idle_visible(self._model_snapshot["model_policy"][0]),
+        )
         dpg.add_text("", tag=_ASR_SOURCES, color=(150, 150, 150),
                      wrap=int(780 * self._scale))
         dpg.add_button(label="Save ASR settings", callback=self._on_asr_save_clicked)
@@ -622,7 +696,8 @@ class _Chooser:
         self._show_asr_sources()
 
     def _show_asr_sources(self) -> None:
-        sources = list(self._asr_snapshot.items()) + list(self._capture_snapshot.items())
+        sources = (list(self._asr_snapshot.items()) + list(self._capture_snapshot.items())
+                   + list(self._model_snapshot.items()))
         self._dpg.set_value(
             _ASR_SOURCES,
             "sources: " + ", ".join(f"{key}={source}" for key, (_value, source) in sources),
@@ -676,11 +751,39 @@ class _Chooser:
         self._refresh_capture_snapshot()
         return f"{', '.join(sorted(changed))}: applies to the next dictation"
 
+    def _apply_model_values(self, model_policy: str, model_idle_min: int) -> str:
+        """`_apply_asr_values`'s mirror for the model-lifetime pair: diff against the
+        last-known snapshot, save through settings.set_model_override() (not
+        set_asr_override() -- see _MODEL_FIELDS), return this third of the Save button's
+        hint. Always "applies to the next dictation": app.py re-reads both on every
+        dictation and every idle-watchdog tick, so there is no restart tier here -- with
+        the one honest exception that switching *to* "always" cannot retroactively make
+        this run preload, which costs the first dictation a 2.5 s load and nothing more.
+        """
+        current = {"model_policy": model_policy, "model_idle_min": model_idle_min}
+        changed = {key for key in _MODEL_FIELDS
+                   if current[key] != self._model_snapshot[key][0]}
+        if not changed:
+            return "Nothing changed."
+        try:
+            settings.set_model_override(**{key: current[key] for key in changed})
+        except ValueError as exc:
+            return f"Could not save: {exc}"
+        self._refresh_model_snapshot()
+        return f"{', '.join(sorted(changed))}: applies to the next dictation"
+
+    def _on_model_policy_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Live preview of the field's own relevance, same as `_on_batch_mode_changed`:
+        only "cached" has idle minutes to wait, so the row appears and disappears with
+        it -- see `_model_idle_visible`."""
+        self._dpg.configure_item(_ASR_MODEL_IDLE_ROW, show=_model_idle_visible(app_data))
+
     def _on_asr_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """One Save button for the whole "Model" tab -- the ASR fields go through
-        set_asr_override(), raw_capture_keep through set_capture_override(), and the two
-        hint halves are joined into the one line the button shows underneath (see
-        _combine_save_hints). They stay two settings.py calls, one button."""
+        set_asr_override(), raw_capture_keep through set_capture_override(), the
+        model-lifetime pair through set_model_override(), and the three hint parts are
+        joined into the one line the button shows underneath (see _combine_save_hints).
+        They stay three settings.py calls, one button."""
         dpg = self._dpg
         asr_hint = self._apply_asr_values(
             dpg.get_value(_ASR_COMPUTE),
@@ -692,7 +795,10 @@ class _Chooser:
             dpg.get_value(_ASR_AUDIO_SOURCE),
         )
         capture_hint = self._apply_capture_values(dpg.get_value(_ASR_RAW_KEEP))
-        dpg.set_value(_ASR_HINT, _combine_save_hints(asr_hint, capture_hint))
+        model_hint = self._apply_model_values(
+            dpg.get_value(_ASR_MODEL_POLICY), dpg.get_value(_ASR_MODEL_IDLE))
+        dpg.set_value(_ASR_HINT,
+                      _combine_save_hints(asr_hint, capture_hint, model_hint))
         self._show_asr_sources()
 
     def _on_batch_mode_changed(self, sender=None, app_data=None, user_data=None) -> None:

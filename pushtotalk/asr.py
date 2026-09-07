@@ -9,6 +9,7 @@ batched, against 20.9 s / 11.2 s through the exe.
 
 from __future__ import annotations
 
+import gc
 import logging
 import time
 from typing import TYPE_CHECKING, Callable
@@ -65,9 +66,12 @@ OVERRIDABLE = (
 )
 
 # Reported by `effective_options()` but *not* overridable per call: `Engine.load()`
-# builds the WhisperModel once from these and there is no reload/unload path, so a
-# per-call override would silently do nothing. Listed separately from "unknown key"
-# only so the error can say why.
+# builds the WhisperModel from these, and a per-call override would silently do nothing
+# to a model that is already resident. There *is* an `unload()` since 2026-09-07 (the
+# model-lifetime policy), so these are no longer "fixed for the life of the process" --
+# they are re-read by every `load()`, which under MODEL_POLICY="cached"/"per_dictation"
+# happens again after each unload. They are still not per-call overrides. Listed
+# separately from "unknown key" only so the error can say why.
 LOAD_TIME_KEYS = ("compute_type", "model_dir")
 
 # faster-whisper's own documented defaults for the two options this project has never
@@ -188,11 +192,14 @@ class Engine:
     def load(self) -> float:
         """Construct the model. Returns seconds taken.
 
-        `model_dir`/`compute_type` are read once here rather than through `cfg`
-        directly, so a settings.json override (chooser -> "ASR (this machine)") is what
-        actually gets loaded. Unlike `batch_mode` (read fresh in `transcribe()` below),
-        this only takes effect on the next process start -- there is no reload path for
-        a model already resident in VRAM.
+        `model_dir`/`compute_type` are read here rather than through `cfg` directly, so
+        a settings.json override (chooser -> "ASR (this machine)") is what actually gets
+        loaded. Unlike `batch_mode` (read fresh in `transcribe()` below), a change to
+        either only reaches a model that is *already* resident on the next `load()` --
+        which under MODEL_POLICY="always" means the next process start, and under
+        "cached"/"per_dictation" means the next load after an `unload()`. Safe to call
+        again after `unload()`: measured, a reload takes 2.4-2.7 s with a warm file cache
+        and decodes the same audio to byte-identical text (see `unload()`).
         """
         started = time.monotonic()
         model_dir, dir_source = settings.effective_model_dir()
@@ -221,6 +228,56 @@ class Engine:
                  model_dir, dir_source, took, compute_type, type_source,
                  self.batch_mode, self.batch_mode_source)
         return took
+
+    def unload(self) -> bool:
+        """Drop the model and give its VRAM back. True if there was one to drop.
+
+        The counterpart to `load()`, added 2026-09-07 for the model-lifetime policy (see
+        MODEL_POLICY in config.py): a machine that dictates twice a day should not hold
+        ~3 GB of VRAM all session. Until this existed CLAUDE.md said outright that
+        unloading was untested territory -- "unclear whether the old model's CUDA/VRAM
+        handles would even be released" -- so it was measured before anything was built
+        on it, `llmclean.gpu_used_mib()` (nvidia-smi) around a real load / decode /
+        unload / reload cycle on the reference RTX 5080, decoding an archived 36.7 s
+        dictation. The baseline is not zero because the owner's own PushToTalk was
+        running throughout, holding its own copy:
+
+            idle 5105 -> load 8198 -> after a real decode 8344 -> unload 5240 MiB
+
+        3104 of the 3239 MiB come back, the reload takes 2.4-2.7 s (warm file cache)
+        against 0.04 s to unload, and four load/decode/unload rounds in one process
+        produced byte-identical transcripts. What does *not* come back is ~8 MiB per
+        round, linear over 30 rounds with no plateau -- see CLAUDE.md's "The model does
+        not have to stay in VRAM" and BACKLOG item 25 for where that comes from (the
+        first decode after each load; neither load/unload without decoding nor ten
+        decodes on one resident model creep at all).
+
+        `gc.collect()` is here as insurance and is *not* what frees the memory: measured,
+        dropping the two attributes alone already returned it (5240 MiB before the
+        collect and 5240 MiB after), because CPython refcounting reaches CTranslate2's
+        C++ destructor immediately when the last reference goes. It stays because the
+        objects do reference each other (`BatchedInferencePipeline.model` is the
+        `WhisperModel`), so a traceback or a stray frame holding one of them is exactly
+        the cycle a collection breaks, and the whole call costs 0.04 s.
+
+        Never raises. It is called from the worker thread -- by the idle watchdog and at
+        the end of a `per_dictation` dictation -- and a failed unload must cost a line in
+        the log, never a dictation. Note which half is inside the `try`: dropping the two
+        references cannot fail and is what actually frees the memory, so it happens
+        unconditionally and the return value is `True` once it has; only the insurance
+        collection is guarded.
+        """
+        if self._model is None and self._batched is None:
+            return False
+        started = time.monotonic()
+        self._batched = None
+        self._model = None
+        try:
+            gc.collect()
+        except Exception:  # noqa: BLE001 -- a leak is better than a lost dictation
+            log.warning("the collection after unloading the model failed", exc_info=True)
+        log.info("model unloaded in %.2f s", time.monotonic() - started)
+        return True
 
     def warm_up(self) -> float:
         """Decode 0.3 s of silence so the first real utterance is not the slow one.
@@ -253,8 +310,8 @@ class Engine:
         in `OVERRIDABLE`; an unknown key raises rather than being ignored, because a
         sweep that believes it tested something it did not is worse than one that fails.
         `compute_type`/`model_dir` are reported but rejected as overrides: `load()`
-        builds the WhisperModel from them once and there is no reload path, so a
-        per-call override would silently do nothing.
+        builds the WhisperModel from them, so a per-call override would silently do
+        nothing to the model that is already resident (see LOAD_TIME_KEYS).
 
         Nothing here persists. This is a per-call argument, not a competing settings
         mechanism -- `settings.json` remains the only file the app writes preferences to.
