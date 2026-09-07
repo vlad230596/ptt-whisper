@@ -534,19 +534,31 @@ SILENCE_WARNING_MS = 5000
 # -48 dBFS, i.e. rms 0.004: twenty times MIN_RMS, so the sliding window above cleared on
 # every tick and twelve seconds of dictation drew no warning at all.
 #
-# 0.01 rms (-40 dBFS) measured against the whole archive, as the loudest 100 ms window a
-# recording has produced so far (BACKLOG item 12 has the sweep and the rejected
-# alternatives):
-#   * the quietest real dictation long enough to warn at all peaks at -28.3 dBFS,
-#     11.7 dB above this;
-#   * the one real dead-input capture on file peaks at -43.1 dBFS, 3.1 dB below it;
-#   * 1 of 249 archived dictations would have shown a spurious warning, for 9.9 s of a
-#     75 s recording, and it self-cleared -- and that recording is from the same evening
-#     as a genuinely half-dead microphone, so it may not be spurious at all.
-# Anywhere from -44 to -34 dBFS gives that same single false positive, so this sits at
-# the end of the plateau that keeps the most headroom on the side with 249 samples
-# rather than the side with one.
-MIN_SPEECH_RMS = 0.01
+# 0.002 rms (-54 dBFS), compared against the loudest 100 ms *window RMS* the recording
+# has produced so far. **This was 0.01 until 2026-09-07 and that value was wrong by a
+# unit**: the "11.7 dB of headroom" it claimed came from comparing a *peak* figure for
+# real speech (-28.3 dBFS) against an *RMS* figure for the dead capture (-43.1 dBFS),
+# while the tracker only ever compares RMS. Re-measured on the same quantity the code
+# uses, over the 384 archived dictations long enough to warn:
+#   * by window PEAK, 0 of 384 fall under 0.01 -- which is why the old calibration
+#     looked safe;
+#   * by window RMS, 85 of 384 do, and 137 of 384 have no window over it in their first
+#     five seconds, i.e. **one real dictation in three raised the warning**. Reported
+#     from ordinary use on two consecutive dictations that both transcribed perfectly,
+#     at -41.0 and -39.9 dBFS.
+# At 0.002 the count is 0 of 384 on the permanent archive, and 5 of the 123 exact raw
+# captures still warn -- every one of which produced no transcript at all, so they are
+# what the warning is for. Headroom: the quietest real archived dictation is -49.2 dBFS,
+# 4.8 dB above this; the two reported dictations sit 12.9 and 14.1 dB above it.
+#
+# What this no longer catches, stated rather than hidden: the 2026-08-31 mains-hum
+# endpoint below, whose loudest window RMS was -43.1 dBFS, now clears the threshold. It
+# was never separable by this metric -- at 0.007, where it would be caught, 13% of the
+# real archive false-positives. A level-only rule cannot tell that input from quiet
+# speech; a spectral one could (that capture had nine times as much energy below 300 Hz
+# as in the whole speech band) and is not built. BACKLOG item 12 has the sweep, the
+# rejected alternatives and this correction.
+MIN_SPEECH_RMS = 0.002
 
 # How long the red "nothing heard" banner stays up after a recording that decoded to
 # nothing at all. Five times the 1.8 s the grey line it replaces used: this is the end of

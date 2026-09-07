@@ -1081,7 +1081,21 @@ cannot show one at all -- the first pass of this scoring got that wrong and coun
 
 The gap it lands in: the quietest archived dictation *long enough to warn at all* peaks at
 **-28.3 dBFS**, the real dead capture peaks at **-43.1 dBFS**, and nothing lies between
-them. `cfg.MIN_SPEECH_RMS = 0.01` (-40 dBFS, 50x `MIN_RMS`) sits 11.7 dB below the first
+them.
+
+> **Superseded 2026-09-07 -- those two numbers are different quantities and the threshold
+> derived from them was wrong.** -28.3 dBFS is a *peak* level, -43.1 dBFS is a *window
+> RMS*, and the tracker only compares window RMS. Re-measured on 384 archived dictations:
+> 0 of 384 fall under 0.01 by window peak, but **137 of 384 (35.7%) raised the warning**
+> by window RMS. `MIN_SPEECH_RMS` is **0.002** now (0 of 384 false positives; the 5 raw
+> captures that still warn all produced no transcript). The mains-hum case is no longer
+> covered -- no RMS threshold separates it from quiet speech, and the sample itself is no
+> longer on disk. A spectral rule (that capture had 9x more energy below 300 Hz than in
+> the speech band) is the open work, and needs a fresh capture of the failure first. Full
+> numbers in CLAUDE.md's "A dead input is not always a silent one"; regression tests in
+> `tests/test_recorder_level.py`.
+
+`cfg.MIN_SPEECH_RMS = 0.01` (-40 dBFS, 50x `MIN_RMS`) sits 11.7 dB below the first
 and 3.1 dB above the second. -34 catches one more synthetic, and the false-positive count
 is identical from -44 to -34, so the choice inside that plateau is only about which side to
 keep headroom on: the speech side has 249 samples and the dead side has one, so the

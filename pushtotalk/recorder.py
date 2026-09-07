@@ -469,6 +469,15 @@ class QuietInputTracker:
     it cannot make the input look live, and it does not need to raise anything on its
     own, because an input that delivers nothing never reaches `threshold` either.
 
+    **The separation the paragraph above claims was smaller than it looked, and the
+    threshold was corrected on 2026-09-07 -- see MIN_SPEECH_RMS.** The original figures
+    compared a *peak* level for real speech against an *RMS* level for the dead capture,
+    and this class only ever sees RMS: at the old 0.01 one real archived dictation in
+    three raised the warning. What survives the correction is the latching *shape* --
+    still the only formulation that beat the sliding-window family -- not the level it
+    was set at. The dead-input case that prompted the class is no longer covered, because
+    no RMS threshold separates it from quiet speech.
+
     It reports and nothing more, exactly like `SilenceTracker`: nothing here may cancel
     or discard a recording. That constraint is why a level this close to speech is
     acceptable at all -- the cost of being wrong is a red banner that clears itself the

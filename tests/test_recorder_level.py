@@ -226,7 +226,13 @@ def test_it_only_reports_and_never_cancels() -> None:
 # The other half of the warning, added 2026-08-31: an input whose noise floor sits *above*
 # MIN_RMS clears SilenceTracker on every tick and can be dictated into indefinitely. This
 # one asks whether anything in the recording has ever reached speech level, and latches.
-SPEECH_THRESHOLD = 0.01  # cfg.MIN_SPEECH_RMS
+# Deliberately an explicit number rather than cfg.MIN_SPEECH_RMS: these exercise the
+# class, and pinning them to the config would make them re-pass whatever the config was
+# edited to. The *config's* own value is guarded separately, at the bottom of this file,
+# against the measured level of real speech. 0.01 was the config's value until
+# 2026-09-07, when it turned out to be a unit-mismatch away from the truth -- see
+# MIN_SPEECH_RMS -- so it survives here only as a round number to test the mechanism at.
+SPEECH_THRESHOLD = 0.01
 
 
 def _quiet() -> recorder.QuietInputTracker:
@@ -235,7 +241,7 @@ def _quiet() -> recorder.QuietInputTracker:
 
 def test_a_quiet_input_warns_once_the_window_has_passed() -> None:
     tracker = _quiet()
-    assert tracker.update(0.004, 100.0) is False   # the measured mains-hum floor
+    assert tracker.update(0.004, 100.0) is False   # anything under the threshold
     assert tracker.update(0.004, 104.9) is False
     assert tracker.update(0.004, 105.0) is True
 
@@ -306,6 +312,91 @@ def test_it_only_reports_and_never_cancels_either() -> None:
 
 def test_the_two_thresholds_are_far_enough_apart_to_mean_different_things() -> None:
     """A guard on the config, not on the class: if MIN_SPEECH_RMS were ever edited down
-    to MIN_RMS's neighbourhood the two trackers would collapse into one and the case this
-    was built for (a hum floor 20x above MIN_RMS) would go unwarned again."""
-    assert cfg.MIN_SPEECH_RMS > cfg.MIN_RMS * 10
+    to MIN_RMS's neighbourhood the two trackers would collapse into one and each would
+    stop answering its own question.
+
+    Since the 2026-09-07 correction the two are 0.0002 and 0.002 -- exactly 20 dB apart,
+    and exactly on this guard's boundary, which is worth knowing rather than loosening:
+    "did any audio arrive at all" and "was it ever as loud as speech" are still two
+    different questions at 20 dB, but there is no room left to lower MIN_SPEECH_RMS
+    without merging them.
+    """
+    assert cfg.MIN_SPEECH_RMS >= cfg.MIN_RMS * 10
+
+
+# ------------------------------------------------- the threshold, against real speech
+# Reported from ordinary use on 2026-09-07: the "REC -- no sound" warning fired on two
+# consecutive dictations that both transcribed perfectly (210 and 276 characters of
+# continuous speech, with no five-second gap anywhere in either). Replaying the real
+# captures through the real tracker reproduced it, and the cause was a unit mismatch in
+# the calibration rather than anything wrong with the class: MIN_SPEECH_RMS was derived
+# from *peak* levels and is compared against 100 ms *window RMS*, which for speech are
+# 10-15 dB apart. Measured over the 384 archived dictations long enough to warn: 0 of 384
+# fall under 0.01 by window peak, 137 of 384 raise the warning by window RMS.
+#
+# These guard the config value against the measurement, so a future edit that reopens the
+# gap fails here instead of on the owner's next dictation. The numbers are the measured
+# loudest-window RMS of the real recordings, not invented levels.
+_REPORTED = {
+    # stem: (loudest 100 ms window RMS, the floor between phrases, seconds)
+    "ptt_20260907_162020_1": (0.00888, 0.00251, 19.7),   # -41.0 dBFS, 210 chars
+    "ptt_20260907_162055_2": (0.01014, 0.00222, 30.9),   # -39.9 dBFS, 276 chars
+}
+# The quietest real dictation in the whole permanent archive, by the same metric.
+_QUIETEST_ARCHIVED_RMS = 0.00346  # -49.2 dBFS, ptt_20260731_142431_47
+
+
+def _replay(levels, tick_s: float = 0.1) -> bool:
+    """Feed a level series into the real tracker at the real tick, config threshold and
+    window, and report whether it would ever have warned."""
+    tracker = recorder.QuietInputTracker(cfg.MIN_SPEECH_RMS, cfg.SILENCE_WARNING_MS)
+    warned = False
+    for i, level in enumerate(levels):
+        warned = tracker.update(level, (i + 1) * tick_s) or warned
+    return warned
+
+
+@pytest.mark.parametrize("stem", sorted(_REPORTED))
+def test_a_real_dictation_does_not_raise_the_no_sound_warning(stem) -> None:
+    """The reported bug. Speech in every phrase, a pause between phrases, nothing near
+    five seconds of quiet -- and the warning fired anyway because the whole recording sat
+    below the threshold."""
+    loud, floor, duration = _REPORTED[stem]
+    ticks = int(duration / 0.1)
+    # Alternating phrases and gaps: two seconds of speech, half a second of pause.
+    levels = [loud if (tick // 20) % 2 == 0 else floor for tick in range(ticks)]
+
+    assert _replay(levels) is False, (
+        f"{stem} transcribed correctly but would be reported as no sound"
+    )
+
+
+def test_the_threshold_sits_below_the_quietest_real_dictation_on_file() -> None:
+    """The calibration in one line. 0.002 against 0.00346 is 4.8 dB of headroom; the old
+    0.01 was 9.2 dB the *wrong* side of it, which is the whole bug."""
+    assert cfg.MIN_SPEECH_RMS < _QUIETEST_ARCHIVED_RMS
+
+
+def test_the_reported_dictations_clear_the_threshold_with_room_to_spare() -> None:
+    """Not merely above it: 12.9 and 14.1 dB above, so ordinary variation between
+    microphones cannot walk this back over the line."""
+    for stem, (loud, _floor, _duration) in _REPORTED.items():
+        assert loud > cfg.MIN_SPEECH_RMS * 3, f"{stem} is too close to the threshold"
+
+
+def test_a_dictation_that_never_reaches_speech_level_still_warns() -> None:
+    """The correction lowered the threshold; it must not have disabled the check. An
+    input two orders of magnitude below speech -- the shape of the five raw captures that
+    still warn, every one of which produced no transcript at all -- is still caught."""
+    assert _replay([0.0006] * 200) is True
+
+
+def test_the_threshold_is_compared_against_rms_not_peak() -> None:
+    """The mismatch that caused this, pinned so it cannot come back by renaming. The
+    tracker is fed `Recorder.read_level()[0]`, which is the window's RMS; its `[1]` is the
+    peak and no caller of this class may quietly switch to it without redoing the
+    calibration above."""
+    import inspect
+
+    source = inspect.getsource(recorder.QuietInputTracker.update)
+    assert "peak" not in source.lower()

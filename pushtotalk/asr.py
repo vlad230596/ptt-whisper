@@ -18,12 +18,21 @@ import numpy as np
 
 from . import archive
 from . import config as cfg
+from . import cudalibs
 from . import settings
 
 if TYPE_CHECKING:
     from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 log = logging.getLogger(__name__)
+
+# Before `winrt` (media pausing) or `dearpygui` (the two windows) can claim the MSVC
+# runtime's base names with their own older bundled copies -- which crashes the model
+# load with an access violation. `load()` is far too late for it, since a dictation has
+# already paused the media session by then; see cudalibs.pin_msvc_runtime for the
+# measurement. Importing this module is the narrowest thing that is always true of a
+# process about to build a WhisperModel, so the pin happens here.
+cudalibs.pin_msvc_runtime()
 
 # A segment whose letters are mostly upper-case is the signature of the ALL-CAPS
 # tail-degeneration bug (see CLAUDE.md's "Known limitations", 2026-08-17 addition):

@@ -319,6 +319,7 @@ def test_review_decode_declines_while_the_startup_preload_is_still_running(app: 
     """The only case that still declines: the app is about to have the model anyway, so
     the review window is better off with its own than queued behind a cold load."""
     app._preloading.set()
+    app._startup_preloading.set()
     result = app._handle_review_decode(np.zeros(10, dtype=np.float32), {})
     assert result == {"ok": False, "error": "model not loaded yet"}
     assert app._actions.empty()  # never even queued -- nothing to wait for
@@ -582,6 +583,195 @@ def test_a_lazy_load_does_not_warm_up(lazy_app: App) -> None:
     lazy_app._engine.ready = False
     lazy_app._engine.warm_up = lambda: pytest.fail("a lazy load must not warm up")
     lazy_app._ensure_model()
+
+
+# The load moved from key-up to key-down (2026-09-07): a load is 2.4-2.7 s and a typical
+# dictation is longer, so overlapping the two takes the wait out of the common case
+# instead of shortening it. What these pin is that the overlap costs nothing else -- the
+# OSD live line, the recorder stopping on release, and the review window fallback all
+# have to behave exactly as they did.
+def _settled(app: App, timeout: float = 5.0) -> bool:
+    """Wait for whichever loader thread is running to reach its `finally`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not app._preloading.is_set():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_key_down_starts_the_load_before_the_key_is_released(lazy_app: App) -> None:
+    lazy_app._engine.ready = False
+
+    lazy_app._begin_model_load()
+
+    assert lazy_app._model_ready.wait(5.0), "the loader thread never finished"
+    assert lazy_app._engine.loads == 1
+    assert lazy_app._engine.ready is True
+
+
+def test_key_down_does_not_reload_a_model_that_is_already_resident(lazy_app: App) -> None:
+    lazy_app._begin_model_load()
+    assert lazy_app._engine.loads == 0
+
+
+def test_key_down_does_not_start_a_second_load_alongside_one_in_flight(
+    lazy_app: App,
+) -> None:
+    """Two copies of large-v3 in VRAM for one dictation, which is what the guard in
+    `_ensure_model` already exists to prevent -- the key-down path needs the same one."""
+    lazy_app._engine.ready = False
+    lazy_app._preloading.set()
+
+    lazy_app._begin_model_load()
+
+    assert lazy_app._engine.loads == 0
+
+
+def test_the_key_down_load_says_nothing_on_the_osd(lazy_app: App) -> None:
+    """The regression this would be: `_status()` is an ordinary `show()`, and an ordinary
+    show cancels live mode -- so a chatty loader would replace the elapsed counter and
+    level bar with a line about an internal detail, mid-dictation."""
+    lazy_app._engine.ready = False
+    lazy_app._osd = MagicMock()
+
+    lazy_app._begin_model_load()
+    assert lazy_app._model_ready.wait(5.0)
+
+    lazy_app._osd.show.assert_not_called()
+
+
+def test_the_key_down_load_does_not_warm_up(lazy_app: App) -> None:
+    """Same measurement as the on-demand load: the warm-up does not make the first decode
+    cheaper, it only moves the cost in front of someone. Here it would also delay
+    `_model_ready` for a dictation that may end at any moment."""
+    lazy_app._engine.ready = False
+    lazy_app._engine.warm_up = lambda: pytest.fail("the key-down load must not warm up")
+
+    lazy_app._begin_model_load()
+
+    assert lazy_app._model_ready.wait(5.0)
+
+
+def test_a_failed_key_down_load_stays_quiet_and_lets_the_dictation_report_it(
+    lazy_app: App,
+) -> None:
+    """The recording is still running and `_ensure_model` is about to report the same
+    failure where it belongs -- in front of the missing transcript. Two banners for one
+    problem is one too many, and the first would kill the live line."""
+    lazy_app._engine.ready = False
+
+    def boom() -> float:
+        raise RuntimeError("no CUDA")
+
+    lazy_app._engine.load = boom
+    lazy_app._osd = MagicMock()
+
+    lazy_app._begin_model_load()
+
+    assert _settled(lazy_app), "the loader thread never cleared _preloading"
+    lazy_app._osd.show.assert_not_called()
+
+
+def test_a_failed_load_releases_a_dictation_already_waiting_on_it(lazy_app: App) -> None:
+    """The deadlock this replaced, and the reason the wait polls `_preloading` instead of
+    blocking on `_model_ready` alone: `_model_ready` is only set on *success*, so a failed
+    load left a worker already inside that wait blocked for the life of the process. It
+    was near-unreachable while the only load was at startup; a key-down load makes it a
+    plain race on every dictation.
+
+    Run in a thread with a deadline, so the bug shows up as a failure rather than as a
+    hung test run.
+    """
+    lazy_app._engine.ready = False
+    started = threading.Event()
+
+    def slow_and_doomed() -> float:
+        started.set()
+        time.sleep(0.2)
+        raise RuntimeError("no CUDA")
+
+    lazy_app._engine.load = slow_and_doomed
+    lazy_app._begin_model_load()
+    assert started.wait(5.0)
+
+    outcome: list[bool] = []
+    waiter = threading.Thread(target=lambda: outcome.append(lazy_app._ensure_model()))
+    waiter.start()
+    waiter.join(10.0)
+
+    assert not waiter.is_alive(), "the worker is stuck waiting for a load that failed"
+    assert outcome == [False], "a failed load has to come back as no-model, not as True"
+
+
+def test_a_dictation_that_outlives_the_load_never_waits_at_all(lazy_app: App) -> None:
+    """The whole point of moving the load to key-down: by key-up it is already resident,
+    so `_ensure_model` returns on its first line and loads nothing itself."""
+    lazy_app._engine.ready = False
+    lazy_app._begin_model_load()
+    assert lazy_app._model_ready.wait(5.0)
+    loads_after_the_keydown = lazy_app._engine.loads
+
+    assert lazy_app._ensure_model() is True
+    assert lazy_app._engine.loads == loads_after_the_keydown
+
+
+def test_start_recording_begins_the_load(app: App, monkeypatch) -> None:
+    """Wired into the real key-down path, not merely callable on its own."""
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH]))
+    app._osd = MagicMock()
+    began = []
+    monkeypatch.setattr(app, "_begin_model_load", lambda: began.append(True))
+
+    app._start_recording()
+
+    assert began == [True]
+
+
+def test_start_recording_does_not_load_when_the_device_failed_to_open(
+    app: App, monkeypatch,
+) -> None:
+    """3 GB into VRAM for a dictation that is not happening."""
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH]))
+    app._osd = MagicMock()
+
+    def no_device() -> None:
+        raise RuntimeError("no device")
+
+    app._recorder.start = no_device
+    began = []
+    monkeypatch.setattr(app, "_begin_model_load", lambda: began.append(True))
+
+    app._start_recording()
+
+    assert began == []
+
+
+def test_a_key_down_load_does_not_make_the_review_window_load_its_own_copy(
+    app: App,
+) -> None:
+    """`_preloading` is now set for 2.4-2.7 s of every dictation, so the review-IPC
+    decline had to narrow to the startup preload specifically. Declining here would send
+    the review window off to load the second copy of large-v3 this path avoids."""
+    app._engine = _FakeReviewEngine()
+    app._engine.ready = False
+    app._preloading.set()  # a key-down load, not the startup one
+
+    outcome = {}
+
+    def call_from_accept_thread() -> None:
+        outcome["r"] = app._handle_review_decode(np.zeros(10, dtype=np.float32), {})
+
+    caller = threading.Thread(target=call_from_accept_thread)
+    caller.start()
+    try:
+        assert app._actions.get(timeout=5.0) == app_module._ACTION_REVIEW_DECODE
+    finally:
+        app._engine.ready = True
+        app._run_review_decode()
+        caller.join(5.0)
+
+    assert outcome["r"]["ok"] is True
 
 
 def test_the_idle_clock_starts_at_now_not_at_zero(lazy_app: App) -> None:
@@ -1095,10 +1285,19 @@ def test_the_silence_warning_is_logged_once_per_recording(app: App, caplog) -> N
 # cleared SilenceTracker's run and the recording drew no warning whatsoever.
 _HUM = (0.004, 0.044)
 
+# `_DEAD_QUIET` is the measured shape of logs/raw_captures/ptt_20260903_101314_8 -- 5.5 s
+# that produced no transcript at all, loudest 100 ms window rms 0.00191, peak 0.00650. It
+# replaced `_HUM` in the tests below on 2026-09-07, when MIN_SPEECH_RMS was corrected
+# from 0.01 to 0.002 (a unit mismatch -- see that constant, and
+# tests/test_recorder_level.py for the measurement). `_HUM`'s own rms of 0.004 now reads
+# as *loud*, so the hum case is no longer covered; that loss is deliberate and has a test
+# of its own below rather than being hidden by lowering this fixture to suit.
+_DEAD_QUIET = (0.0019, 0.0065)
+
 
 def test_rec_frame_warns_about_an_input_that_never_reaches_speech_level(app: App) -> None:
     window = cfg.SILENCE_WARNING_MS / 1000
-    app._recorder = _ScriptedLevels([_HUM] * 200)
+    app._recorder = _ScriptedLevels([_DEAD_QUIET] * 200)
     app._rec_started = 0.0
 
     assert app._rec_frame(now=0.0)[3] is False, "it must not fire before the window"
@@ -1118,7 +1317,7 @@ def test_rec_frame_does_not_warn_about_a_pause_after_real_speech(app: App) -> No
     because a pause in a real dictation *is* just the noise floor -- see BACKLOG item
     12."""
     window = cfg.SILENCE_WARNING_MS / 1000
-    app._recorder = _ScriptedLevels([_SPEECH] + [_HUM] * 400)
+    app._recorder = _ScriptedLevels([_SPEECH] + [_DEAD_QUIET] * 400)
     app._rec_started = 0.0
 
     app._rec_frame(now=0.0)                       # one loud tick, then quiet for a minute
@@ -1143,7 +1342,7 @@ def test_the_log_says_which_of_the_two_rules_fired(app: App, caplog) -> None:
     """They mean different things about the device -- "it went quiet" against "it was
     never carrying you" -- and the log line is the whole post-mortem trail."""
     window = cfg.SILENCE_WARNING_MS / 1000
-    app._recorder = _ScriptedLevels([_HUM] * 200)
+    app._recorder = _ScriptedLevels([_DEAD_QUIET] * 200)
     app._rec_started = 0.0
 
     with caplog.at_level(logging.WARNING, logger="pushtotalk"):
@@ -1159,19 +1358,44 @@ def test_a_new_recording_forgets_the_previous_one_s_speech(app: App, monkeypatch
     """The latch is per recording. If it survived into the next one, a session that had
     ever produced speech would never warn again."""
     window = cfg.SILENCE_WARNING_MS / 1000
-    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH] + [_HUM] * 400))
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH] + [_DEAD_QUIET] * 400))
     app._osd = MagicMock()
     app._start_recording()
     app._rec_started = 0.0
     app._rec_frame(now=0.0)
     assert app._rec_frame(now=window + 1)[3] is False, "the first recording had speech"
 
-    _quiet_start(app, monkeypatch, _ScriptedLevels([_HUM] * 400))
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_DEAD_QUIET] * 400))
     app._recording = False
     app._start_recording()
     app._rec_started = 0.0
     app._rec_frame(now=0.0)
     assert app._rec_frame(now=window)[3] is True
+
+
+def test_the_mains_hum_case_is_no_longer_covered_and_that_is_on_the_record(
+    app: App,
+) -> None:
+    """Ground lost by the 2026-09-07 threshold correction, written down rather than
+    quietly dropped.
+
+    `_HUM` is the input this whole check was built for, and at the corrected threshold it
+    reads as loud: its loudest window RMS is -48 dBFS against real speech that goes down
+    to -49.2 dBFS in the archive. No RMS threshold separates the two -- at the 0.007 that
+    would catch it, 13% of real archived dictations false-positive. A spectral rule could
+    (that capture had nine times as much energy below 300 Hz as in the whole speech band)
+    and is not built; see BACKLOG item 12.
+
+    If this test ever starts failing because the hum *is* warned about again, the
+    false-positive sweep in tests/test_recorder_level.py is the thing to re-run.
+    """
+    window = cfg.SILENCE_WARNING_MS / 1000
+    app._recorder = _ScriptedLevels([_HUM] * 200)
+    app._rec_started = 0.0
+
+    app._rec_frame(now=0.0)
+
+    assert app._rec_frame(now=window + 7.0)[3] is False
 
 
 def _quiet_start(app: App, monkeypatch, recorder_stub: _ScriptedLevels) -> None:

@@ -83,6 +83,11 @@ _ACTION_UPDATE = "update"
 # decode -- see _IdleUnloader and App._unload_model.
 _ACTION_UNLOAD_MODEL = "unload_model"
 
+# How often `_ensure_model` re-checks whether the load it is waiting on is still running.
+# Not a latency knob: the model arriving sets `_model_ready` and the wait returns at once.
+# It only bounds how long a *failed* load holds the worker, which is why it is coarse.
+_LOAD_WAIT_POLL_SEC = 0.1
+
 
 class _ProgressTicker:
     """Drives the "Transcribing ..." OSD bar while `Engine.transcribe` runs.
@@ -531,6 +536,11 @@ class App:
         # that arrives during it waits for that load instead of starting a second one --
         # see _ensure_model.
         self._preloading = threading.Event()
+        # A strict subset of the above: set only while the *startup* preload runs. The
+        # review-IPC decline is the one thing that has to tell the two apart -- a load
+        # started by a key-down is over in 2.4-2.7 s and the worker serves the review
+        # decode right after it, whereas the startup one can be 9.5 s plus a warm-up.
+        self._startup_preloading = threading.Event()
         # Monotonic clock of the last thing that used the model (a load, a dictation, a
         # review decode). Written on the worker/loader threads, read on the watchdog's;
         # a float assignment is atomic enough for a fifteen-minute threshold. Initialised
@@ -934,6 +944,7 @@ class App:
         log.info("model policy %r (from %s)", policy, policy_source)
         if policy == "always":
             self._preloading.set()
+            self._startup_preloading.set()
             threading.Thread(target=self._load_model, name="loader", daemon=True).start()
         # Started regardless of the policy, so switching to "cached" at runtime is
         # watched without a restart -- the tick itself asks what the policy is, and
@@ -995,33 +1006,83 @@ class App:
             self._osd.destroy()
         self._stop_review_process()
 
-    def _load_model(self) -> None:
-        """The startup preload, on its own thread. Only runs under
-        `model_policy = "always"` -- the other two policies have no startup load at all
-        and reach `_ensure_model` on the worker thread instead.
+    def _load_model(self, *, startup: bool = True) -> None:
+        """Load the model on a thread of its own. Two callers, and `startup` is which:
+        the `model_policy = "always"` preload from `run()`, and `_begin_model_load()` on
+        key-down under the two lazy policies.
+
+        **Everything the startup load says out loud, the key-down load must not say.**
+        It runs while the OSD is showing the live recording line, and `_status()` is an
+        ordinary `show()`, which cancels live mode -- so announcing a successful load
+        would replace the elapsed counter and level bar mid-dictation with a line about
+        an internal detail. A *failed* one stays quiet for a different reason: the
+        recording is still running and `_ensure_model` is about to report the same
+        failure where it actually belongs, in front of the missing transcript, and two
+        error banners for one problem is one too many.
+
+        The warm-up rides with `startup` for the reason WARMUP is documented on in
+        config.py: it does not make the first decode cheaper, it only moves the cost in
+        front of whoever is waiting. At startup nobody is; on key-down it would delay
+        `_model_ready` for a dictation that may end at any moment.
 
         `_preloading` is cleared in a `finally` rather than on the success path: a
         dictation waiting on it has to be released whether the load worked or not, or a
-        failed load would strand the next `_ensure_model` on `_model_ready.wait()`
+        failed load would strand the next `_ensure_model` on `_model_ready`
         forever. Cleared *after* `_model_ready` is set, so a waiter never observes the
         window where neither is true.
         """
         try:
             took = self._engine.load()
-            if cfg.WARMUP:
+            if startup and cfg.WARMUP:
                 took += self._engine.warm_up()
             self._touch_model()
             self._model_ready.set()
-            self._status(
-                f"Ready — hold {self._hotkey_rec} to dictate (model {took:.1f}s)", 3000
-            )
-            self._tray_state(f"hold {self._hotkey_rec} to dictate")
+            if startup:
+                self._status(
+                    f"Ready — hold {self._hotkey_rec} to dictate (model {took:.1f}s)", 3000
+                )
+                self._tray_state(f"hold {self._hotkey_rec} to dictate")
+            else:
+                log.info("model loaded during the recording in %.1f s", took)
         except Exception as exc:
             log.exception("loading the model failed")
-            self._status(f"Model failed to load: {exc}", 0, error=True)
-            self._tray_state("model failed to load")
+            if startup:
+                self._status(f"Model failed to load: {exc}", 0, error=True)
+                self._tray_state("model failed to load")
         finally:
             self._preloading.clear()
+            if startup:
+                self._startup_preloading.clear()
+
+    def _begin_model_load(self) -> None:
+        """Start loading the model *now*, at key-down, so it lands while the recording
+        is still running instead of after it.
+
+        The owner's ask, and the arithmetic behind it: a load is 2.4-2.7 s and a typical
+        dictation is longer than that, so overlapping the two removes the wait from the
+        common case entirely rather than shortening it. Before this, the load began in
+        `_transcribe` -- i.e. after key-up -- and every first dictation of a burst paid
+        it in full with the person watching.
+
+        On its own thread, not on the worker: the worker is what handles key-up, and a
+        worker blocked in `load()` would leave the recorder capturing past the release
+        for as long as the load took. That would put seconds of whatever-came-after into
+        the utterance, which is a much worse bug than the delay this removes.
+
+        Deliberately does not branch on `model_policy`, for the reason `_ensure_model`
+        does not either: the question here is only whether a load is already resident or
+        already running. Under `"always"` both guards are normally true and this returns
+        at once; when a startup preload has *failed*, they are both false and this
+        quietly retries it, which is strictly better than the old behaviour of waiting
+        for the next dictation to discover the same thing.
+        """
+        if self._engine.ready or self._preloading.is_set():
+            return
+        self._preloading.set()
+        threading.Thread(
+            target=self._load_model, kwargs={"startup": False},
+            name="loader-keydown", daemon=True,
+        ).start()
 
     # ------------------------------------------------------------------ model lifetime
     def _touch_model(self) -> None:
@@ -1059,12 +1120,24 @@ class App:
         silently going nowhere. `_load_model` now clears `_preloading` in a `finally`, so
         the wait ends, `False` comes back, and `transcribe()` raises where the worker can
         report it.
+
+        **The wait is bounded by `_preloading`, not by `_model_ready` alone, and that is
+        the other half of the same bug.** Clearing `_preloading` in a `finally` releases
+        the *next* caller, but a worker already sitting inside `_model_ready.wait()` was
+        never released at all: `_model_ready` is only set on success, so a failed load
+        left that thread blocked for the life of the process -- the very failure the
+        paragraph above says was fixed. It was close to unreachable while the only load
+        was at startup; a key-down load makes it a plain race on every dictation, so the
+        wait now polls `_preloading` as well. An event that is only set on success cannot
+        also mean "finished".
         """
         if self._engine.ready:
             return True
         if self._preloading.is_set():
             self._status("Waiting for the model to finish loading ...", 0)
-            self._model_ready.wait()
+            while self._preloading.is_set():
+                if self._model_ready.wait(_LOAD_WAIT_POLL_SEC):
+                    break
             return self._engine.ready
         self._status("Loading the model into VRAM ...", 0)
         self._tray_state("loading the model")
@@ -1222,6 +1295,11 @@ class App:
         self._rec_level = None
         if cfg.PAUSE_MEDIA:
             self._media_pool.submit(self._media.pause)
+        # Now, not at key-up: the load overlaps the speech and is normally finished
+        # before the key is released. After the recorder actually started, so a device
+        # that failed to open does not pull 3 GB into VRAM for a dictation that is not
+        # happening.
+        self._begin_model_load()
         self._show_recording()
         self._tray_state("recording")
         self._tray_ticker = _TrayTicker(self._tray, self._rec_started)
@@ -1514,8 +1592,12 @@ class App:
         call -- live dictation or a review Run -- is serialised through the one thread
         that already owns the resident model; see the module docstring's thread list.
         """
-        if not self._engine.ready and self._preloading.is_set():
-            # Only while the *startup* preload is running. Declining because the engine
+        if not self._engine.ready and self._startup_preloading.is_set():
+            # Only while the *startup* preload is running -- `_startup_preloading` rather
+            # than `_preloading`, because since the key-down load exists the latter is
+            # also set for 2.4-2.7 s of every dictation, and declining there would send
+            # the review window off to load the second copy this whole path avoids.
+            # Declining because the engine
             # is merely unloaded would be exactly wrong under model_policy=
             # "cached"/"per_dictation": the review window would fall back to loading a
             # second copy of large-v3 into VRAM, which is the thing the policy exists to

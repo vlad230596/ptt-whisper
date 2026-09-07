@@ -107,10 +107,18 @@ def main() -> int:
             failures.append("the keyboard hook was never installed")
             return report(failures, log)
 
-        print("[2/4] waiting for the model (first run also downloads nothing, just loads)")
-        if not wait_for(sink, "warm-up transcription", 240, log):
-            failures.append("the model never finished loading and warming up")
-            return report(failures, log)
+        # Only "always" loads at startup; under the default "cached" (and under
+        # "per_dictation") there is nothing to wait for here and the load happens
+        # inside the dictation below, which step 4 already sits through. Waiting
+        # regardless is what made this tool fail on its own default policy.
+        policy, source = settings.effective_model_policy()
+        if policy == "always":
+            print("[2/4] waiting for the model (first run also downloads nothing, just loads)")
+            if not wait_for(sink, "warm-up transcription", 240, log):
+                failures.append("the model never finished loading and warming up")
+                return report(failures, log)
+        else:
+            print(f"[2/4] model policy {policy!r} ({source}) -- it loads on the dictation, not now")
 
         print(f"[3/4] holding {_HOTKEY_REC} for {args.hold:.1f}s")
         drain(sink, log)
@@ -123,11 +131,12 @@ def main() -> int:
             return report(failures, log)
 
         print("[4/4] waiting for the result")
-        outcome = wait_for(sink, "status: ", 60, log)
-        while outcome and ("REC" in outcome or "Transcribing" in outcome):
-            outcome = wait_for(sink, "status: ", 60, log)
+        outcome = wait_for(sink, "status: ", 120, log)
+        transient = ("REC", "Transcribing", "Loading the model", "Waiting for the model")
+        while outcome and any(marker in outcome for marker in transient):
+            outcome = wait_for(sink, "status: ", 120, log)
         if outcome is None:
-            failures.append("no result was reported within 60 s")
+            failures.append("no result was reported within 120 s")
         elif "No audio captured" in outcome:
             failures.append("the microphone delivered no audio -- check MIC in config.py")
         elif "Error" in outcome or "failed" in outcome:

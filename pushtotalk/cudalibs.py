@@ -12,6 +12,11 @@ imported. Once a module is in the process, a later LoadLibrary for the same base
 resolves to it and no search happens at all.
 
 Call `preload()` exactly once, before importing faster_whisper.
+
+The same first-loader-wins rule bites a second time, one layer down, and that one is
+`pin_msvc_runtime()`: two packages in this venv ship their own older copy of the MSVC
+C++ runtime next to their extension modules, and whichever of them is imported first
+claims the base name for the whole process. CTranslate2 then binds to *that* copy.
 """
 
 from __future__ import annotations
@@ -27,7 +32,21 @@ log = logging.getLogger(__name__)
 # cudnn_* engine libraries that sit beside it.
 _PRELOAD = ("cublasLt64_12.dll", "cublas64_12.dll", "cudnn64_9.dll")
 
+# The runtime DLLs that a package in this venv ships its own, older copy of and that
+# ctranslate2.dll also needs: winrt bundles msvcp140.dll (14.29) and dearpygui bundles
+# vcruntime140_1.dll (14.28), against 14.51 in System32 here. Measured -- see
+# pin_msvc_runtime.
+#
+# Only msvcp140.dll is actually ever won here, and that is worth knowing rather than
+# tidying: `vcruntime140.dll` and `vcruntime140_1.dll` are already loaded from the
+# interpreter's own installation by the time any of our code runs (numpy pulls the
+# second one in), so dearpygui's copy never gets the name either and there is nothing
+# left to claim. They stay in the list because winning them costs one no-op call and
+# losing them is not a problem -- the interpreter's own runtime is not a stale bundle.
+_MSVC_RUNTIME = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+
 _done = False
+_runtime_done = False
 
 
 def _nvidia_root() -> Path | None:
@@ -72,3 +91,92 @@ def preload() -> None:
             log.debug("preloaded %s", match)
         except OSError as exc:
             log.warning("could not preload %s: %s", match, exc)
+
+
+def _loaded_from(name: str) -> str | None:
+    """The full path of the module already loaded under this base name, or None.
+
+    `GetModuleHandleW` rather than a scan of the module list: the loader keys modules by
+    base name, which is precisely the thing being asked about here.
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    k32.GetModuleHandleW.restype = ctypes.c_void_p
+    k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_ulong]
+    k32.GetModuleFileNameW.restype = ctypes.c_ulong
+    handle = k32.GetModuleHandleW(name)
+    if not handle:
+        return None
+    buf = ctypes.create_unicode_buffer(1024)
+    if not k32.GetModuleFileNameW(handle, buf, len(buf)):
+        return None
+    return buf.value
+
+
+def _system_dir() -> Path:
+    """Windows' own answer, not a hardcoded System32 path -- it is also the correct
+    answer under WOW64, where the 32-bit runtime lives in SysWOW64 instead."""
+    buf = ctypes.create_unicode_buffer(260)
+    ctypes.WinDLL("kernel32").GetSystemDirectoryW(buf, len(buf))
+    return Path(buf.value)
+
+
+def pin_msvc_runtime() -> None:
+    """Bind the MSVC C++ runtime to the system copy, before anything else claims it.
+
+    Idempotent, never raises. Must run before `winrt` or `dearpygui` is imported, which
+    is why `asr.py` calls it at module import: a process cannot construct a
+    `WhisperModel` without importing that module first, so this is the narrowest point
+    that is guaranteed to come earlier than the load.
+
+    **This is a crash that shipped, not a precaution.** `MODEL_POLICY = "cached"` moved
+    the first `Engine.load()` from startup to the first dictation -- and a dictation
+    pauses the media session on the way in, which imports `winrt`, which loads its own
+    bundled `msvcp140.dll` (14.29 here) and thereby claims that base name for the whole
+    process. `ctranslate2.dll` then binds to 14.29 instead of System32's 14.51 and dies
+    inside the model load with an access violation: `0xC0000005` at `MSVCP140.dll`
+    +0x13080, no Python traceback, the log ending mid-line on "Loading the model into
+    VRAM ...". Reproduced deliberately in both directions -- winrt first crashes the
+    load every time, the system copy pinned first loads it in 7.8 s -- and every working
+    session in the log before it had preloaded the model at startup, i.e. had won this
+    race by accident. `dearpygui`'s bundled `vcruntime140_1.dll` (14.28) is the same trap
+    on the review window's own local-decode path.
+
+    Newest-wins is the safe direction and was checked, not assumed: with System32's
+    14.51 pinned first, `winrt` and `dearpygui` both load and work against it. The
+    redistributable is backward compatible; the older copies are not forward compatible.
+
+    A pin that arrives too late cannot be undone -- `LoadLibrary` with a full path still
+    returns the module already loaded under that base name -- so this verifies where each
+    name actually ended up and warns rather than reporting a success it did not achieve.
+    """
+    global _runtime_done
+    if _runtime_done:
+        return
+    _runtime_done = True
+
+    system = _system_dir()
+    for name in _MSVC_RUNTIME:
+        path = system / name
+        if not path.is_file():
+            log.debug("%s not in %s; leaving it to the loader", name, system)
+            continue
+        try:
+            ctypes.WinDLL(str(path))
+        except OSError as exc:
+            log.warning("could not pin %s: %s", path, exc)
+            continue
+        actual = _loaded_from(name)
+        if actual and "site-packages" in actual.lower():
+            log.warning(
+                "%s was already claimed by the copy bundled in %s -- ctranslate2 will "
+                "bind to that one; something imported it before pushtotalk.asr",
+                name,
+                actual,
+            )
+        elif actual and Path(actual).parent != system:
+            # The interpreter's own runtime, not a package's stale bundle. Fine, and the
+            # usual outcome for the two vcruntime names -- see _MSVC_RUNTIME.
+            log.debug("%s already loaded from %s", name, actual)
+        else:
+            log.debug("pinned %s", path)

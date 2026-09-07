@@ -67,7 +67,7 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1379 unit + integration tests, pytest  (all green)
+├─ tests\             1412 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -274,6 +274,77 @@ in the tray window's text, and inventing an IPC for one line of output is not wo
 `ptt devices` prints the policy the same way it already prints `compute_type`/`batch_mode`,
 and `model_idle_min` only under `"cached"`, where it means something.
 
+### The model loads on key-down, not on key-up (2026-09-07)
+The owner's ask, and the arithmetic that makes it more than a tweak: *"кажется, что
+загружать модель в кэш надо, когда я только нажал кнопку диктовки, а не когда отпустил.
+Тогда в большинстве случаев она будет загружена к концу диктовки"*. A load is 2.4-2.7 s
+and a dictation is usually longer, so overlapping the two removes the wait from the common
+case outright rather than shortening it. Before this, the first `Engine.load()` under a
+lazy policy happened inside `_transcribe` -- after the key came up -- and the first
+dictation of every burst paid the whole load with the person watching an empty screen.
+
+`App._begin_model_load()` is called from `_start_recording`, and it reuses the machinery
+the startup preload already had: set `_preloading`, run `_load_model` on a thread,
+`_ensure_model`'s existing "a load is in flight -- wait for it" branch collects the
+result at key-up. Measured on the reference RTX 5080 through `tools/selftest.py`'s real
+F1 press: an 8 s hold logs `model loaded during the recording in 2.5 s` and goes straight
+to `Transcribing ...`, and a 0.8 s hold -- the case that releases first -- shows
+`Waiting for the model to finish loading ...` and then completes normally. **The
+recording does not slow the load**: 2.5 s in both of two consecutive runs *during*
+capture, against the same 2.4-2.7 s measured with nothing else happening (one 5.0 s
+outlier came from a run immediately after the test suite had cycled the model thirty
+times, not from contention with the audio thread).
+
+**On a thread, not on the worker, and that is the load-bearing part.** The worker is what
+handles key-up, so a worker sitting inside `load()` would leave the recorder capturing
+past the release for as long as the load took -- seconds of whatever-came-after glued onto
+the utterance. That is a far worse bug than the delay being removed, which is why this
+does not simply move the existing `_ensure_model()` call earlier.
+
+**Everything the startup load says out loud, this one must not.** `_load_model` took a
+`startup` flag rather than being copied. `_status()` is an ordinary `show()` and an
+ordinary show *cancels live mode* (see the recording-line decision), so announcing a
+successful load would replace the elapsed counter and level bar mid-dictation with a line
+about an internal detail. A *failed* one is quiet for a different reason: the recording is
+still running and `_ensure_model` is about to report the same failure where it belongs, in
+front of the missing transcript, and two banners for one problem is one too many. The
+warm-up rides with the same flag, for the reason `WARMUP` is documented on -- at startup
+nobody is waiting, here it would only delay `_model_ready` for a dictation that may end at
+any moment.
+
+**It deliberately does not branch on `model_policy`**, for the same reason `_ensure_model`
+does not: the only questions are whether a model is already resident and whether a load is
+already running. Under `"always"` both guards are normally true and it returns at once --
+and when a startup preload has *failed*, both are false and this quietly retries it, which
+beats the old behaviour of waiting for the next dictation to rediscover the same thing.
+
+**Two consequences elsewhere, both real bugs rather than bookkeeping.**
+
+* **`_ensure_model`'s wait was a deadlock, and this change turns it from unreachable into
+  routine.** `_model_ready` is only set on *success*; a failed load cleared `_preloading`
+  and left a worker already inside `_model_ready.wait()` blocked for the life of the
+  process -- the very failure the old docstring claimed to have fixed, which it had only
+  fixed for the *next* caller. It needed a failed startup preload *and* a dictation
+  arriving during it; a key-down load makes it a plain race on every dictation. The wait
+  now polls `_preloading` as well (`_LOAD_WAIT_POLL_SEC`, 0.1 s -- not a latency knob,
+  since a model arriving sets the event and returns immediately; it only bounds how long a
+  failed load holds the worker). An event that is only set on success cannot also mean
+  "finished". There is a test that hangs-as-a-failure without it.
+* **The review-IPC decline had to narrow to the startup preload specifically.**
+  `_preloading` is now set for 2.4-2.7 s of every dictation, and `_handle_review_decode`
+  declining on it would send the review window off to load a second copy of large-v3 into
+  VRAM -- exactly what that path exists to avoid. Hence `_startup_preloading`, a strict
+  subset set only by `run()`. Declining the startup one still makes sense (9.5 s plus a
+  warm-up); declining a key-down load does not, since the worker serves the review decode
+  right after it.
+
+**What this does not change.** A take that turns out silent still pays a load it did not
+use -- `_transcribe` needs the model to find that out, so the audio has to be decoded
+either way, and under `"cached"`/`"per_dictation"` the unload paths reclaim it as before.
+And a device that fails to open loads nothing at all: `_begin_model_load()` is called
+*after* `Recorder.start()` succeeded, so a missing microphone does not pull 3 GB into VRAM
+for a dictation that is not happening.
+
 ### `vad_filter=True` is not optional, and it is not the default
 faster-whisper's Python API leaves it off; the bundled exe had it on. Without it, an
 accidental tap on a quiet room produces a confident hallucination — measured on 2.5 s of
@@ -338,6 +409,92 @@ the directories added, model construction succeeds and the first `encode()` stil
 with "Library cublas64_12.dll is not found", while loading the same file by absolute path
 through ctypes succeeds. Hence `cudalibs.preload()`, called before the import, once.
 This is also why `tools/doctor.py` decodes something instead of probing for CUDA.
+
+### The MSVC runtime is pinned to the system copy, and `MODEL_POLICY = "cached"` is what made that necessary (2026-09-07)
+The first-loader-wins rule the decision above is about bites a second time one layer
+down, and this one was a **crash that shipped**, found the same day the model-lifetime
+work landed. Reported by the owner: F1, "Loading the model into VRAM ...", then the app
+was simply gone.
+
+**What happened.** The loader keys modules by *base name*: the first `MSVCP140.dll` in
+the process wins the name for every later consumer, whatever path it came from. Two
+packages in this venv ship their own older copy next to their extension modules --
+`winrt/msvcp140.dll` at **14.29** and `dearpygui/vcruntime140_1.dll` at **14.28**,
+against **14.51** in System32 here. Under the old `MODEL_POLICY = "always"` the model
+was built at startup, so `ctranslate2.dll` always claimed `MSVCP140.dll` from System32
+before anything touched winrt, and every session in the log won that race by accident.
+`"cached"` moved the first `Engine.load()` behind the first dictation -- and a dictation
+**pauses the media session on the way in**, which imports `winrt`, which claims the name
+with 14.29. CTranslate2 then binds to 14.29 and dies inside the model load: Event Log
+`APPCRASH`, `0xC0000005` in `MSVCP140.dll` +0x13080, faulting module path pointing
+straight at `.venv\Lib\site-packages\winrt\MSVCP140.dll`. No Python traceback, because
+an access violation is not an exception -- which is why the log just stops mid-line and
+why "probably a crash" was the only thing visible from outside.
+
+**Reproduced deliberately in both directions rather than reasoned about**, in a
+subprocess so the crash could be measured: import winrt then load the model -> exit code
+**0xC0000005**, every time, the same code the Event Log recorded; load the system copy by
+absolute path first -> the same model loads in **7.8 s** and the process lives. Asking
+the loader directly (`GetModuleHandleW` + `GetModuleFileNameW`) shows the mechanism with
+no inference: winrt first leaves the process on winrt's copy *and ct2 inherits it*; ct2
+first leaves it on System32's *and winrt happily uses that*. Newest-wins is the safe
+direction, which is what makes the fix a fix rather than a coin flip -- the
+redistributable is backward compatible, the bundled copies are not forward compatible.
+
+**`cudalibs.pin_msvc_runtime()` loads the runtime from System32 by absolute path, and
+`asr.py` calls it at module import.** Not from `preload()`, which is far too late: that
+runs inside `Engine.load()`, by which point the dictation has already paused the media
+session. Importing `pushtotalk.asr` is the narrowest point that is *always* earlier than
+any `WhisperModel` -- a process cannot build one without it -- and it is earlier than
+both traps in every entry point (`app.py` imports `asr` at startup and touches winrt only
+per dictation; `review.py` imports `asr` at module top and `dearpygui` lazily inside
+`run()`). The directory comes from `GetSystemDirectoryW`, not a hardcoded path, because
+that is also the right answer under WOW64.
+
+**It verifies where each name actually landed instead of reporting a success it did not
+achieve.** A late pin cannot be undone -- `LoadLibrary` with a full path still returns
+the module already loaded under that base name -- so the function reads the name back and
+warns. The warning fires only when the winner is **inside site-packages**, i.e. a
+package's stale bundle, and that distinction is measured rather than tidy: `vcruntime140`
+and `vcruntime140_1` are *already* loaded from the interpreter's own installation by the
+time any of our code runs (numpy pulls the second one in), so those two names can never
+be won here and dearpygui's 14.28 copy never gets them either. Warning about the
+interpreter's own runtime on every startup would have made the one warning that matters
+unreadable. They stay in `_MSVC_RUNTIME` because winning them costs one no-op call and
+losing them is not a problem.
+
+**Verified end to end on the real app, not only in a subprocess**: `tools/selftest.py`
+injects a real F1, and the run goes recording -> media pause (winrt loads -- checked
+directly, it loads even with nothing playing) -> "Loading the model into VRAM ..." ->
+**model loaded on demand in 2.5 s** -> transcript, with `msvcp140` resolving to System32
+throughout.
+
+**And it is caught by tests now, which the owner asked for by name.** The crash needs a
+GPU to *happen*, but its precondition does not: whether CTranslate2 is going to bind a
+stale runtime is decided entirely by which copy won the base name, and the loader answers
+that in milliseconds with no model in sight. So `tests/test_cudalibs.py` runs the real
+import orders in a subprocess -- `import pushtotalk.app` then winrt, the exact dictation
+sequence -- and asserts the resolved path is not inside `site-packages`. Checked by
+removing the pin again: it fails in about a second with
+`ctranslate2 would bind the copy bundled at ...\winrt\MSVCP140.dll`, which is the
+message that would have stopped this shipping. Three more guard the general case rather
+than this one instance: that importing `app` leaves winrt and dearpygui untouched (hoisting
+either ahead of `asr` would lose the name again), that `review.py`'s own order is safe,
+and that **any** package in the venv shipping an exact-named copy of the MSVC runtime is a
+name `_MSVC_RUNTIME` pins -- so a new dependency that brings its own `msvcp140_1.dll`
+fails the build and asks for a decision instead of crashing on a GPU months later.
+numpy's `msvcp140-<hash>.dll` is deliberately not a finding: a private name no other
+consumer can resolve to is the correct way to bundle one.
+
+**Two loose ends from the same commit were fixed alongside it**, both being consequences
+of the same "the model no longer loads at startup" change. `assets/pushtotalk-update.ico`
+had never been generated, so the new update badge silently fell back to the idle icon
+(`tools/make_icon.py` writes it). And `tools/selftest.py` -- one of the four documented
+ways to verify a change -- **failed on the project's own default policy**: its step 2
+waited for the startup warm-up that `"cached"` never performs. It now asks
+`settings.effective_model_policy()` and only waits under `"always"`, and its result loop
+sits through `Loading the model` / `Waiting for the model` rather than reading either as
+the dictation's outcome.
 
 ### Not a Windows service, and two different autostarts
 A service runs in session 0: it cannot install a keyboard hook for the interactive
@@ -1679,14 +1836,63 @@ for this; the measurement is in BACKLOG item 12 with the table.
 
 **What separates is a different question, asked latching rather than sliding**: has this
 input, *at any point since the recording began*, been as loud as a microphone with somebody
-talking into it? A pause proves nothing, but the speech before it already did. On the same
-corpus the gap is real and empty — the quietest archived dictation long enough to warn at
-all peaks at **−28.3 dBFS**, the dead capture peaks at **−43.1 dBFS** — and
-`cfg.MIN_SPEECH_RMS = 0.01` (−40 dBFS, 50× `MIN_RMS`) sits 11.7 dB below the first and
-3.1 dB above the second, with **1 of 249** recordings showing a spurious warning (9.9 s,
-self-cleared, and from the same evening as a demonstrably half-dead microphone). The
-false-positive count is flat from −44 to −34 dBFS, so the threshold sits at the end of that
-plateau which keeps headroom on the side with 249 samples rather than the side with one.
+talking into it? A pause proves nothing, but the speech before it already did. That shape
+is still the only formulation that beat the sliding-window family, and it is what
+`recorder.QuietInputTracker` implements.
+
+**The level it was set at, however, was wrong by a unit, and the correction below is the
+important part of this section (2026-09-07).** The original calibration read: the quietest
+archived dictation long enough to warn "peaks at −28.3 dBFS", the dead capture "peaks at
+−43.1 dBFS", nothing between them, `MIN_SPEECH_RMS = 0.01` (−40 dBFS) sitting 11.7 dB below
+the first and 3.1 dB above the second, **1 of 249** recordings spuriously warning. The two
+figures are not the same quantity: −28.3 dBFS is a **peak** level and −43.1 dBFS is a
+**window RMS** — the same file's peak is quoted three paragraphs above as 0.044, i.e.
+−27.1 dBFS — and the tracker only ever compares window RMS. So a threshold was placed in
+a gap that does not exist in the quantity it is applied to.
+
+Reported by the owner from ordinary use, on two consecutive dictations that both
+transcribed perfectly (210 and 276 characters, continuous speech with no five-second gap
+anywhere): *"здесь явно есть моя речь ... Он не должен срабатывать."* Both sit at **−41.0
+and −39.9 dBFS** of loudest-window RMS, i.e. at or below the threshold. Replaying the real
+captures through the real tracker reproduced the warning exactly.
+
+Re-measured on the quantity the code actually uses, over the **384** archived dictations
+long enough to warn:
+
+| | under 0.01 |
+|---|---|
+| by loudest window **peak** — what the old figures were | **0 of 384** |
+| by loudest window **RMS** — what the tracker compares | **85 of 384** |
+| raising the warning (nothing over 0.01 in the first five seconds) | **137 of 384 (35.7%)** |
+
+**One real dictation in three.** The threshold is **0.002** (−54 dBFS) now, chosen off the
+distribution rather than off a gap: 0 of 384 on the permanent archive, and 5 of the 123
+exact raw captures still warn — every one of which produced **no transcript at all**, so
+they are true positives, not the cost of the change. The quietest real archived dictation
+is −49.2 dBFS (4.8 dB of headroom); the two reported dictations sit 12.9 and 14.1 dB above
+it. The candidate sweep is monotone with no plateau to sit on the end of — 0.001 → 0,
+0.002 → 0, 0.003 → 1, 0.004 → 6, 0.005 → 16, 0.007 → 50, 0.01 → 137 — so this is the
+knee, not a flat region.
+
+**What the correction costs, stated rather than buried: the mains-hum endpoint this whole
+section is about is no longer caught.** Its loudest window RMS was −43.1 dBFS, against real
+speech reaching down to −49.2 dBFS, so it sits *inside* the speech distribution: at the
+0.007 that would catch it, 13% of the real archive false-positives. It was never separable
+by a level rule, and the appearance that it was came entirely from the unit mismatch. What
+would separate it is spectral — CLAUDE.md already records that the capture had nine times
+as much energy below 300 Hz as in the whole speech band — and that is not built. Note also
+that the capture itself is **gone** (it produced no transcript, so no `dataset/` entry, and
+`raw_capture_keep` was 2 at the time), so any spectral rule will need a fresh sample of the
+failure before it can be validated against the case that motivated it.
+
+`tests/test_recorder_level.py` carries the regression: the reported recordings' measured
+levels replayed through the real tracker, the threshold guarded against the archive's
+quietest real dictation, and a test that the value is compared against RMS and not peak.
+`tests/test_app.py` keeps the lost ground on the record — `_HUM` is still the measured
+dead-input fixture and there is a test asserting it no longer warns, so the trade-off
+cannot be forgotten, and the tests that need a still-caught level use `_DEAD_QUIET`
+(0.0019, the real `ptt_20260903_101314_8`, 5.5 s and no transcript).
+
 The mp3 round-trip the corpus is built from shifts the metric by −0.40 dB, checked against
 the one recording that exists in both forms.
 
@@ -2368,7 +2574,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 1379 tests, ~46 s
+uv run pytest                        # 1412 tests, ~33 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone
