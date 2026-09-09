@@ -279,6 +279,9 @@ _DIFF_COLORS = {
     textdiff.SAME: (150, 150, 150),
     textdiff.DEL: (225, 105, 105),
     textdiff.INS: (110, 200, 120),
+    # Amber rather than the diff's red: a flagged span is not a deletion, and the two are
+    # shown in the same pane on the same tab a minute apart.
+    textdiff.MARK: (240, 170, 80),
 }
 
 # Fallback when the diff pane has not been laid out yet (before the first frame, and in
@@ -304,10 +307,23 @@ _C_RUN = "review_c_run"
 _C_PROGRESS = "review_c_progress"
 _C_STATUS = "review_c_status"
 _C_STATS = "review_c_stats"
+_C_MODE = "review_c_mode"
+_C_FLAG_PROMPT = "review_c_flag_prompt"
+_C_FIX_NOTE = "review_c_fix_note"
+_C_FLAG_NOTE = "review_c_flag_note"
 _C_SOURCE = "review_c_source"
+_C_OUT_COL = "review_c_out_col"
 _C_OUT_HOST = "review_c_out_host"
 _C_OUT_TEXT = "review_c_out_text"
 _C_SHOW_DIFF = "review_c_show_diff"
+
+
+# The Cleanup tab's two jobs, and the labels the radio button shows for them. Two prompts
+# rather than one because they ask different questions: "rewrite this" reads for fluency
+# and goes straight past a mishearing that is grammatical, and "what is wrong here" reads
+# for sense and changes nothing. See llmclean.FLAG_PROMPT.
+_MODE_FIX, _MODE_FLAG = "Rewrite", "Flag mistakes"
+_MODES = (_MODE_FIX, _MODE_FLAG)
 
 
 @dataclass
@@ -325,7 +341,7 @@ class _LlmJob:
     started: float = 0.0
     message: str = ""
     fraction: float | None = None
-    result: object | None = None    # llmclean.Result
+    result: object | None = None    # llmclean.Result | llmclean.FlagResult
     installed: str | None = None
     error: str | None = None
     done: bool = False
@@ -632,6 +648,29 @@ def indeterminate(elapsed: float, period: float = 1.5) -> float:
     """A bar position for when there is nothing to estimate from: a sawtooth, so the bar
     is visibly alive during a model load rather than sitting at zero looking hung."""
     return (elapsed % period) / period
+
+
+def findings_text(findings: list) -> str:
+    """The Flag pass's answer as plain text, one finding per line.
+
+    This is what the read-only pane shows and what Copy copies, so it has to survive
+    leaving the window: quote first because that is what you search the transcript for,
+    then the guess, then the reason. A finding whose quote could not be found in the text
+    says so rather than being dropped -- it usually points at something real, it just
+    cannot be highlighted, and silently losing it would make the count disagree with the
+    stats line.
+    """
+    lines = []
+    for finding in findings:
+        parts = [f"«{finding.quote}»"]
+        if finding.guess:
+            parts.append(f"probably: {finding.guess}")
+        if finding.reason:
+            parts.append(finding.reason)
+        if not finding.located:
+            parts.append("[not found in the text]")
+        lines.append(" -- ".join(parts))
+    return "\n".join(lines)
 
 
 def varying_keys(settings_list: list) -> list[str]:
@@ -1007,6 +1046,11 @@ class _Review:
         self._llm_tab_active = False
         self._llm_source = ""
         self._llm_output = ""
+        self._llm_mode = _MODE_FIX
+        # The findings of the last Flag run, kept apart from `_llm_output` because they
+        # are two views of one answer: the list is what Copy copies, the spans are what
+        # the highlighted view draws.
+        self._llm_findings: list = []
         self._llm_job: _LlmJob | None = None
         self._llm_thread: threading.Thread | None = None
         # Set when a hide arrives while a job is in flight -- the server is stopped on the
@@ -2648,6 +2692,16 @@ class _Review:
                      wrap=int(1100 * scale))
 
         dpg.add_spacer(height=4)
+        # The radio sits above the fold because it decides what everything below it means:
+        # which prompt is being edited, what Run produces, and what the right-hand pane is
+        # showing.
+        with dpg.group(horizontal=True):
+            dpg.add_text("Mode")
+            dpg.add_radio_button(list(_MODES), tag=_C_MODE, horizontal=True,
+                                 default_value=_MODE_FIX,
+                                 callback=self._on_llm_mode_changed)
+
+        dpg.add_spacer(height=4)
         # Under a fold, closed: it is long, it rarely changes, and it would otherwise push
         # the two texts off the screen.
         with dpg.collapsing_header(label="Prompt", tag=_C_PROMPT_HEADER,
@@ -2658,10 +2712,24 @@ class _Review:
                 "171 archived dictations were executed rather than cleaned, because they "
                 "are themselves instructions dictated at an agent. Edits apply to the "
                 "next Run and are not saved.",
-                color=(150, 150, 150), wrap=int(1060 * scale))
+                tag=_C_FIX_NOTE, color=(150, 150, 150), wrap=int(1060 * scale))
             dpg.add_input_text(tag=_C_PROMPT, multiline=True, width=-1,
                                height=int(150 * scale),
                                default_value=llmclean.SYSTEM_PROMPT)
+            dpg.add_text(
+                "Finds places where the recognition mis-heard a word, and changes "
+                "nothing. It reads the transcript in pieces of about "
+                f"{cfg.LLM_FLAG_CHUNK_CHARS} characters, which is the whole reason it "
+                "works: on the recording this was tuned against, a whole-text pass missed "
+                "the same artifact in 3 runs out of 3. The second column is a guess at "
+                "what was said and is often wrong -- it is asked for because asking cuts "
+                "false positives, not because it can be trusted. Edits apply to the next "
+                "Run and are not saved.",
+                tag=_C_FLAG_NOTE, color=(150, 150, 150), wrap=int(1060 * scale),
+                show=False)
+            dpg.add_input_text(tag=_C_FLAG_PROMPT, multiline=True, width=-1,
+                               height=int(150 * scale), show=False,
+                               default_value=llmclean.FLAG_PROMPT)
 
         dpg.add_spacer(height=4)
         with dpg.group(horizontal=True):
@@ -2683,17 +2751,24 @@ class _Review:
         with dpg.table(header_row=True, resizable=True, borders_innerV=True,
                        policy=dpg.mvTable_SizingStretchProp):
             dpg.add_table_column(label="Source (editable)", init_width_or_weight=1)
-            dpg.add_table_column(label="Cleaned", init_width_or_weight=1)
+            dpg.add_table_column(label="Cleaned", tag=_C_OUT_COL,
+                                 init_width_or_weight=1)
             with dpg.table_row():
                 dpg.add_input_text(tag=_C_SOURCE, multiline=True, width=-1,
                                    height=int(330 * scale),
                                    callback=self._on_llm_source_changed)
                 with dpg.group():
-                    # The result is plain text by default and the diff is a *view* of it.
-                    # A read-only input rather than coloured `add_text`, so the mouse can
-                    # select it and Ctrl+C works -- Dear PyGui will not let you select an
-                    # add_text, which is exactly why the coloured panes on the other tab
-                    # need a Copy button of their own.
+                    # The result is plain text by default and the coloured view is a
+                    # *view* of it. A read-only input rather than coloured `add_text`, so
+                    # the mouse can select it and Ctrl+C works -- Dear PyGui will not let
+                    # you select an add_text, which is exactly why the coloured panes on
+                    # the other tab need a Copy button of their own.
+                    #
+                    # One checkbox, two meanings: in Rewrite it swaps the plain result for
+                    # the diff against the source, in Flag it swaps the list of findings
+                    # for the source with those findings highlighted in place. Both are
+                    # "show me this the other way round", and both draw into the same
+                    # coloured child window below.
                     dpg.add_checkbox(label="show diff", tag=_C_SHOW_DIFF,
                                      default_value=False,
                                      callback=self._on_llm_show_diff_changed)
@@ -2704,6 +2779,7 @@ class _Review:
                         pass
 
         self._refresh_cleanup_models()
+        self._apply_mode()
 
     # -- model list --------------------------------------------------------
     def _refresh_cleanup_models(self, *, select: str | None = None) -> None:
@@ -2851,6 +2927,22 @@ class _Review:
                         job.message = f"cleaning -- {count} tokens"
 
                     job.result = self._llm.clean(job.text, job.prompt, progress=token)
+                elif job.kind == "flag":
+                    job.message = "checking"
+
+                    def flag_token(count: int, expected: int,
+                                   piece: int, pieces: int) -> None:
+                        job.fraction = (min(0.99, count / expected) if expected
+                                        else None)
+                        # The piece count is the honest part of this bar: the token
+                        # estimate is a guess at how much the model will say, but "piece 2
+                        # of 6" is a fact, and on a long recording it is the number that
+                        # tells you the run is going somewhere.
+                        job.message = (f"checking -- piece {piece} of {pieces}"
+                                       if pieces > 1 else f"checking -- {count} tokens")
+
+                    job.result = self._llm.flag(job.text, job.prompt,
+                                                progress=flag_token)
         except llmclean.LlmError as exc:
             job.error = str(exc)
         except Exception as exc:                      # never take the window down
@@ -2902,8 +2994,23 @@ class _Review:
         elif job.kind == "load":
             self._llm_hint(self._loaded_hint())
             self._llm_status(f"model loaded in {elapsed:.1f}s")
+        elif job.kind == "flag" and job.result is not None:
+            self._llm_findings = list(job.result.findings)
+            self._llm_output = findings_text(self._llm_findings)
+            self._render_cleanup_output()
+            located = len(job.result.located)
+            missing = len(self._llm_findings) - located
+            dpg.set_value(_C_STATS,
+                          f"{job.result.ms / 1000:.1f} s · {located} flagged"
+                          + (f" · {missing} not found in the text" if missing else "")
+                          + (f" · {job.result.chunks} pieces"
+                             if job.result.chunks > 1 else ""))
+            log.info("cleanup tab: flagged %d place(s) in %d piece(s), %.1f s",
+                     located, job.result.chunks, job.result.ms / 1000)
+            self._llm_status("nothing looked wrong" if not self._llm_findings else "")
         elif job.result is not None:
             self._llm_output = job.result.text
+            self._llm_findings = []
             self._render_cleanup_output()
             stats = (f"{job.result.ms:.0f} ms · {job.result.out_tokens} tok"
                      + (f" · {job.result.tok_per_s:.0f} tok/s" if job.result.tok_per_s
@@ -2920,25 +3027,41 @@ class _Review:
 
     # -- rendering ---------------------------------------------------------
     def _render_cleanup_output(self) -> None:
-        """Show the cleaned text, and the diff only if the checkbox asks for it.
+        """Show the answer, and its other view only if the checkbox asks for it.
 
-        Plain is the default because the plain text is what the result *is* -- the diff is
-        a way of reading it. It goes into a read-only input so it can be selected and
-        copied like any other text; the coloured diff cannot be, which is what the Copy
-        button is for.
+        Plain is the default in both modes because the plain thing is what the result
+        *is* -- the diff, and the highlighted source, are ways of reading it. It goes into
+        a read-only input so it can be selected and copied like any other text; the
+        coloured views cannot be, which is what the Copy button is for.
         """
         dpg = self._dpg
         if dpg is None:
             return
-        show_diff = bool(dpg.get_value(_C_SHOW_DIFF))
-        dpg.configure_item(_C_OUT_TEXT, show=not show_diff)
-        dpg.configure_item(_C_OUT_HOST, show=show_diff)
+        coloured = bool(dpg.get_value(_C_SHOW_DIFF))
+        dpg.configure_item(_C_OUT_TEXT, show=not coloured)
+        dpg.configure_item(_C_OUT_HOST, show=coloured)
         dpg.set_value(_C_OUT_TEXT,
                       textdiff.soft_wrap(self._llm_output, self._mine_wrap_width()))
         dpg.delete_item(_C_OUT_HOST, children_only=True)
-        if not show_diff or not self._llm_output:
+        if not coloured:
             return
-        pieces = textdiff.word_diff(self._llm_source, self._llm_output)
+        if self._llm_mode == _MODE_FLAG:
+            if not self._llm_findings:
+                return
+            # The source with the flagged spans in it, rather than the source against the
+            # answer: a flagging pass changes nothing, so there is no second text to diff
+            # against -- the whole answer is *where* it is pointing.
+            pieces = textdiff.mark(
+                self._llm_source,
+                [(f.start, f.end) for f in self._llm_findings if f.located])
+        else:
+            if not self._llm_output:
+                return
+            # Both halves: the source sits in an `add_input_text`, which cannot be
+            # coloured, so the deletions would otherwise be shown nowhere. Same case as
+            # `_render_pane`'s `"both"`.
+            pieces = textdiff.side(
+                textdiff.word_diff(self._llm_source, self._llm_output), "both")
         width = _DIFF_FALLBACK_CHARS
         try:
             available = dpg.get_item_rect_size(_C_OUT_HOST)[0]
@@ -2946,15 +3069,28 @@ class _Review:
                 width = max(20, int(available / _DIFF_PX_PER_CHAR))
         except Exception:
             pass
-        # Both halves: the source sits in an `add_input_text`, which cannot be coloured,
-        # so the deletions would otherwise be shown nowhere. Same case as `_render_pane`'s
-        # `"both"`.
-        for line in textdiff.wrap(textdiff.side(pieces, "both"), width):
+        for line in textdiff.wrap(pieces, width):
             group = dpg.add_group(horizontal=True, parent=_C_OUT_HOST)
             if self._tight is not None:
                 dpg.bind_item_theme(group, self._tight)
             for kind, chunk in line:
                 dpg.add_text(chunk, color=_DIFF_COLORS[kind], parent=group)
+
+    def _apply_mode(self) -> None:
+        """Show the half of the tab the current mode owns. No model work, no requests."""
+        dpg = self._dpg
+        if dpg is None:
+            return
+        flagging = self._llm_mode == _MODE_FLAG
+        dpg.configure_item(_C_FIX_NOTE, show=not flagging)
+        dpg.configure_item(_C_PROMPT, show=not flagging)
+        dpg.configure_item(_C_FLAG_NOTE, show=flagging)
+        dpg.configure_item(_C_FLAG_PROMPT, show=flagging)
+        dpg.configure_item(_C_SHOW_DIFF,
+                           label="show it marked up" if flagging else "show diff")
+        dpg.configure_item(_C_OUT_COL,
+                           label="Suspicious places" if flagging else "Cleaned")
+        self._render_cleanup_output()
 
     def _on_llm_show_diff_changed(self, sender=None, app_data=None,
                                   user_data=None) -> None:
@@ -2971,6 +3107,9 @@ class _Review:
             return
         self._llm_source = textdiff.unwrap(text or "")
         self._llm_output = ""
+        # Spans into the old text would point at the wrong words in the new one, which is
+        # worse than showing nothing.
+        self._llm_findings = []
         dpg.set_value(_C_SOURCE,
                       textdiff.soft_wrap(self._llm_source, self._mine_wrap_width()))
         dpg.set_value(_C_STATS, "")
@@ -2988,6 +3127,12 @@ class _Review:
     def _on_llm_source_changed(self, sender=None, app_data=None, user_data=None) -> None:
         # Unwrapped, because the box holds a soft-wrapped copy -- see textdiff.soft_wrap.
         self._llm_source = textdiff.unwrap(self._dpg.get_value(_C_SOURCE) or "")
+        if self._llm_findings:
+            # Every span is an offset into the text as it was when the run finished, so
+            # one keystroke in the source can slide the highlight onto the wrong word.
+            # Dropping them says "run it again" instead of pointing somewhere wrong.
+            self._llm_findings = []
+            self._render_cleanup_output()
 
     def _on_llm_model_changed(self, sender=None, app_data=None, user_data=None) -> None:
         chosen = (app_data or "").strip()
@@ -3016,19 +3161,39 @@ class _Review:
             return
         self._start_llm_job(_LlmJob(kind="install", spec=spec))
 
+    def _on_llm_mode_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Switching modes is a view change and nothing else.
+
+        Notably it does not clear the last answer: flipping to the other mode and back to
+        look at a result the other way round is the obvious thing to try, and throwing the
+        answer away for it would mean paying for the run again.
+        """
+        chosen = app_data if app_data in _MODES else _MODE_FIX
+        if chosen == self._llm_mode:
+            return
+        self._llm_mode = chosen
+        self._apply_mode()
+
     def _on_llm_run_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         if self._llm_job is not None:
             self._llm_status("busy -- wait for the current job to finish")
             return
         self._llm_source = textdiff.unwrap(self._dpg.get_value(_C_SOURCE) or "")
         if not self._llm_source.strip():
-            self._llm_status("nothing to clean -- the Source box is empty")
+            self._llm_status("nothing to work on -- the Source box is empty")
             return
         if not self._llm_model:
             self._llm_status("choose or install a model first")
             return
-        prompt = (self._dpg.get_value(_C_PROMPT) or "").strip() or llmclean.SYSTEM_PROMPT
-        self._start_llm_job(_LlmJob(kind="run", model=self._llm_model,
+        if self._llm_mode == _MODE_FLAG:
+            prompt = ((self._dpg.get_value(_C_FLAG_PROMPT) or "").strip()
+                      or llmclean.FLAG_PROMPT)
+            kind = "flag"
+        else:
+            prompt = ((self._dpg.get_value(_C_PROMPT) or "").strip()
+                      or llmclean.SYSTEM_PROMPT)
+            kind = "run"
+        self._start_llm_job(_LlmJob(kind=kind, model=self._llm_model,
                                     text=self._llm_source, prompt=prompt))
 
     def _on_send_to_cleanup_clicked(self, sender=None, app_data=None,
@@ -3051,6 +3216,8 @@ class _Review:
         if not self._llm_output:
             self._llm_status("nothing to copy yet")
             return
+        # In Flag mode `_llm_output` is the list of findings, which is the thing worth
+        # taking away from a pass that produces no text of its own.
         try:
             # `_llm_output` is the model's own text. Deliberately not whatever the right
             # side is showing: with "show diff" ticked that would be the diff, which is

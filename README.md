@@ -236,6 +236,8 @@ ptt devices                  # list microphones (+ media sessions) and resolve t
 ptt review                   # browse dataset/, replay, re-decode under new settings, diff the results
 ptt fix                      # mark the most recent dictation correct, or open it to correct
 ptt fix --ok                 # mark it correct as-is, no editor
+ptt recover                  # decode a dictation whose transcription failed, from the kept audio
+ptt recover --list           # ...say what was kept, decode nothing
 ptt run                      # foreground, logs on the console
 ptt --version                # which build this checkout is
 ```
@@ -374,6 +376,13 @@ edits your dictations: against a careful reference the best model measured got r
 edits in five right, so nothing it produces is pasted anywhere by itself. Everything known
 about it is in [LOCAL_LLM.md](LOCAL_LLM.md); it needs a llama.cpp build and a `.gguf`
 installed before it will do anything.
+
+Beside **Quit** sits **Restart**, which does what `ptt restart` does — stop this instance
+and start a fresh one — without needing a console. It refuses while you are dictating, for
+the same reason the Update line does. The one state where it does not refuse is the one it
+was added for: after the machine has slept, the GPU context of a long-running instance is
+destroyed and nothing but a new process can bring it back, so the line reads **"Restart
+(required — GPU context lost)"** and clicking it is the fix.
 
 `ptt devices` replaces the old device-list/media-session hotkey, and there is no test
 mode any more -- both were console-era debugging aids the chooser and the `dataset/`
@@ -663,6 +672,17 @@ deliberately an error at the next dictation instead of a silent fallback to some
 device. The tray menu's Settings is the fix (no hotkey opens it any more). Two
 microphones whose names are a prefix of one another would fold into one entry in the
 chooser.
+
+**Sleeping the machine kills the running instance's GPU access, and only a restart brings
+it back.** A suspend destroys every CUDA context in every live process; a new process is
+fine, which is why the GPU itself looks perfectly healthy afterwards. So the first
+dictation after a resume can fail with "the GPU context of this PushToTalk process is
+gone". It now says exactly that instead of a library error, the tray tooltip and the
+Restart line say a restart is needed, and — the part that matters — **your words are not
+lost**: the audio is kept in `logs/failed_captures/` and `ptt recover` decodes it and puts
+the text on the clipboard. This is not detected in advance, only when a dictation meets
+it; if you sleep the machine daily, restarting PushToTalk after a resume avoids ever
+seeing it.
 
 **`ptt update --apply` typed into a console cannot see a dictation in flight.** The tray
 menu's Update line refuses while you are recording or while a transcription is running; the

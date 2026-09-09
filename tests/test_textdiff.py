@@ -167,3 +167,63 @@ def test_soft_wrap_of_empty_text_is_empty() -> None:
 
 def test_soft_wrap_refuses_a_silly_width_instead_of_looping() -> None:
     assert "\n" in textdiff.soft_wrap("один два три четыре пять шесть", 1)
+
+
+# ------------------------------------------------------------------ mark
+
+def test_mark_flags_the_tokens_inside_a_span() -> None:
+    text = "мне не интересны такие помолчания сейчас"
+    start = text.index("помолчания")
+    pieces = textdiff.mark(text, [(start, start + len("помолчания"))])
+    assert [chunk.strip() for kind, chunk in pieces if kind == textdiff.MARK] == [
+        "помолчания"]
+    assert all(kind in (textdiff.SAME, textdiff.MARK) for kind, _ in pieces)
+
+
+def test_mark_keeps_the_whole_text() -> None:
+    """It is a view of the source, not a filter on it: a token dropped here is a word
+    missing from what the owner is reading."""
+    text = "Раз, два. Три!"
+    assert "".join(chunk for _kind, chunk in textdiff.mark(text, [(0, 3)])) == text
+
+
+def test_a_span_ending_mid_word_marks_the_whole_word() -> None:
+    """Half a highlighted word reads as a rendering bug, and the model's quotes routinely
+    stop short of a word ending."""
+    text = "такие помолчания сейчас"
+    start = text.index("помолчания")
+    pieces = textdiff.mark(text, [(start, start + 4)])
+    assert [chunk.strip() for kind, chunk in pieces if kind == textdiff.MARK] == [
+        "помолчания"]
+
+
+def test_overlapping_and_unordered_spans_are_merged() -> None:
+    """The spans come from a model quoting the same sentence more than once."""
+    text = "один два три четыре"
+    pieces = textdiff.mark(text, [(9, 12), (0, 8), (4, 11)])
+    assert [chunk.strip() for kind, chunk in pieces if kind == textdiff.MARK] == [
+        "один", "два", "три"]
+
+
+def test_mark_with_no_spans_marks_nothing() -> None:
+    pieces = textdiff.mark("один два", [])
+    assert all(kind == textdiff.SAME for kind, _ in pieces)
+
+
+def test_mark_survives_leading_whitespace_in_the_source() -> None:
+    """`tokenize` strips before it counts, so an offset taken against the unstripped text
+    would slide the highlight by however much whitespace was in front of it."""
+    text = "\n  такие помолчания"
+    start = text.index("помолчания")
+    pieces = textdiff.mark(text, [(start, start + len("помолчания"))])
+    assert [chunk.strip() for kind, chunk in pieces if kind == textdiff.MARK] == [
+        "помолчания"]
+
+
+def test_marked_pieces_go_through_wrap_unchanged() -> None:
+    """MARK shares the pipeline with the diff kinds precisely so the painting code does
+    not need to know which produced what it is drawing."""
+    pieces = textdiff.mark("один два три четыре пять", [(0, 4)])
+    lines = textdiff.wrap(pieces, 10)
+    assert lines and all(kind in (textdiff.SAME, textdiff.MARK)
+                         for line in lines for kind, _ in line)

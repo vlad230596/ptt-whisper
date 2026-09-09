@@ -94,6 +94,38 @@ def test_write_raw_capture_keeps_only_the_newest_keep_files(tmp_path) -> None:
     assert remaining == [f"{stems[1]}.raw.wav", f"{stems[2]}.raw.wav"]
 
 
+def test_write_raw_capture_prunes_by_sequence_within_the_same_second(tmp_path) -> None:
+    """`_parse_timestamp` resolves to whole seconds and throws the trailing `_<seq>` away,
+    so before `_ring_sort_key` the order of two same-second stems was whatever `glob`
+    returned -- and the pruner then deleted an arbitrary one of them. The sequence number
+    exists for precisely this (`App._next_seq`), and for FAILED_CAPTURE_DIR the file it
+    could have picked is the one somebody is about to run `ptt recover` on."""
+    dir_path = tmp_path / "raw_captures"
+    same_second = [f"ptt_20260101_000001_{n}" for n in (1, 2, 3)]
+    for stem in same_second:
+        archive.write_raw_capture(dir_path, stem, _tone(0.1), SAMPLE_RATE, keep=2)
+    remaining = sorted(p.name for p in dir_path.glob("*.raw.wav"))
+    assert remaining == [f"{same_second[1]}.raw.wav", f"{same_second[2]}.raw.wav"]
+    # And the listing agrees with the pruner, which is the other half of the same rule.
+    assert archive.list_raw_captures(dir_path) == [same_second[2], same_second[1]]
+
+
+def test_list_raw_captures_is_newest_first(tmp_path) -> None:
+    dir_path = tmp_path / "raw_captures"
+    stems = ["ptt_20260101_000001_1", "ptt_20260101_000002_1", "ptt_20260101_000003_1"]
+    for stem in stems:
+        archive.write_raw_capture(dir_path, stem, _tone(0.1), SAMPLE_RATE, keep=10)
+    assert archive.list_raw_captures(dir_path) == list(reversed(stems))
+
+
+def test_list_raw_captures_tolerates_a_directory_that_was_never_written_to(
+        tmp_path) -> None:
+    """A ring nothing has been written to is "nothing kept", not an error -- the normal
+    state of FAILED_CAPTURE_DIR on a machine where every dictation has worked, which is
+    what `ptt recover` asks first."""
+    assert archive.list_raw_captures(tmp_path / "never") == []
+
+
 def test_write_raw_capture_prunes_by_stem_timestamp_not_write_order(tmp_path) -> None:
     """Writing out of chronological order must still prune to the newest *stems*, not the
     newest *files on disk* -- the whole reason pruning parses the embedded timestamp

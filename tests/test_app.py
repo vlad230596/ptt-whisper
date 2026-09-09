@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from pushtotalk import app as app_module
-from pushtotalk import archive
+from pushtotalk import archive, asr
 from pushtotalk import config as cfg
 from pushtotalk import paste, service, settings, updater
 from pushtotalk.app import App, format_elapsed, level_fraction
@@ -523,6 +523,221 @@ def test_a_recording_that_recognised_nothing_puts_up_the_red_banner(
     assert archive.list_entries(tmp_path) == []
 
 
+# --------------------------------------------- a dictation that could not be transcribed
+# The 2026-09-09 loss, and the three separate things that had to be wrong for 57 seconds
+# of speech to leave no trace at all: the raw capture was written *after* the model load
+# (so a failed load skipped it), the failing key-down load said nothing (so the dictation
+# ran on for another 55 s), and the tray went on reading "idle" afterwards. See
+# asr.CudaContextLost and App._keep_failed_capture.
+class _UnloadableEngine(_FakeEngine):
+    """A model that will not load, the way one will not after the machine has slept."""
+
+    def __init__(self, exc: Exception | None = None) -> None:
+        super().__init__()
+        self.ready = False
+        self.exc = exc or asr.CudaContextLost(asr.CUDA_LOST_MESSAGE)
+
+    def load(self) -> float:
+        self.loads += 1
+        raise self.exc
+
+
+def _failing_app(tmp_path, monkeypatch, engine) -> tuple[App, list]:
+    # A scratch settings.json, like `lazy_app`'s: `raw_capture_keep` is one of the keys a
+    # real machine overrides (the owner's own is 256), and a test that asserted anything
+    # about ring depth against whatever this machine happens to prefer would pass or fail
+    # for reasons that have nothing to do with the code.
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(tmp_path / "settings.json"))
+    monkeypatch.setattr(cfg, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_DIR", str(tmp_path / "raw_captures"))
+    monkeypatch.setattr(cfg, "FAILED_CAPTURE_DIR", str(tmp_path / "failed_captures"))
+    shown: list = []
+    app = App()
+    app._osd = None
+    app._engine = engine
+    monkeypatch.setattr(app, "_status",
+                        lambda msg, timeout=1500, **kw: shown.append((msg, timeout, kw)))
+    return app, shown
+
+
+def test_a_dictation_whose_model_would_not_load_keeps_its_audio(
+        tmp_path, monkeypatch) -> None:
+    """The heart of the fix. `_ensure_model()` used to be the first statement of
+    `_transcribe`, ahead of the raw-capture write, so a load that raised left the function
+    before a single byte reached the disk -- no dataset entry (there is no transcript to
+    build one from), no raw capture, nothing to re-decode after the restart that fixed the
+    GPU. 57 seconds of dictation, unrecoverable.
+
+    Audio is the one thing on this path that cannot be recomputed, so it is written before
+    anything that can fail -- into both rings, for the reasons in `_keep_failed_capture`.
+    """
+    app, _shown = _failing_app(tmp_path, monkeypatch, _UnloadableEngine())
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=57_000.0)
+
+    kept = archive.list_raw_captures(tmp_path / "failed_captures")
+    assert len(kept) == 1, "the audio of a failed dictation must survive it"
+    assert archive.list_raw_captures(tmp_path / "raw_captures") == kept
+    # And it is the real thing, not a placeholder: exactly what would have been decoded.
+    assert len(archive.read_raw_capture(tmp_path / "failed_captures", kept[0])) == 16000
+    assert archive.list_entries(tmp_path) == [], "there is no transcript to archive"
+
+
+def test_the_kept_audio_outlives_the_retries_that_follow_it(
+        tmp_path, monkeypatch) -> None:
+    """Why a ring of its own, and not simply the raw-capture ring now that the write has
+    moved earlier. `raw_capture_keep` defaults to **2**, and the first thing anybody does
+    when a dictation fails is dictate it again -- so two retries prune the recording that
+    was actually lost out from under them. The failed ring is five deep and only another
+    failure can displace anything in it."""
+    monkeypatch.setattr(paste, "deliver", lambda text, target: paste.Outcome.OK)
+    monkeypatch.setattr(cfg, "RAW_CAPTURE_KEEP", 2)  # the default, stated not assumed
+    app, _shown = _failing_app(tmp_path, monkeypatch, _UnloadableEngine())
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=57_000.0)
+    lost = archive.list_raw_captures(tmp_path / "failed_captures")[0]
+
+    # Two dictations that worked, which is what the retries look like.
+    app._cuda_lost = None
+    app._engine = _FakeEngine()
+    app._model_ready.set()
+    for _ in range(2):
+        app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=1000.0)
+
+    assert lost not in archive.list_raw_captures(tmp_path / "raw_captures"), (
+        "this is the pruning the second ring exists because of")
+    assert lost in archive.list_raw_captures(tmp_path / "failed_captures")
+
+
+def test_the_banner_names_the_stem_and_how_to_get_the_text_back(
+        tmp_path, monkeypatch) -> None:
+    """"Error: CUDA failed with error unknown error" was true, useless, and read as "your
+    words are gone" -- because they were. A recoverable failure has to say so on it."""
+    app, shown = _failing_app(tmp_path, monkeypatch, _UnloadableEngine())
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=57_000.0)
+
+    message, timeout, kwargs = shown[-1]
+    stem = archive.list_raw_captures(tmp_path / "failed_captures")[0]
+    assert kwargs["error"] is True
+    assert timeout == cfg.TRANSCRIBE_FAILED_MS
+    assert stem in message, "which recording, or `ptt recover` has nothing to act on"
+    assert "ptt recover" in message
+    assert "57s" in message
+
+
+def test_the_banner_only_asks_for_a_restart_when_one_would_help(
+        tmp_path, monkeypatch) -> None:
+    """Caught by running the real thing: the first version said "run `ptt recover` after
+    the restart" for every failure, which tells somebody whose `model_dir` is simply
+    wrong to restart for nothing. A restart is the fix for a lost context and nothing
+    else, and that message already carries the advice itself."""
+    ordinary = _UnloadableEngine(RuntimeError("Unable to open file 'model.bin'"))
+    app, shown = _failing_app(tmp_path, monkeypatch, ordinary)
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=4000.0)
+
+    assert "restart" not in shown[-1][0].lower()
+    assert "ptt recover" in shown[-1][0]
+
+
+def test_a_lost_cuda_context_latches_and_stops_retrying(tmp_path, monkeypatch) -> None:
+    """A destroyed CUDA context cannot be rebuilt in this process, so every later load
+    fails identically. Rediscovering that costs ~2 s in front of a dictation and a banner
+    naming a library error instead of the one action that helps."""
+    engine = _UnloadableEngine()
+    app, shown = _failing_app(tmp_path, monkeypatch, engine)
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=57_000.0)
+    assert app._cuda_lost is not None
+    assert engine.loads == 1
+    assert "restart" in shown[-1][0].lower()
+
+    # The next dictation must not spend a load finding out the same thing.
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=2000.0)
+    assert engine.loads == 1, "a latched CUDA loss must not be retried"
+    assert "restart" in shown[-1][0].lower()
+    # ... and neither must a key-down load.
+    app._begin_model_load()
+    assert engine.loads == 1
+    assert not app._preloading.is_set()
+
+
+def test_an_ordinary_load_failure_does_not_latch(tmp_path, monkeypatch) -> None:
+    """The narrowness that makes the latch safe. An out-of-memory failure is genuinely
+    transient -- another process freeing VRAM fixes it -- so it must stay retryable, and
+    the CUBLAS_STATUS_NOT_SUPPORTED of the sm_120 int8 gap is a configuration problem a
+    restart reproduces exactly. Neither may claim a restart is the answer."""
+    engine = _UnloadableEngine(RuntimeError("CUDA failed with error out of memory"))
+    app, shown = _failing_app(tmp_path, monkeypatch, engine)
+
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=5000.0)
+
+    assert app._cuda_lost is None
+    assert "out of memory" in shown[-1][0]
+    app._transcribe(np.ones(16000, dtype=np.float32), elapsed_ms=5000.0)
+    assert engine.loads == 2, "a transient failure must still be retried"
+
+
+def test_the_tray_stops_claiming_idle_once_the_context_is_gone(app: App) -> None:
+    """The third part of the loss: the app looked completely alive -- tray icon, tooltip
+    and all -- and only dictating into it revealed otherwise. "idle" is a claim that the
+    next F1 will work, and it is written by `_finish_recording`'s `finally`, i.e. right
+    after the failure."""
+    assert "idle" in app._tooltip("idle")
+
+    app._cuda_lost = asr.CUDA_LOST_MESSAGE
+
+    assert "idle" not in app._tooltip("idle")
+    assert "restart" in app._tooltip("idle").lower()
+
+
+def test_the_restart_line_says_when_a_restart_is_the_fix(app: App) -> None:
+    """A line reading "Restart" beside one reading "Quit" does not, on its own, look like
+    the answer to anything. This is the menu somebody opens after the banner told them
+    to."""
+    assert app._restart_line() == "Restart"
+
+    app._cuda_lost = asr.CUDA_LOST_MESSAGE
+
+    assert "GPU context lost" in app._restart_line()
+
+
+def test_a_restart_is_refused_over_a_dictation(app: App, monkeypatch) -> None:
+    """Same rule as the update action, and the same reason: the `stop()` this spawns would
+    end a recording mid-word, and losing an utterance is what this change is about not
+    doing."""
+    monkeypatch.setattr(service, "spawn_restart",
+                        lambda: pytest.fail("nothing may be spawned over a dictation"))
+    app._osd = None
+    app._busy.set()
+
+    app._restart_app()  # must not raise, must not spawn
+
+
+def test_a_restart_is_allowed_over_a_dictation_once_cuda_is_lost(
+        app: App, monkeypatch) -> None:
+    """The exception, and it is the case that matters: the failure surfaces *inside* a
+    dictation, so the click that follows the banner arrives while the worker is still
+    finishing that dictation off. There is nothing left to protect -- no dictation in this
+    process can produce a transcript -- so refusing would be refusing the only action that
+    helps."""
+    spawned: list = []
+
+    def spawn_restart() -> tuple[bool, str]:
+        spawned.append(True)
+        return True, "restarting PushToTalk ..."
+
+    monkeypatch.setattr(service, "spawn_restart", spawn_restart)
+    app._osd = None
+    app._busy.set()
+    app._cuda_lost = asr.CUDA_LOST_MESSAGE
+
+    app._restart_app()
+
+    assert spawned == [True]
+
+
 # ------------------------------------------------------------------ model lifetime
 # The policy (config.py's MODEL_POLICY, settings.json's `model_policy`) decides how long
 # the model stays in VRAM: "always" preloads and keeps it, "cached" loads on demand and
@@ -653,12 +868,20 @@ def test_the_key_down_load_does_not_warm_up(lazy_app: App) -> None:
     assert lazy_app._model_ready.wait(5.0)
 
 
-def test_a_failed_key_down_load_stays_quiet_and_lets_the_dictation_report_it(
-    lazy_app: App,
-) -> None:
-    """The recording is still running and `_ensure_model` is about to report the same
-    failure where it belongs -- in front of the missing transcript. Two banners for one
-    problem is one too many, and the first would kill the live line."""
+def test_a_failed_key_down_load_says_so_at_once(lazy_app: App) -> None:
+    """The inverse of the test this replaced, and the reason it was replaced is a real
+    loss on 2026-09-09.
+
+    This used to assert *silence*, on the reasoning that `_ensure_model` reports the same
+    failure at key-up and two banners for one problem is one too many. What that missed:
+    the two are as far apart as the rest of the recording. The load failed 1.9 s in, the
+    app said nothing, and the owner went on dictating for 55 more seconds into a process
+    that already knew it could not transcribe a word. The first banner is the only one
+    that can stop somebody talking.
+
+    `timeout_ms=0` is part of the contract, not incidental: the news stays true for the
+    rest of the recording, so it has to stay on screen for the rest of the recording.
+    """
     lazy_app._engine.ready = False
 
     def boom() -> float:
@@ -670,7 +893,42 @@ def test_a_failed_key_down_load_stays_quiet_and_lets_the_dictation_report_it(
     lazy_app._begin_model_load()
 
     assert _settled(lazy_app), "the loader thread never cleared _preloading"
-    lazy_app._osd.show.assert_not_called()
+    lazy_app._osd.show.assert_called_once()
+    message, timeout = lazy_app._osd.show.call_args.args
+    assert "no CUDA" in message
+    assert timeout == 0, "the banner must outlive the rest of the recording"
+    assert lazy_app._osd.show.call_args.kwargs["error"] is True
+
+
+def test_the_live_recording_line_goes_up_before_the_load_can_fail(
+    lazy_app: App, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ordering that makes the banner above reliable. `_status()` is an ordinary
+    `show()` and an ordinary show cancels live mode, so a load that failed before
+    `show_live()` had its banner painted over by the recording line. Both calls are
+    non-blocking, so putting `_begin_model_load()` second costs microseconds of overlap
+    and removes the race entirely.
+
+    Asserted on the order of the OSD calls rather than by trying to win a race.
+    """
+    calls: list[str] = []
+    osd = MagicMock()
+    osd.show_live.side_effect = lambda *a, **k: calls.append("show_live")
+    osd.show.side_effect = lambda *a, **k: calls.append("show")
+    lazy_app._osd = osd
+    lazy_app._engine.ready = False
+    monkeypatch.setattr(lazy_app._recorder, "start", lambda: None)
+    monkeypatch.setattr(lazy_app, "_sync_mic", lambda: None)
+
+    def boom() -> float:
+        raise RuntimeError("no CUDA")
+
+    lazy_app._engine.load = boom
+    lazy_app._start_recording()
+
+    assert _settled(lazy_app), "the loader thread never cleared _preloading"
+    assert calls[0] == "show_live", f"the recording line must be up first, got {calls}"
+    assert "show" in calls, "the failed load must still report itself"
 
 
 def test_a_failed_load_releases_a_dictation_already_waiting_on_it(lazy_app: App) -> None:

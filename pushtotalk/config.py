@@ -93,6 +93,30 @@ DATA_DIR = str(_ROOT / "dataset")
 RAW_CAPTURE_KEEP = 2
 RAW_CAPTURE_DIR = str(Path(LOG_DIR) / "raw_captures")
 
+# A second ring, in the same shape and written by the same `archive.write_raw_capture()`
+# -- but only for a dictation whose transcription *failed*, and kept deeper. Added
+# 2026-09-09 after a real loss: the owner dictated 57 seconds, the model failed to load
+# (a CUDA context invalidated by the machine's overnight sleep -- see asr.CudaContextLost)
+# and the audio was gone. The write above happened *after* `_ensure_model()` in
+# `app.py`'s `_transcribe()`, so nothing reached the disk at all: no mp3, no json, no raw
+# capture. There was nothing to recover from and nothing to re-decode.
+#
+# Two separate things had to change for that not to happen twice. The write above moved
+# ahead of the model load, where it belongs -- it is a copy of bytes already in memory
+# and depends on the model for nothing. And a failed dictation now *also* lands here,
+# because the ring above cannot be relied on to still hold it: at its default depth of 2,
+# retrying the dictation twice -- which is exactly what somebody does when it fails --
+# prunes the lost recording away. A directory of its own, and a `keep` of its own, is the
+# only thing that makes "your words are still on disk" true when it is said.
+#
+# 5 rather than 2 because these are the recordings whose text nobody has: a successful
+# dictation's audio is also in dataset/<stem>.mp3 forever, a failed one's is here or
+# nowhere. Five is a burst of retries plus room to notice; at ~4 KB per second of audio a
+# deep ring of long dictations is still single-digit megabytes. `ptt recover` decodes the
+# newest of them (or a named stem) and puts the text on the clipboard.
+FAILED_CAPTURE_KEEP = 5
+FAILED_CAPTURE_DIR = str(Path(LOG_DIR) / "failed_captures")
+
 # ------------------------------- RECOGNITION --------------------------------
 # Default for this machine's config -- but "float16 always" is a fact about the
 # reference GPU (RTX 5080, Blackwell/sm_120), not about every GPU: cuBLAS 12.x has no
@@ -365,6 +389,19 @@ LLM_START_TIMEOUT_SEC = 180.0
 # s; a slow model on a long record can be minutes, and this only ever bounds a hang.
 LLM_REQUEST_TIMEOUT_SEC = 300.0
 
+# The flagging pass reads the transcript in pieces of about this many characters, split on
+# sentence boundaries. Not a token-budget number -- 2162 characters fit in LLM_CTX with
+# room to spare -- but a *recall* one, and the single measurement that decides whether the
+# feature works at all. Swept on ptt_20260908_000738_1 (2162 chars, Qwen3-4B-2507-Q4_K_M,
+# greedy, 3 repeats each), counting how often the two artifacts the owner named were
+# found: 400 chars 3/3, and 700 / 1000 / 1400 / whole-text all 0/3, every one of them
+# missing the same one ("в отеле" where "второе" was said). A whole-text pass sees the
+# whole recording and skims it; a short piece is read closely. The cost is precision -- 24
+# findings against 10 for the whole-text pass on the same recording -- and time, 16 s
+# against 4.3 s. Recall is the right side to buy on: this pass exists to catch the eye,
+# and a miss is invisible where a false positive is one glance.
+LLM_FLAG_CHUNK_CHARS = 400
+
 # How long the review window's render loop sleeps between frames while it is hidden.
 # Hidden rendering costs no measurable CPU (0% of a core over 2 s at 10 Hz, measured
 # 2026-08-28 -- a hidden swap chain presents to nothing), but it is also pointless: the
@@ -567,6 +604,14 @@ MIN_SPEECH_RMS = 0.002
 # on 2026-08-29, three takes running. An ordinary status line is 1.2-1.8 s and a failure
 # 5 s ("No audio captured ..."), which is the neighbourhood this belongs in.
 NOTHING_HEARD_MS = 9000
+
+# How long a red banner about a dictation that could not be transcribed at all stays up
+# -- the model failed to load, or the decode raised. Longer than NOTHING_HEARD_MS (9 s)
+# for two reasons: the message is longer, since it has to name both what went wrong and
+# where the audio was kept, and unlike "nothing heard" it asks for an *action* (restart
+# PushToTalk, or run `ptt recover`). A banner asking to be acted on has to outlive the
+# glance that notices it.
+TRANSCRIBE_FAILED_MS = 15000
 
 # ------------------------------- PASTING ------------------------------------
 # The text belongs to the window that was focused when dictation started, not to

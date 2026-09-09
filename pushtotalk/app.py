@@ -30,12 +30,10 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import logging.handlers
 import os
 import queue
 import statistics
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -49,6 +47,9 @@ from . import archive, asr, config as cfg, media, micui, paste, recorder
 from . import reviewipc, service, settings, text, updater
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
+# Re-exported: it lives in its own module so `cli._run` can configure logging
+# *before* importing this one -- see logsetup's docstring.
+from .logsetup import setup_logging
 from .osd import LiveFrame, StatusWindow
 from .tray import MenuItem, Tray
 from .version import describe, format_age
@@ -82,6 +83,11 @@ _ACTION_UPDATE = "update"
 # never run on it: it goes through the worker thread so it cannot land in the middle of a
 # decode -- see _IdleUnloader and App._unload_model.
 _ACTION_UNLOAD_MODEL = "unload_model"
+# Stop this instance and start a fresh one. Added 2026-09-09 with `App._cuda_lost`: a
+# process whose CUDA context the machine's sleep destroyed can only be fixed by replacing
+# it, and until now the only ways to do that were a console (`ptt restart`) or Quit
+# followed by remembering how it is normally started. See App._restart_app.
+_ACTION_RESTART = "restart"
 
 # How often `_ensure_model` re-checks whether the load it is waiting on is still running.
 # Not a latency knob: the model arriving sets `_model_ready` and the wait returns at once.
@@ -373,25 +379,6 @@ class _IdleUnloader:
                 log.exception("the model-idle watchdog tick failed")
 
 
-def setup_logging() -> None:
-    log_dir = Path(cfg.LOG_DIR)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    root = logging.getLogger()
-    root.setLevel(logging.INFO)
-    handler = logging.handlers.RotatingFileHandler(
-        log_dir / "pushtotalk.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
-    )
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-    )
-    root.addHandler(handler)
-    # Only when there is a console to write to -- under pythonw.exe there is not.
-    if sys.stderr is not None:
-        console = logging.StreamHandler()
-        console.setFormatter(logging.Formatter("%(levelname)-7s %(name)s: %(message)s"))
-        root.addHandler(console)
-
-
 def claim_single_instance() -> bool:
     """False if another copy is already running. The handle is leaked deliberately:
     it must stay open for the lifetime of the process."""
@@ -550,6 +537,15 @@ class App:
         # Started in run() whatever the policy, because the policy is read fresh on every
         # tick -- switching to "cached" at runtime must not need a restart to be watched.
         self._idle_unloader: _IdleUnloader | None = None
+        # Set once, and never cleared, the first time a CUDA failure this process cannot
+        # come back from is seen (asr.CudaContextLost -- the machine slept and took the
+        # context with it). It is a one-way latch on purpose: there is no in-process
+        # recovery, so every later load would fail identically, and re-discovering that
+        # costs ~2 s in front of a dictation plus a banner naming a library error instead
+        # of the one action that helps. Written on the loader or worker thread and read on
+        # both plus the tray menu's -- a plain string assignment, the same argument
+        # `_model_used` and `_update` make above.
+        self._cuda_lost: str | None = None
         # The newest answer from the update watchdog, or None until it publishes its
         # first one (which it does from the state file, before any network, within
         # milliseconds of run()). Written on the watchdog's thread and read on the main
@@ -760,7 +756,17 @@ class App:
         of at most 127 characters (`Tray.set_status` truncates), and because it must not
         displace the state -- "recording" is the thing being looked for when someone
         hovers the icon mid-dictation.
+
+        A lost CUDA context replaces the state instead of suffixing it, and is the one
+        thing that outranks the update news. It has to: every caller that writes a state
+        here writes an ordinary one ("idle", from `_finish_recording`'s `finally`, is the
+        first thing that lands after the failure), and an icon in the tray reading "idle"
+        is a claim that the next F1 will work. That was the third part of the 2026-09-09
+        loss -- the app looked completely alive, tray icon and all, and only dictating
+        into it revealed otherwise.
         """
+        if self._cuda_lost is not None:
+            return "PushToTalk — GPU context lost — restart needed"
         text = f"PushToTalk — {state}"
         news = self._update.news() if self._update is not None else ""
         return f"{text} — {news}" if news else text
@@ -883,6 +889,43 @@ class App:
         log.info("update: %s", message)
         self._status(message, cfg.UPDATE_BANNER_MS, error=not ok)
 
+    # ------------------------------------------------------------------ restart
+    def _restart_line(self) -> str:
+        """The restart item's label, resolved each time the menu opens.
+
+        Ordinarily just "Restart". When `_cuda_lost` is latched it says so, because the
+        menu is where somebody goes looking after a dictation failed and the tooltip told
+        them a restart is needed -- and a line reading "Restart" beside one reading "Quit"
+        does not, on its own, look like the answer to anything.
+        """
+        return ("Restart (required — GPU context lost)" if self._cuda_lost is not None
+                else "Restart")
+
+    def _restart_app(self) -> None:
+        """`_ACTION_RESTART`: the restart line was clicked. Worker thread.
+
+        Refuses over a dictation for exactly the reason `_show_update` does -- a
+        recording or a transcription in flight would be ended mid-word by the `stop()`
+        this is about to spawn, and losing an utterance is what this whole change is
+        about not doing. Said rather than queued: an app that vanished some seconds after
+        a click has stopped being connected to the click.
+
+        The exception is a latched `_cuda_lost`. There, `_busy` may well be set -- the
+        failure surfaces *inside* a dictation, and the click that follows it is somebody
+        acting on the banner while the worker is still finishing that dictation off --
+        and there is nothing left to protect anyway: no further dictation in this process
+        can produce a transcript. Refusing would be refusing the one action that helps,
+        on the grounds of protecting something that cannot happen.
+        """
+        if self._cuda_lost is None and (self._recording or self._busy.is_set()):
+            log.info("restart: refused, a dictation is in flight")
+            self._status("Not while dictating — try the restart again in a moment",
+                         cfg.UPDATE_REFUSED_MS, error=True)
+            return
+        ok, message = service.spawn_restart()
+        log.info("restart: %s", message)
+        self._status(message, cfg.UPDATE_BANNER_MS, error=not ok)
+
     # ------------------------------------------------------------------ startup
     def run(self) -> int:
         W.set_dpi_aware()
@@ -926,6 +969,12 @@ class App:
                 MenuItem("Cleanup text (experimental)",
                          lambda: self._actions.put(_ACTION_CLEANUP)),
                 MenuItem("-", lambda: None),
+                # Next to Quit, because it is the same kind of thing -- ending this
+                # instance -- and because the state that most needs it is the one where
+                # Quit is the only other honest option. A callable label so that a
+                # process with a dead CUDA context says outright that restarting is the
+                # fix, in the menu somebody has just opened to look for one.
+                MenuItem(self._restart_line, lambda: self._actions.put(_ACTION_RESTART)),
                 MenuItem("Quit", lambda: self._actions.put(_ACTION_QUIT)),
             ],
             idle_icon=cfg.ICON_IDLE,
@@ -1011,14 +1060,36 @@ class App:
         the `model_policy = "always"` preload from `run()`, and `_begin_model_load()` on
         key-down under the two lazy policies.
 
-        **Everything the startup load says out loud, the key-down load must not say.**
-        It runs while the OSD is showing the live recording line, and `_status()` is an
-        ordinary `show()`, which cancels live mode -- so announcing a successful load
-        would replace the elapsed counter and level bar mid-dictation with a line about
-        an internal detail. A *failed* one stays quiet for a different reason: the
-        recording is still running and `_ensure_model` is about to report the same
-        failure where it actually belongs, in front of the missing transcript, and two
-        error banners for one problem is one too many.
+        **A key-down load must not announce success, and must announce failure.** It runs
+        while the OSD is showing the live recording line, and `_status()` is an ordinary
+        `show()`, which cancels live mode -- so announcing a *successful* load would
+        replace the elapsed counter and level bar mid-dictation with a line about an
+        internal detail nobody asked about. That half is unchanged.
+
+        The failure half was wrong, and it cost a real dictation on 2026-09-09. It used
+        to stay quiet, on the reasoning that "`_ensure_model` is about to report the same
+        failure where it belongs, in front of the missing transcript, and two banners for
+        one problem is one too many". That reasoning holds only while the load might still
+        succeed. What actually happened: the load failed **1.9 seconds** into the
+        recording (a CUDA context the machine's overnight sleep had destroyed), the app
+        said nothing, and the owner went on speaking for **55 more seconds** into a
+        process that already knew it could not transcribe a word of it. The two banners
+        this silence saved are not two banners for one problem -- they are 55 seconds
+        apart, and the first one is the only one that can still stop somebody talking.
+
+        So a failed key-down load is a red banner with `timeout_ms=0`: it stays for the
+        rest of the recording, because that is exactly how long the news remains true.
+        Cancelling live mode is the right trade here rather than a cost -- an elapsed
+        counter over a dictation that cannot be decoded is the least useful thing that
+        could be on that screen.
+
+        **It reports and does not cancel the recording**, the same rule the silence
+        warning follows (`_rec_frame`, BACKLOG item 12). `_ensure_model` retries the load
+        at key-up and a failure that has cleared in the meantime -- another process
+        freeing VRAM, say -- still produces the transcript. The one exception is a
+        failure that provably cannot clear, `asr.CudaContextLost`, which latches
+        `_cuda_lost` so that nothing retries it; even then the audio is kept (see
+        `_transcribe`), so the words survive the restart.
 
         The warm-up rides with `startup` for the reason WARMUP is documented on in
         config.py: it does not make the first decode cheaper, it only moves the cost in
@@ -1046,8 +1117,19 @@ class App:
                 log.info("model loaded during the recording in %.1f s", took)
         except Exception as exc:
             log.exception("loading the model failed")
+            # Latched before either banner, so that the message below is the useful one
+            # and so that a dictation arriving in the meantime is refused at the door by
+            # _begin_model_load/_ensure_model rather than after another 2 s of loading.
+            if isinstance(exc, asr.CudaContextLost):
+                self._cuda_lost = str(exc)
+            # `timeout_ms=0` in both cases -- "until something replaces it". At startup
+            # nothing will, and there is nothing else to look at; during a recording the
+            # replacement is key-up's own outcome, which is exactly how long this needs
+            # to be readable. See the docstring: the whole point of the second case is to
+            # be on screen while there is still a decision to make about whether to keep
+            # talking.
+            self._status(self._cuda_lost or f"Model failed to load: {exc}", 0, error=True)
             if startup:
-                self._status(f"Model failed to load: {exc}", 0, error=True)
                 self._tray_state("model failed to load")
         finally:
             self._preloading.clear()
@@ -1075,8 +1157,14 @@ class App:
         at once; when a startup preload has *failed*, they are both false and this
         quietly retries it, which is strictly better than the old behaviour of waiting
         for the next dictation to discover the same thing.
+
+        It *does* branch on `_cuda_lost`, which is not a contradiction of that: the two
+        guards above ask "is a load needed", and this one asks "is a load possible at
+        all". A destroyed CUDA context cannot be rebuilt in this process, so retrying it
+        buys nothing and spends 2 s of the recording plus a banner. `_ensure_model` says
+        the same thing at key-up, where somebody is waiting for an answer.
         """
-        if self._engine.ready or self._preloading.is_set():
+        if self._cuda_lost is not None or self._engine.ready or self._preloading.is_set():
             return
         self._preloading.set()
         threading.Thread(
@@ -1130,7 +1218,17 @@ class App:
         was at startup; a key-down load makes it a plain race on every dictation, so the
         wait now polls `_preloading` as well. An event that is only set on success cannot
         also mean "finished".
+
+        **A fourth case, and it is a refusal rather than a load: `_cuda_lost`.** Once
+        this process has met a CUDA context the machine's sleep destroyed, no load in it
+        can ever succeed again (see `asr.CudaContextLost`). Raising here rather than
+        loading gives the worker's own handler the one message that helps -- restart --
+        instead of a library string and a 2 s wait for the same failure, and it gets that
+        message in front of the person for every dictation until they act on it, not just
+        the first.
         """
+        if self._cuda_lost is not None:
+            raise asr.CudaContextLost(self._cuda_lost)
         if self._engine.ready:
             return True
         if self._preloading.is_set():
@@ -1255,6 +1353,7 @@ class App:
             _ACTION_REVIEW_APPLY: self._run_review_apply,
             _ACTION_UNLOAD_MODEL: self._unload_model,
             _ACTION_UPDATE: self._show_update,
+            _ACTION_RESTART: self._restart_app,
         }
         while True:
             action = self._actions.get()
@@ -1295,12 +1394,20 @@ class App:
         self._rec_level = None
         if cfg.PAUSE_MEDIA:
             self._media_pool.submit(self._media.pause)
+        self._show_recording()
         # Now, not at key-up: the load overlaps the speech and is normally finished
         # before the key is released. After the recorder actually started, so a device
         # that failed to open does not pull 3 GB into VRAM for a dictation that is not
-        # happening.
+        # happening -- and, since 2026-09-09, after `_show_recording()` rather than
+        # before it. That order is what makes a *failed* load's banner reliable: the load
+        # runs on its own thread and now reports failure out loud (see `_load_model`),
+        # `_status()` is an ordinary `show()` and an ordinary show cancels live mode, so
+        # starting the loader first left a window -- narrow, but real, and the kind this
+        # project does not ship on a hypothesis -- in which a load failing before
+        # `show_live()` had its banner immediately painted over by the recording line.
+        # Both calls are non-blocking state writes plus a PostMessage, so the load loses
+        # microseconds of overlap and gains a guaranteed ordering.
         self._begin_model_load()
-        self._show_recording()
         self._tray_state("recording")
         self._tray_ticker = _TrayTicker(self._tray, self._rec_started)
 
@@ -1355,13 +1462,6 @@ class App:
             self._media_pool.submit(self._media.resume)
 
     def _transcribe(self, audio, elapsed_ms: float) -> None:
-        # Waits for the startup preload, or does the load right here under a lazy
-        # model_policy -- see _ensure_model for why the three cases do not consult the
-        # policy at all.
-        self._ensure_model()
-
-        self._status("Transcribing ...", 0)
-        self._tray_state("transcribing")
         duration = len(audio) / cfg.SAMPLE_RATE
         # Computed once, unconditionally, before transcription even runs -- and reused
         # below for archive.store() too, rather than recomputed after a non-empty
@@ -1376,17 +1476,42 @@ class App:
         # what is about to be fed to the model, keyed by `stem` and kept as the newest
         # `raw_capture_keep` recordings -- see config.py's RAW_CAPTURE_DIR/
         # RAW_CAPTURE_KEEP. Never raises (wrapped inside the function).
+        #
+        # **Ahead of `_ensure_model()` since 2026-09-09, and that ordering is the whole
+        # fix for a real loss.** It used to sit after the model load, for no reason other
+        # than the order the two features were written in -- this is a copy of bytes
+        # already in memory and depends on the model for absolutely nothing. So when a
+        # load failed (a CUDA context the machine's sleep had destroyed) the exception
+        # left `_transcribe` before this line, and 57 seconds of dictation reached the
+        # disk in no form at all: no dataset entry, no raw capture, nothing to re-decode
+        # after the restart that fixed the GPU. Audio is the one thing here that cannot be
+        # recomputed, so it is now written before anything that can fail.
         raw_capture_keep, _raw_capture_keep_source = settings.effective_raw_capture_keep()
         archive.write_raw_capture(Path(cfg.RAW_CAPTURE_DIR), stem, audio, cfg.SAMPLE_RATE,
                                   raw_capture_keep)
-        started = time.monotonic()
-        ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
+        # Everything from the model load to the end of the decode, under one handler:
+        # these are the two steps that can fail with the audio not yet transcribed and
+        # nothing on disk but the ring above, which the next couple of dictations can
+        # prune away. See _keep_failed_capture.
         try:
-            segments = self._engine.transcribe(
-                audio, on_start=ticker.on_start, on_progress=ticker.on_progress
-            )
-        finally:
-            ticker.stop()
+            # Waits for the startup preload, or does the load right here under a lazy
+            # model_policy -- see _ensure_model for why the three cases do not consult the
+            # policy at all, and why a latched `_cuda_lost` is the one thing it refuses.
+            self._ensure_model()
+
+            self._status("Transcribing ...", 0)
+            self._tray_state("transcribing")
+            started = time.monotonic()
+            ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
+            try:
+                segments = self._engine.transcribe(
+                    audio, on_start=ticker.on_start, on_progress=ticker.on_progress
+                )
+            finally:
+                ticker.stop()
+        except Exception as exc:
+            self._keep_failed_capture(stem, audio, exc, elapsed_ms)
+            return
         asr_ms = (time.monotonic() - started) * 1000
         # The idle watchdog measures from the last *use*, not the last load.
         self._touch_model()
@@ -1442,6 +1567,61 @@ class App:
             self._status("Clipboard is locked by another app", 3000, error=True)
         else:
             self._status(f"{outcome.value} — text left in the clipboard", 5000, error=True)
+
+    def _keep_failed_capture(self, stem: str, audio, exc: Exception,
+                             elapsed_ms: float) -> None:
+        """A dictation that could not be transcribed at all: keep the audio somewhere
+        that survives, then say so. Worker thread, from `_transcribe`'s handler.
+
+        **Why the raw-capture ring is not enough on its own**, even now that it is written
+        before the model load. Its depth is `raw_capture_keep`, default **2** -- and the
+        very first thing anybody does when a dictation fails is dictate it again. Two
+        retries and the recording that was actually lost has been pruned out from under
+        them by the attempts to replace it. So a failed dictation is written a second
+        time, into a ring of its own (`cfg.FAILED_CAPTURE_DIR`, five deep) whose contents
+        nothing but another failure can displace. `archive.write_raw_capture` takes the
+        directory and the depth as arguments, so this needs no new archive code at all --
+        the same tested writer, pruner and WAV codec, pointed somewhere else.
+
+        Independent of `raw_capture_keep` deliberately, including when that is 0 ("write
+        nothing at all"): what somebody opts out of there is *debug data about successful
+        dictations*, whose audio is in `dataset/<stem>.mp3` for good anyway. A failed
+        dictation's audio is here or it is nowhere, which is a different bargain.
+        `FAILED_CAPTURE_KEEP = 0` opts out of this one.
+
+        **The banner names the file, and that is the point of it.** "Error: CUDA failed
+        with error unknown error" was what this said before -- true, useless, and it read
+        as "your words are gone" because they were. Naming the stem and `ptt recover`
+        makes it what it should be: a recoverable failure with the recovery written on it.
+
+        Raises nothing back at the worker: the exception is logged here, with its
+        traceback, so the worker's generic handler is not needed and cannot overwrite this
+        banner with a shorter, less useful one.
+        """
+        log.exception("transcription failed", exc_info=exc)
+        # Latched here as well as in `_load_model`, and both are needed: that one catches
+        # the *key-down* load, on its own thread, and this one catches the load or the
+        # decode on the **worker** thread -- which is where the observed failure actually
+        # surfaced, at key-up, through `_ensure_model`. Missing this half would have left
+        # every later dictation paying another failed load to rediscover it.
+        if isinstance(exc, asr.CudaContextLost) and self._cuda_lost is None:
+            self._cuda_lost = str(exc)
+        kept = archive.write_raw_capture(Path(cfg.FAILED_CAPTURE_DIR), stem, audio,
+                                         cfg.SAMPLE_RATE, cfg.FAILED_CAPTURE_KEEP)
+        if kept is not None:
+            log.info("the audio of the failed dictation is kept at %s "
+                     "-- `ptt recover` decodes it", kept)
+        # `_cuda_lost` first: it is the failure that has an action attached, and its
+        # message already carries that action. Anything else is reported as itself.
+        reason = self._cuda_lost or str(exc)
+        # "run `ptt recover`", not "run it after the restart": a restart is only the fix
+        # for a lost context, and `reason` already says so in that case. Saying it here
+        # too would tell somebody whose model_dir is simply wrong to restart for nothing.
+        where = (f" Your {elapsed_ms / 1000:.0f}s are kept as {stem} — `ptt recover` "
+                 "decodes it." if kept is not None
+                 else f" The {elapsed_ms / 1000:.0f}s could not be kept either.")
+        self._status(f"Could not transcribe: {reason}{where}",
+                     cfg.TRANSCRIBE_FAILED_MS, error=True)
 
     def _next_seq(self) -> int:
         # Keeps two recordings inside the same second from sharing an archive name.

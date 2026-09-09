@@ -959,6 +959,143 @@ to move. `common.passes_guard` is the loose replacement — no markdown, length 
 
 ---
 
+## Pass 5 — flagging instead of rewriting, 2026-09-08
+
+A different question put to the same layer, on the owner's ask: *"не для исправления, а
+для подсветки ошибок ... оно по смыслу выпадает, но агент, который правит, он это молча
+просто пропускает, потому что не задумывается над смыслом."*
+
+The case that prompted it, from `dataset/ptt_20260908_000738_1` (224 s):
+**«смотреть на такие помолчания»** where «по умолчанию» was said, and **«В отеле, если я
+купил на 3000, но в магазине не оказалось товаров»** where «второе» was said. Both are
+what a rewrite pass is worst at: the first is a non-word that a fluency edit happily
+leaves alone, the second is an ordinary Russian word that is only wrong because hotels
+have nothing to do with the paragraph. A cleanup prompt never asks that question, so it
+never notices.
+
+**The acceptance bar was the owner's: those two, found reliably.** Everything below is
+against them, plus `ptt_20260908_001138_2` (the owner's own dictation about this task,
+which contains its own artifacts — «трон» for «промпт», «наш климат» for «Cleanup») and
+`ptt_20260907_234501_1` (146 characters, nothing wrong with it) as a control.
+Qwen3-4B-Instruct-2507 Q4_K_M throughout, greedy, 3 repeats of everything.
+
+### Chunk size is the whole feature, and it is a recall knob, not a token budget
+
+The transcript is 2162 characters — about 700 tokens, comfortably inside `LLM_CTX`. It
+still has to be read in pieces, and the sweep is not subtle:
+
+| piece size | pieces | both named artifacts found | findings | per run |
+|---|---:|---:|---:|---:|
+| **400 chars** | 7 | **3/3** | 24 | 16.0 s |
+| 700 chars | 4 | 0/3 | 14 | 8.2 s |
+| 1000 chars | 3 | 0/3 | 12 | 6.6 s |
+| 1400 chars | 2 | 0/3 | 23 | 14.1 s |
+| whole text | 1 | 0/3 | 5–10 | 4.3 s |
+
+Every failing arm fails the same way — it finds «помолчания» and misses «в отеле». A
+model given the whole recording skims it; given a paragraph it reads it. The cost is
+precision (24 findings against 10) and time (4x), and recall is the right side to buy on
+for a pass whose job is to catch the eye: a miss is invisible, a false positive is one
+glance.
+
+**How steep this is caught a bug in the shipped code before the acceptance run did.** The
+first `split_chunks` packed pieces *up to and a little past* 400 characters, making 5
+pieces of the same recording where the swept chunker made 7 — and scored **0/3**, the same
+failure as the 700-character arm. `LLM_FLAG_CHUNK_CHARS` is therefore a ceiling, not a
+target, and there is a test pinning that.
+
+### The prompt: permissive, three columns, no examples
+
+Three findings, in the order they cost time:
+
+1. **Prohibitions suppress the work — again.** Pass 4's finding 5 reproduces on a
+   different task. Two stricter variants ("сбивчивость, повторы, разговорные обороты,
+   английские термины, числа — норма, не отмечай") cut the false positives roughly in half
+   and **both stopped finding «в отеле»**, the artifact that needs the model to think
+   about meaning. The shipped prompt does not forbid those categories; a test asserts it
+   still does not.
+2. **Asking for a guess is what buys precision.** A third column — «вероятно сказано» —
+   cut false positives from 14 to 5 on the whole-text pass with no loss of recall, because
+   naming a replacement for a spurious flag is hard. **The guesses themselves are
+   frequently wrong**: against the owner's ground truth the model offered «паузы» for
+   «помолчания» (was: «по умолчанию») and «отель» for «в отеле» (was: «второе»). The
+   column earns its place by improving *where the model points*, not by being right about
+   what was said, and the window labels it accordingly.
+3. **Few-shot examples backfire with a fenced input.** A variant carrying two worked
+   examples reported **its own examples** as findings in the transcript, twice
+   («оперативная намять», «поставь задачу в трек тора» — neither is in any dictation).
+   Removed.
+
+A confidence column («высокая»/«низкая») was also tried: it lost «в отеле» too, and the
+model marked its own false positives «высокая» freely.
+
+### Overlapping sentence windows: measured, and they buy nothing here
+
+The owner's proposal after seeing the chunk-size result: slide a window of three sentences
+along the text, two sentences at a time, so that no artifact ever sits on a boundary
+without its context. Reasonable, and worth knowing that **the shipped splitter already is
+that**, measured in characters instead of sentences — the 2162-character recording comes
+out as 8 pieces of 9/2/2/3/4/1/1/1 sentences, because the sentences are 76 characters at
+the median. What the proposal adds over it is only the overlap.
+
+Measured, 3 greedy repeats per arm, same three recordings:
+
+| arm | pieces | named artifacts | findings | per run |
+|---|---:|---:|---:|---:|
+| shipped, 400-char pieces | 8 | 3/3 | 26 | 14.8 s |
+| 3 sentences, step 2 | 13 | 3/3 | 36 | 20.0 s |
+| 3 sentences, step 1 | 23 | 3/3 | 52 | 32.5 s |
+| 4 sentences, step 2 | 12 | 3/3 | 28 | 20.1 s |
+
+**No recall to gain — every arm already finds everything — and the overlap costs 38% more
+findings and 35% more time, with step 1 doubling the findings.** On a pass whose one real
+weakness is that it flags too much, that is the wrong direction, so it is not shipped.
+
+**And the boundary case it insures against is not hypothetical here: it is what already
+runs.** At the shipped 400 characters, piece 6 *begins* exactly at «В отеле» (offset 1579)
+and «помолчания» sits in the last forty characters of piece 5. Both artifacts are in the
+worst position a boundary can put them in, and both are found 3/3 anyway. The context that
+would have been carried over by an overlap is precisely the context that turns out not to
+be needed.
+
+The remaining argument for overlap is insurance against a boundary case not in this
+corpus. It stays in BACKLOG item 29 as a thing to reach for **if a real miss ever turns up
+that looks boundary-shaped**, rather than as a default that makes the known problem worse
+today.
+
+### What the shipped code scores
+
+| recording | chars | pieces | named artifacts | findings | per run |
+|---|---:|---:|---:|---:|---:|
+| `ptt_20260908_000738_1` | 2162 | 8 | **3/3** all four | 26 | 15.4 s |
+| `ptt_20260908_001138_2` | 807 | 3 | **3/3** all four | 8 | 3.6 s |
+| `ptt_20260907_234501_1` | 146 | 1 | — (control) | 3 | 1.6 s |
+
+The long recording's other two known artifacts — «расписание» for «списание» and
+«интеграция с непосредственным заниманием» — are also found 3/3.
+
+**Three honest limits.** The control is not clean: 3 findings on 146 characters of
+unremarkable speech, all of them punctuation or word-choice quibbles. **26 findings on
+2162 characters is roughly one per 80 characters** — the pass points at the right places
+*and* at a lot of others.
+
+And the two named artifacts are not found equally well, which the headline 3/3 hides.
+«помолчания» comes back as exactly those ten characters in all three runs. «в отеле»
+comes back in all three runs too, but always as the same **160-character clause**, with
+its guess naming «2,5» — a different part of the same sentence. So on that one the owner
+gets the right sentence highlighted for the wrong reason, three times out of three, rather
+than the two words. Both are useful to a person scanning for where to look; neither is
+usable as an edit, which is why nothing in this pass changes anything.
+
+### Other models
+
+Same prompt, whole-text, on the long recording: **YandexGPT5-Lite-8B** found neither named
+artifact and produced only punctuation quibbles; **Qwen3.5-4B** produced *zero* findings on
+the long recording and did find both artifacts on the short one. Qwen3-4B-Instruct-2507
+stays the default here, as it is for rewriting.
+
+---
+
 ## Files
 
 The harness is seven files in [`tools/llmclean/`](tools/llmclean/README.md), which lists

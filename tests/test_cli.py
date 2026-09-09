@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import winreg
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +39,9 @@ def _handler_name(argv: list[str]) -> str:
         (["fix"], "_fix"),
         (["fix", "ptt_20260819_120000_1"], "_fix"),
         (["fix", "--ok"], "_fix"),
+        (["recover"], "_recover"),
+        (["recover", "--list"], "_recover"),
+        (["recover", "ptt_20260909_091926_1"], "_recover"),
         (["setup"], "_setup"),
         (["setup", "--add-to-path", "--autostart"], "_setup"),
         (["doctor"], "_doctor"),
@@ -47,6 +51,124 @@ def _handler_name(argv: list[str]) -> str:
 )
 def test_commands_reach_their_handler(argv: list[str], handler: str) -> None:
     assert _handler_name(argv) == handler
+
+
+# ------------------------------------------------------------------ ptt recover
+# The other end of App._keep_failed_capture: a dictation that could not be transcribed
+# leaves its exact float32 capture in cfg.FAILED_CAPTURE_DIR, and this is how the text is
+# got back out of it. A console command rather than something in the review window
+# because that window browses `dataset/`, and a dictation with no transcript has no
+# dataset entry to browse -- which is the whole reason its audio needed rescuing.
+@pytest.fixture
+def failed_captures(tmp_path, monkeypatch):
+    from pushtotalk import archive
+
+    import numpy as np
+
+    directory = tmp_path / "failed_captures"
+    monkeypatch.setattr(cfg, "FAILED_CAPTURE_DIR", str(directory))
+    for stem in ("ptt_20260909_091000_1", "ptt_20260909_091926_2"):
+        archive.write_raw_capture(directory, stem, np.ones(cfg.SAMPLE_RATE, np.float32),
+                                  cfg.SAMPLE_RATE, keep=5)
+    return directory
+
+
+def _recover(argv: list[str]) -> int:
+    return cli._recover(build_parser().parse_args(argv))
+
+
+def test_recover_says_so_when_nothing_was_kept(tmp_path, monkeypatch, capsys) -> None:
+    """The normal state of that directory on a machine where every dictation has worked.
+    Non-zero, because somebody typed this expecting to get something back."""
+    monkeypatch.setattr(cfg, "FAILED_CAPTURE_DIR", str(tmp_path / "never"))
+    assert _recover(["recover"]) == 1
+    assert "no kept audio" in capsys.readouterr().out
+
+
+def test_recover_list_names_what_is_there_and_decodes_nothing(
+        failed_captures, monkeypatch, capsys) -> None:
+    """Newest first, and with a length, because the audio is keyed by a stem and
+    remembering one from a banner that has gone is not something to require."""
+    from pushtotalk import asr
+
+    monkeypatch.setattr(asr, "Engine", lambda: pytest.fail("--list must not decode"))
+    assert _recover(["recover", "--list"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("ptt_20260909_091926_2") < out.index("ptt_20260909_091000_1")
+    assert "~1s" in out
+
+
+def test_recover_decodes_the_newest_by_default_and_copies_it(
+        failed_captures, monkeypatch, capsys) -> None:
+    """A fresh engine of its own, deliberately: the failure this exists for is a CUDA
+    context destroyed in *another* process, so borrowing a running instance's model the
+    way the review window does would be asking the one process that cannot decode
+    anything."""
+    from pushtotalk import asr, paste
+
+    decoded: list = []
+    copied: list = []
+
+    class _Engine:
+        def load(self) -> float:
+            return 0.0
+
+        def transcribe(self, audio):
+            decoded.append(len(audio))
+            return ["the words that were nearly lost"]
+
+    monkeypatch.setattr(asr, "Engine", _Engine)
+    monkeypatch.setattr(paste, "set_text", lambda text: copied.append(text))
+
+    assert _recover(["recover"]) == 0
+    assert decoded == [cfg.SAMPLE_RATE]
+    assert copied == ["the words that were nearly lost"]
+    out = capsys.readouterr().out
+    assert "ptt_20260909_091926_2" in out
+    assert "the words that were nearly lost" in out
+
+
+def test_recover_can_be_pointed_at_a_named_stem(
+        failed_captures, monkeypatch, capsys) -> None:
+    from pushtotalk import asr, paste
+
+    class _Engine:
+        def load(self) -> float:
+            return 0.0
+
+        def transcribe(self, audio):
+            return ["older one"]
+
+    monkeypatch.setattr(asr, "Engine", _Engine)
+    monkeypatch.setattr(paste, "set_text", lambda text: None)
+
+    assert _recover(["recover", "ptt_20260909_091000_1"]) == 0
+    assert "ptt_20260909_091000_1" in capsys.readouterr().out
+    assert _recover(["recover", "ptt_20260101_000000_9"]) == 1
+
+
+def test_recover_still_prints_the_text_when_the_clipboard_refuses(
+        failed_captures, monkeypatch, capsys) -> None:
+    """The text is the deliverable and it is already on stdout by then. A clipboard
+    another application is holding open must not turn a successful recovery into a
+    failure."""
+    from pushtotalk import asr, paste
+
+    class _Engine:
+        def load(self) -> float:
+            return 0.0
+
+        def transcribe(self, audio):
+            return ["recovered anyway"]
+
+    monkeypatch.setattr(asr, "Engine", _Engine)
+    monkeypatch.setattr(paste, "set_text",
+                        lambda text: (_ for _ in ()).throw(paste.ClipboardBusy("busy")))
+
+    assert _recover(["recover"]) == 0
+    out = capsys.readouterr().out
+    assert "recovered anyway" in out
+    assert "could not reach the clipboard" in out
 
 
 def test_setup_defaults_are_all_off() -> None:
@@ -279,6 +401,42 @@ def test_integrity_level_of_this_process_is_readable() -> None:
 # for the life of the app. Spawning it four ways and counting new `ConsoleWindowClass`
 # windows: `DETACHED_PROCESS | CREATE_NO_WINDOW` -> one visible console;
 # `CREATE_NO_WINDOW` alone -> none.
+def test_the_restart_process_is_separate_and_gets_no_console(monkeypatch) -> None:
+    """The tray menu's Restart, added 2026-09-09 for a process whose CUDA context the
+    machine's sleep destroyed. A separate process for the same mechanical reason
+    `updater.spawn_apply` is one -- the first thing `restart()` does is `stop()`, and the
+    instance cannot wait for its own death and then start a replacement.
+
+    Unlike the updater it gets **no** console: it is one `stop()` and one `start()`, both
+    of which already log, so there is nothing for a window to show. And unlike the updater
+    it does not touch `.venv`, so it uses the venv's own `pythonw()` rather than the base
+    interpreter. `DETACHED_PROCESS` asserted absent by value, for the reason the comment
+    above this block gives."""
+    seen: dict = {}
+
+    def spawn(argv, **kwargs):
+        seen["argv"] = argv
+        seen["kwargs"] = kwargs
+        return object()
+
+    ok, message = service.spawn_restart(spawn=spawn)
+    assert ok and message
+    assert seen["argv"] == [str(service.pythonw()), "-m", "pushtotalk", "restart"]
+    assert seen["kwargs"]["creationflags"] == service.CREATE_NO_WINDOW
+    assert not seen["kwargs"]["creationflags"] & service.DETACHED_PROCESS
+    assert Path(seen["kwargs"]["cwd"]) == service.PROJECT_ROOT
+
+
+def test_a_restart_spawn_that_fails_is_reported_not_raised() -> None:
+    """It is called from the worker thread's action loop, where an exception would become
+    a generic "action failed" banner instead of a sentence about restarting."""
+    def spawn(argv, **kwargs):
+        raise OSError("the interpreter is gone")
+
+    ok, message = service.spawn_restart(spawn=spawn)
+    assert not ok and "the interpreter is gone" in message
+
+
 def test_hide_own_console_is_a_no_op_with_no_console(monkeypatch) -> None:
     """`ptt run --hide-console` typed into a real console must not misfire, and a
     process with no console at all must not crash on a null HWND."""
@@ -715,3 +873,143 @@ def test_no_usable_stdin_sleeps_instead_of_raising(applying, monkeypatch) -> Non
     fake.outcome = updater.Outcome(False, "no", ("no",), lines=())
     assert cli.main(["update", "--apply", "--pause"]) == 1
     assert slept and slept[0] >= 60
+
+
+# ------------------------------------------------- the interpreter a restart launches
+# The bug, 2026-09-07, and it shipped: a successful `ptt update --apply` pulled, synced,
+# and then failed to start PushToTalk again -- "the process was launched but never
+# registered its window", pointing at a `pushtotalk.log` with not one line about the
+# attempt. `updater.apply` runs on the *base* interpreter on purpose (see
+# `service.base_python`), and `pythonw()` asked `sys.prefix`, which there is the base
+# install: no `Scripts\pythonw.exe`, so it fell through to the base `pythonw.exe`, which
+# has none of this project's packages. The app died on `import av` inside `archive`,
+# ahead of `setup_logging()`, so it left nothing anywhere -- not even an Event Log entry,
+# a failed import being a clean exit. Reproduced by running `updater._restart` from the
+# base interpreter: 20.1 s and a failure before, 0.6 s and a running instance after.
+def test_pythonw_prefers_the_projects_own_venv_over_a_non_venv_prefix(monkeypatch) -> None:
+    """The regression itself: from an interpreter that is *not* in a venv -- which is
+    exactly what `ptt update --apply` runs on -- the answer must still be the venv that
+    has the application's dependencies, never the bare interpreter next door."""
+    base = str(service.PROJECT_ROOT / "does-not-exist-base")
+    monkeypatch.setattr(service.sys, "prefix", base)
+    monkeypatch.setattr(service.sys, "base_prefix", base)
+    resolved = service.pythonw()
+    assert resolved == service.VENV_DIR / "Scripts" / "pythonw.exe"
+    assert resolved.is_file()
+
+
+def test_pythonw_never_answers_outside_the_venv_while_the_venv_exists(monkeypatch) -> None:
+    """Stated as the invariant rather than as one case: whatever `sys.executable` and
+    `sys.prefix` happen to be, an interpreter outside `.venv` cannot run this app, so it
+    must not be offered while `.venv` is there. `sys.executable` is pointed at the base
+    interpreter's real `pythonw.exe` -- the file the bug actually returned."""
+    venv_python = service.VENV_DIR / "Scripts" / "pythonw.exe"
+    if not venv_python.is_file():
+        pytest.skip("no .venv in this checkout")
+    base = str(service.PROJECT_ROOT / "elsewhere")
+    monkeypatch.setattr(service.sys, "prefix", base)
+    monkeypatch.setattr(service.sys, "base_prefix", base)
+    monkeypatch.setattr(service.sys, "executable", str(service.PROJECT_ROOT / "py" / "python.exe"))
+    assert service.VENV_DIR in service.pythonw().parents
+
+
+def test_pythonw_still_prefers_the_venv_this_process_runs_in(monkeypatch) -> None:
+    """The fix must not repoint a developer running out of some other environment: when
+    `sys.prefix` really is a venv, it stays the first answer."""
+    monkeypatch.setattr(service.sys, "prefix", str(service.VENV_DIR))
+    monkeypatch.setattr(service.sys, "base_prefix", str(service.PROJECT_ROOT / "base"))
+    assert service.pythonw() == service.VENV_DIR / "Scripts" / "pythonw.exe"
+
+
+class _DeadChild:
+    """A spawned process that exited at once, the way an app with a failed import does."""
+
+    def __init__(self, code: int = 1) -> None:
+        self.pid = 4242
+        self._code = code
+
+    def poll(self) -> int:
+        return self._code
+
+
+def test_start_reports_a_child_that_died_instead_of_waiting_out_the_timeout(
+        monkeypatch) -> None:
+    """The other half of why the bug was invisible. `start()` watched only the clock, so
+    an app that died in half a second was reported 20 s later as "never registered its
+    window -- see pushtotalk.log", and that log was empty. It must notice the exit, name
+    the interpreter it used, and come back at once."""
+    monkeypatch.setattr(service, "find_instance", lambda: 0)
+    monkeypatch.setattr(service.subprocess, "Popen", lambda *a, **k: _DeadChild(1))
+    ok, message = service.start(timeout=30.0)
+    assert ok is False
+    assert "exited with code 1" in message
+    assert str(service.pythonw()) in message
+
+
+def test_start_does_not_call_a_dead_child_a_failure_if_the_window_appeared(
+        monkeypatch) -> None:
+    """Belt to that brace: the poll is only trusted when there is still no window, so a
+    uv layout whose trampoline exits early cannot turn a working start into a failure."""
+    monkeypatch.setattr(service.subprocess, "Popen", lambda *a, **k: _DeadChild(0))
+    monkeypatch.setattr(service, "pid_of", lambda hwnd: 99)
+    seen = []
+
+    def find_instance() -> int:
+        # 0 on the first look (so the poll below is reached), then a real window.
+        seen.append(1)
+        return 0 if len(seen) == 1 else 777
+
+    monkeypatch.setattr(service, "find_instance", find_instance)
+    ok, message = service.start(timeout=30.0)
+    assert ok is True
+    assert "started (pid 99)" in message
+
+
+# ------------------------------------------------------------ logging before the import
+def test_logging_is_configured_before_the_app_is_imported() -> None:
+    """`setup_logging` has to live outside `app.py` for `cli._run` to be able to call it
+    first -- the whole point being that a failure in one of `app.py`'s module-level
+    imports (av, numpy, sounddevice, ctranslate2, the MSVC pin) is *recorded* rather than
+    silent. If it moved back, `_run` would be configuring logging by importing the very
+    module whose import it is trying to report on."""
+    import inspect
+
+    from pushtotalk import logsetup
+
+    assert inspect.getmodule(logsetup.setup_logging) is logsetup
+    source = inspect.getsource(cli._run)
+    assert source.index("setup_logging()") < source.index("from .app import main")
+
+
+def test_logsetup_imports_nothing_that_could_fail() -> None:
+    """It exists to be importable when the rest of the app is not, so its own imports
+    must stay stdlib plus `config` -- anything heavier is an import ahead of the log file
+    it is there to open."""
+    import ast
+
+    from pushtotalk import logsetup
+
+    tree = ast.parse(Path(logsetup.__file__).read_text(encoding="utf-8"))
+    relative: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            # `from . import config as cfg` puts the name in `names`, not in `module`.
+            relative.update({node.module} if node.module
+                            else {alias.name for alias in node.names})
+    assert relative == {"config"}
+    absolute = {node.names[0].name.split(".")[0] for node in ast.walk(tree)
+                if isinstance(node, ast.Import)}
+    assert absolute <= {"logging", "sys", "pathlib"}
+
+
+def test_setup_logging_is_idempotent() -> None:
+    """Two callers now (`cli._run` and `app.main`), and a second RotatingFileHandler on
+    the same file would double every line and give two handlers the same file to rotate."""
+    import logging
+
+    from pushtotalk import logsetup
+
+    logsetup.setup_logging()
+    before = len(logging.getLogger().handlers)
+    logsetup.setup_logging()
+    assert len(logging.getLogger().handlers) == before

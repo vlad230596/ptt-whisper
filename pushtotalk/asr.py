@@ -103,6 +103,103 @@ LIBRARY_DEFAULTS = {
 }
 
 
+# ------------------------------------------------- a CUDA context that is not coming back
+# The failure this exists for, from 2026-09-09 and reported from ordinary use: the machine
+# slept at 03:07 and resumed at 09:08 (Kernel-Power 42/107 in the System log), the app had
+# been running since 23:26 the night before with CUDA already initialised, and the first
+# dictation after the resume -- 57 seconds of it -- died on
+#
+#     RuntimeError: CUDA failed with error unknown error
+#
+# inside `WhisperModel(...)`. A suspend invalidates every CUDA context in every live
+# process, and there is no in-process way back: the context is destroyed, not merely
+# faulted, and CTranslate2 exposes nothing that could rebuild it (a `cudaDeviceReset()`
+# would not help either -- the primary context of a process that has lost one stays
+# unusable). A *new* process is fine, which is exactly why the GPU looked perfectly
+# healthy afterwards, and why the only honest advice is "restart PushToTalk".
+#
+# Telling this apart from an ordinary CUDA error is what earns the class its place. Before
+# this, every one of them read the same way -- the raw library message in a red banner,
+# and a retry two seconds later that could never work -- so a lost context was
+# indistinguishable from a transient failure, and the app went on offering to try again
+# for the rest of the session.
+#
+# **Only "unknown error" above is observed here.** The rest of the list is the same class
+# of failure named by CUDA's own error taxonomy (each string is `cudaGetErrorString()` of
+# a context/driver-state error, which is what CTranslate2 interpolates into its message),
+# included because a machine that sleeps can produce any of them and because being wrong
+# in this direction costs a restart suggestion rather than a lost dictation.
+#
+# What is deliberately *not* here matters just as much:
+#
+# * `out of memory` -- transient and genuinely retryable; another process freeing VRAM
+#   fixes it, a restart of this one need not.
+# * `CUBLAS_STATUS_NOT_SUPPORTED` -- the sm_120 int8 kernel gap (see CLAUDE.md's "float16
+#   is mandatory on this GPU"). A configuration problem: restarting reproduces it exactly.
+# * `no CUDA-capable device is detected` -- says the GPU or driver is missing, which is a
+#   different sentence to say to somebody than "it slept".
+_CUDA_CONTEXT_LOST = (
+    "cuda failed with error unknown error",
+    "cuda failed with error initialization error",
+    "cuda failed with error invalid device context",
+    "cuda failed with error context is destroyed",
+    "cuda failed with error all cuda-capable devices are busy or unavailable",
+    "cuda failed with error os call failed or operation not supported on this os",
+    "cublas_status_not_initialized",
+)
+
+# The banner and log line for it. One string, in this module, because the advice is a
+# property of the failure rather than of whichever caller happened to meet it -- `load()`
+# meets it under a lazy model policy and `transcribe()` meets it under "always", and both
+# have to say the same thing.
+CUDA_LOST_MESSAGE = (
+    "the GPU context of this PushToTalk process is gone — most likely the machine slept "
+    "since it started. It cannot be rebuilt without restarting: tray menu → Restart, or "
+    "`ptt restart` in a console."
+)
+
+
+class CudaContextLost(RuntimeError):
+    """A CUDA failure that this process cannot recover from, only a new one can.
+
+    A `RuntimeError` subclass on purpose: it replaces one, so anything that was already
+    catching what CTranslate2 raises keeps catching this. What it adds is that the
+    *caller* can now tell the unrecoverable case apart -- see `App._cuda_lost`, which
+    stops offering loads that are guaranteed to fail and says what to do instead.
+    """
+
+
+def is_cuda_context_lost(exc: BaseException) -> bool:
+    """Whether `exc` is a CUDA failure that only a process restart can clear.
+
+    Pure and matched on the message, because that is all there is: CTranslate2 raises a
+    plain `RuntimeError` with `cudaGetErrorString()` interpolated into it, carrying no
+    error code a caller could switch on. Case-insensitive and substring-matched, so the
+    wrapping text around the error string does not matter.
+
+    Deliberately narrow -- see `_CUDA_CONTEXT_LOST` above for the three families of CUDA
+    error kept *out* of it, each of which would be actively misdiagnosed by the advice
+    this returning True triggers.
+    """
+    message = str(exc).lower()
+    return any(marker in message for marker in _CUDA_CONTEXT_LOST)
+
+
+def _reraise_cuda_loss(exc: Exception) -> None:
+    """Raise `CudaContextLost` in place of `exc` if that is what it is; otherwise do
+    nothing and let the caller re-raise the original.
+
+    A helper rather than a decorator or a context manager so that the two call sites read
+    as what they are -- `except Exception as exc: _reraise_cuda_loss(exc); raise` -- and
+    so that nothing wraps the *whole* of `transcribe()`, most of which cannot produce a
+    CUDA error at all.
+    """
+    if isinstance(exc, CudaContextLost):
+        raise exc
+    if is_cuda_context_lost(exc):
+        raise CudaContextLost(CUDA_LOST_MESSAGE) from exc
+
+
 class _Diagnostics:
     """Cheap per-segment bookkeeping, collected while draining the same generator
     `transcribe()` already has to drain to build the transcript -- no extra decoding.
@@ -226,10 +323,25 @@ class Engine:
         # can be switched here without touching config.py.
         self.compute_type, self.compute_type_source = compute_type, type_source
         self.model_dir, self.model_dir_source = model_dir, dir_source
-        self._model = WhisperModel(
-            model_dir, device=cfg.DEVICE, compute_type=compute_type
-        )
-        self._batched = BatchedInferencePipeline(model=self._model)
+        # The one statement in this module that has been seen to meet a CUDA context the
+        # machine's own sleep destroyed -- see `_CUDA_CONTEXT_LOST` above. Classified here
+        # rather than by the caller so that `load()`'s contract is the same under every
+        # model policy: whoever asked for a model gets told it is unreachable until this
+        # process is replaced, instead of a library message and a retry that cannot work.
+        try:
+            self._model = WhisperModel(
+                model_dir, device=cfg.DEVICE, compute_type=compute_type
+            )
+            self._batched = BatchedInferencePipeline(model=self._model)
+        except Exception as exc:
+            # Neither attribute is left half-set: `ready` is `self._model is not None`, so
+            # a `BatchedInferencePipeline` that failed after the model was built would
+            # otherwise leave an engine that claims to be ready and has no batched
+            # pipeline for `transcribe()` to use.
+            self._model = None
+            self._batched = None
+            _reraise_cuda_loss(exc)
+            raise
         self.batch_mode, self.batch_mode_source = settings.effective_batch_mode()
         took = time.monotonic() - started
         log.info("model loaded from %s (%s) in %.1f s, compute_type=%s (%s), "
@@ -492,25 +604,37 @@ class Engine:
             # slower.
             batched = duration > effective["batch_above_sec"]
         pipeline = "batched" if batched else "sequential"
-        if batched:
-            segments, info = self._batched.transcribe(
-                decode_audio, batch_size=effective["batch_size"], **options
-            )
-        else:
-            segments, info = self._model.transcribe(decode_audio, **options)
-        if on_start is not None:
-            on_start(info.duration, info.duration_after_vad)
-        # faster-whisper decodes lazily; the generator must be drained here, inside the
-        # call the caller timed. Cheap per-segment diagnostics are collected in the same
-        # pass -- see `_Diagnostics`'s docstring for why and what they are for.
-        texts = []
-        diag = _Diagnostics() if vad else None
-        for segment in segments:
-            texts.append(segment.text)
-            if diag is not None:
-                diag.add(segment)
-            if on_progress is not None and info.duration:
-                on_progress(min(segment.end / info.duration, 1.0))
+        # From here to the end of the decode is the part that touches the GPU, so it is
+        # the part wrapped: under MODEL_POLICY="always" a model built before the machine
+        # slept is still `ready` afterwards and it is the *decode* that meets the dead
+        # context, not the load. Everything above -- reading settings, the mp3 round-trip,
+        # choosing a pipeline -- cannot raise a CUDA error and is deliberately outside.
+        try:
+            if batched:
+                segments, info = self._batched.transcribe(
+                    decode_audio, batch_size=effective["batch_size"], **options
+                )
+            else:
+                segments, info = self._model.transcribe(decode_audio, **options)
+            if on_start is not None:
+                on_start(info.duration, info.duration_after_vad)
+            # faster-whisper decodes lazily; the generator must be drained here, inside
+            # the call the caller timed -- which is also why the drain is inside this
+            # `try` and not after it: with a lost context the failure surfaces on the
+            # first `generate()`, i.e. while this loop pulls, not at the call above.
+            # Cheap per-segment diagnostics are collected in the same pass -- see
+            # `_Diagnostics`'s docstring for why and what they are for.
+            texts = []
+            diag = _Diagnostics() if vad else None
+            for segment in segments:
+                texts.append(segment.text)
+                if diag is not None:
+                    diag.add(segment)
+                if on_progress is not None and info.duration:
+                    on_progress(min(segment.end / info.duration, 1.0))
+        except Exception as exc:
+            _reraise_cuda_loss(exc)
+            raise
         if diag is not None:
             diag.log(pipeline)
         return texts

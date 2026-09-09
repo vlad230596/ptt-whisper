@@ -9,6 +9,7 @@ already running, or to the autostart entry. Kept free of heavy imports -- `statu
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
@@ -75,7 +76,21 @@ def _run(args: argparse.Namespace) -> int:
     if getattr(args, "hide_console", False):
         _hide_own_console()
 
-    from .app import main
+    # And logging before it too, so that an import failure is *recorded*. Every
+    # module-level import in `app.py` -- av, numpy, sounddevice, ctranslate2 via `asr`,
+    # and `cudalibs.pin_msvc_runtime()` with it -- used to run ahead of the first line
+    # this program writes anywhere, so a failure in one of them produced silence: no log,
+    # and no Event Log entry either, since a failed import exits cleanly. See
+    # `logsetup`'s docstring for the bug that cost.
+    from .logsetup import setup_logging
+
+    setup_logging()
+    try:
+        from .app import main
+    except Exception:
+        logging.getLogger("pushtotalk").exception(
+            "the application could not be imported -- it was started with %s", sys.executable)
+        raise
 
     return main()
 
@@ -305,6 +320,97 @@ def _fix(args: argparse.Namespace) -> int:
     return 0
 
 
+def _recover(args: argparse.Namespace) -> int:
+    """Decode a dictation whose transcription failed, from the audio that was kept.
+
+    The other end of `App._keep_failed_capture`. When a dictation cannot be transcribed
+    -- the model would not load, the decode raised -- the app keeps the exact float32
+    capture in `cfg.FAILED_CAPTURE_DIR` and names the stem in its banner. This decodes it
+    and puts the text on the clipboard, which is where a dictation was going anyway.
+
+    **A console command rather than something in the review window**, and that is a
+    consequence of what these recordings are rather than a shortcut: the review window
+    browses `dataset/`, and a dictation that produced no transcript has no dataset entry
+    to browse -- that is the whole reason its audio needed rescuing. Building it a place
+    in that table would mean inventing an entry with no text in it, which is exactly the
+    sort of half-record `archive.verdict`'s three states are meant not to have to
+    interpret. The failure that leads here is rare and its banner says what to type.
+
+    **In this process, with its own fresh engine, and that matters here more than
+    anywhere else.** The failure this exists for is a CUDA context destroyed by the
+    machine's sleep, which is a property of *that* process; a new one loads the model
+    perfectly well. So this deliberately does not try to borrow a running instance's
+    model over `reviewipc` the way the review window does -- the instance whose dictation
+    failed is quite possibly the one that cannot decode anything at all.
+
+    `--list` prints what is available instead of decoding, because the audio is keyed by
+    a stem and remembering it from a banner that has gone is not something to require.
+    """
+    from . import archive, asr, config as cfg, paste, text
+
+    directory = Path(cfg.FAILED_CAPTURE_DIR)
+    stems = archive.list_raw_captures(directory)
+    if not stems:
+        print(f"no kept audio from a failed dictation in {directory}")
+        return 1
+
+    if args.list:
+        print(f"kept audio from failed dictations in {directory}:")
+        for stem in stems:
+            path = archive.raw_capture_path_if_exists(directory, stem)
+            seconds = path.stat().st_size / (4 * cfg.SAMPLE_RATE) if path else 0.0
+            print(f"  {stem}  ~{seconds:.0f}s")
+        return 0
+
+    stem = args.stamp or stems[0]  # newest first, like list_entries()
+    if stem not in stems:
+        print(f"no kept audio named {stem!r} in {directory}")
+        return 1
+    audio = archive.read_raw_capture(directory, stem)
+    print(f"decoding {stem} ({len(audio) / cfg.SAMPLE_RATE:.0f}s) ...")
+    engine = asr.Engine()
+    engine.load()
+    transcript = text.clean(engine.transcribe(audio))
+    if not transcript:
+        print("nothing was recognised in it")
+        return 1
+    # **The clipboard before the console, which is not the obvious order.** The console is
+    # where somebody reads the text; the clipboard is where they actually need it, and it
+    # is the half that carries the transcript *exactly*. Printing first cost a real
+    # recovery the first time this was run for real: `print()` of a Russian transcript
+    # raised `UnicodeEncodeError` on a cp1252 stdout and took the whole command down with
+    # it -- after a successful 3 GB model load and decode, with the words back in memory
+    # and nowhere to go. Whichever of the two fails now, the other has already happened.
+    copied = True
+    try:
+        paste.set_text(transcript)
+    except Exception as exc:  # noqa: BLE001 -- the text still reaches the console below
+        copied = False
+        print(f"(could not reach the clipboard: {exc})")
+    _print_text(transcript)
+    if copied:
+        print("\n-- on the clipboard, Ctrl+V to paste it")
+    return 0
+
+
+def _print_text(value: str) -> None:
+    """`print`, degrading to replacement characters instead of raising.
+
+    A Russian transcript does not fit cp1252, which is what stdout is under a redirect or
+    a non-UTF-8 console -- and this is the one command in this file whose whole output is
+    such a transcript. Losing the recovery to the console's code page would be absurd, and
+    an unreadable character is a far smaller loss than the exception: the clipboard above
+    already holds the exact text either way.
+    """
+    try:
+        print(value)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        print(value.encode(encoding, errors="replace").decode(encoding, errors="replace"))
+        print(f"(some characters do not fit this console's {encoding}; "
+              "the clipboard copy is exact)")
+
+
 def _update(args: argparse.Namespace) -> int:
     """`ptt update` (check), `ptt update --apply` (pull, sync, restart).
 
@@ -513,6 +619,18 @@ def build_parser() -> argparse.ArgumentParser:
     fix.add_argument("--ok", action="store_true",
                      help="mark it correct as-is, without opening an editor")
     fix.set_defaults(handler=_fix)
+
+    # Next to `fix` rather than near `review`: both are things typed in the minute after
+    # a dictation went wrong, which is the only time either is wanted.
+    recover = sub.add_parser(
+        "recover", help="decode a dictation whose transcription failed, from kept audio"
+    )
+    recover.add_argument("stamp", nargs="?", default=None,
+                         help="which kept recording, e.g. ptt_20260909_091926_1 "
+                              "(default: the most recent)")
+    recover.add_argument("--list", action="store_true",
+                         help="print what was kept and decode nothing")
+    recover.set_defaults(handler=_recover)
 
     migrate = sub.add_parser(
         "migrate-archive",

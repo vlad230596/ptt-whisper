@@ -2732,3 +2732,103 @@ explicitly scoped to UI affordances over the existing field. The string match is
 for the thing on screen (it marks what *is* the reference text), just not sufficient for
 provenance. Worth doing when something actually wants to count preset wins across the
 archive -- until then, this is a note, not a task.
+
+
+## 29. The flagging pass points at the right places and at a lot of others (2026-09-08)
+
+The Cleanup tab's second prompt does what it was asked to do -- on the recording the owner
+named it finds all four known artifacts, 3 runs out of 3, including the two they called out
+by name. What it does *not* have is precision. Full measurement in LOCAL_LLM.md, pass 5;
+what is open is here.
+
+**Three things, in the order they would be worth doing.**
+
+**One flag per 80 characters.** 26 findings on a 2162-character dictation, of which maybe
+six are real. The 146-character control -- ordinary speech with nothing wrong with it --
+still gets 3, all punctuation and word-choice quibbles. This is the direct price of the
+permissive prompt and the 400-character pieces, both of which are load-bearing for recall:
+every attempt to tighten either lost «в отеле». So the lever is probably not the prompt.
+
+*What to try:* **a second, verifying pass** -- hand the model the whole transcript and its
+own candidate list and ask which of them are really mis-hearings. Recall is fixed by then,
+so this can only remove; a spurious flag has nothing behind it and should not survive being
+asked twice. It is one extra request over a short input, so the cost is a second or two on
+top of fifteen, and it fits the existing `_LlmJob` with no new mechanism. Untried.
+
+**«в отеле» comes back as a 160-character clause, three times out of three, with a guess
+about «2,5» -- a different part of the same sentence.** The model finds the right sentence
+and misidentifies what is wrong inside it. The highlight is therefore a whole clause, which
+is much less useful than two words. *What to try:* asking, in the verifying pass above, for
+the shortest span that carries the problem -- separating "where" from "how much" may work
+where asking for both at once did not. Note that the first attempt at controlling this
+(instructing "одно-три слова" in the main prompt) is one of the variants that lost the
+artifact entirely.
+
+**The guesses are wrong often enough not to be trusted.** «паузы» for «помолчания» (was:
+«по умолчанию»), «отель» for «в отеле» (was: «второе»). They earn their place by improving
+*where* the model points, not by being right, and the window says so. Worth re-checking
+against a bigger model if one ever fits in the VRAM budget alongside Whisper -- but note
+that of the three models tried here, the two larger ones were *worse* at this task, which is
+pass 4's finding 1 (size does not buy quality) holding on flagging too.
+
+
+**Tried and rejected, 2026-09-08: overlapping sentence windows.** Sliding a 3-sentence
+window 2 sentences at a time (and 1, and a 4-sentence variant) changed recall not at all --
+every arm is already 3/3 -- while raising findings from 26 to 36 (step 2) or 52 (step 1)
+and the run from 14.8 s to 20.0/32.5 s. It is the wrong direction for the very problem this
+item is about. Worth revisiting only if a real miss turns up that looks boundary-shaped;
+note that both known artifacts already sit *on* piece boundaries under the shipped splitter
+and are found anyway. LOCAL_LLM.md pass 5 has the table.
+
+**What is deliberately not open.** Wiring this into dictation in any form. The owner's own
+framing was two stages with a person between them, and at one flag per 80 characters that
+is the only shape that makes sense.
+
+## 30. Notice a resume before a dictation does, instead of after one (2026-09-09)
+
+**What is already fixed, so this item is not about the loss.** A suspend destroys every
+CUDA context in every live process. On 2026-09-09 that cost the owner a 57-second
+dictation: the machine slept overnight, the app had been running since the evening with
+CUDA initialised, and the first F1 after the resume died on `CUDA failed with error
+unknown error`. Three defects lined up and all three are fixed -- the audio now survives
+any failed transcription (`logs/failed_captures/` + `ptt recover`), a failed key-down load
+is a red banner during the recording instead of silence, and the failure is named
+(`asr.CudaContextLost`), latched, shown in the tray tooltip and answered by a Restart line
+in the menu. CLAUDE.md's "A dictation that fails keeps its audio" has the whole account.
+
+**What is left open is the one thing none of that does: seeing it coming.** The failure is
+still only *discovered* when a dictation meets it, so on a machine that sleeps nightly the
+first dictation of every morning is at risk -- it costs a banner and a `ptt recover`
+instead of the words, which is a far better outcome than before and still not "it just
+worked".
+
+**The shape of the fix, and why it is not built yet.** A hidden window that already exists
+(the tray window, or the OSD's) can take `WM_POWERBROADCAST` /
+`PBT_APMRESUMESUSPEND`, and the handler is one line of intent: `Engine.unload()`. Under
+the default `MODEL_POLICY = "cached"` that is *exactly* what the next dictation then
+recovers from for free -- it reloads on demand in 2.4-2.7 s, in a process whose context is
+being rebuilt from scratch rather than reused. So the whole failure would become invisible
+on the default policy, and under `"always"` it would become "the first dictation after a
+resume is 2.5 s slower", which is a trade anybody would take.
+
+Three reasons it is not shipped on that reasoning alone:
+
+* **Unmeasured in the case that matters.** It is not established that a fresh
+  `WhisperModel` in a process whose *previous* context was destroyed actually succeeds --
+  that is the whole question, and it is the one thing the reasoning above assumes. If the
+  primary context of such a process stays poisoned, unloading buys nothing and only a
+  restart works, which is what ships today. Needs a real suspend/resume to answer, which
+  is also why the 2026-09-09 work verified everything *except* the resume itself.
+* **Three power states, not one.** Sleep (S3), hibernate (S4) and modern standby behave
+  differently, and `PBT_APMRESUMEAUTOMATIC` vs `PBT_APMRESUMESUSPEND` do not fire alike
+  across them -- a handler tested against one is not tested.
+* **A new Win32 surface on the wrong thread.** The tray window's message loop is the
+  keyboard hook's thread, with Windows' 300 ms `LowLevelHooksTimeout` over it, and
+  `unload()` is 0.04 s measured -- fine -- but it must go through the action queue like
+  `_ACTION_UNLOAD_MODEL` already does rather than run in the wndproc, or it can land
+  inside a decode.
+
+**How to know whether it is worth it.** `logs/pushtotalk.log` now records the named
+failure, so the frequency answers itself: grep for `CudaContextLost` over a month of
+ordinary use. If it is once a week, the banner and `ptt recover` are enough; if it is
+every morning, this is worth the measurement.

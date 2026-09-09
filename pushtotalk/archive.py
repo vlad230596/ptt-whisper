@@ -162,23 +162,39 @@ def _raw_capture_path(dir_path: Path, stem: str) -> Path:
     return Path(dir_path) / f"{stem}{_RAW_CAPTURE_SUFFIX}"
 
 
-def _prune_raw_captures(dir_path: Path, keep: int) -> None:
-    """Keep only the newest `keep` files in the ring, oldest deleted first.
+def _ring_sort_key(path: Path) -> tuple[float, float, int]:
+    """How "newest" is decided inside a raw-capture ring. Ascending, so `reverse=True`
+    puts the newest first.
 
-    Sorted by the stem's own embedded timestamp (`_parse_timestamp`, the same regex
-    `list_entries` sorts the dataset by) rather than file mtime, so pruning agrees with
-    the rest of this module's idea of "newest" even if a file's mtime were ever touched by
-    something else (a backup, a copy). A name that does not match the expected shape sorts
-    last, by mtime, rather than crashing the prune.
+    The stem's own embedded timestamp (`_parse_timestamp`, the same regex `list_entries`
+    sorts the dataset by) rather than the file's mtime, so every reader and the pruner
+    agree on the order even if an mtime were touched by something else (a backup, a copy).
+    A name that does not match the expected shape sorts *last*, by mtime, rather than
+    crashing whatever is doing the sorting.
+
+    **The trailing sequence number is part of the key, and it is not decoration.**
+    `app.py`'s stems are `ptt_<date>_<time>_<seq>` and the `<seq>` exists for exactly one
+    reason -- `_next_seq`'s docstring says it: to keep two recordings inside the same
+    second apart. `_parse_timestamp` resolves to whole seconds and discards it, so without
+    this the order of two same-second files was whatever `glob` happened to return, and
+    "newest" was undefined precisely where the stem carries the answer. In life that is
+    two dictations a second apart; the reason it is worth fixing is that the pruner then
+    deletes an arbitrary one of them, which for `FAILED_CAPTURE_DIR` could be the very
+    recording somebody is about to run `ptt recover` on.
     """
-    def sort_key(path: Path) -> tuple[float, float]:
-        stem = path.name[: -len(_RAW_CAPTURE_SUFFIX)]
-        timestamp = _parse_timestamp(stem)
-        if timestamp is not None:
-            return (1.0, timestamp.timestamp())
-        return (0.0, _mtime(path))
+    stem = path.name[: -len(_RAW_CAPTURE_SUFFIX)]
+    timestamp = _parse_timestamp(stem)
+    if timestamp is None:
+        return (0.0, _mtime(path), 0)
+    tail = stem.rsplit("_", 1)[-1]
+    return (1.0, timestamp.timestamp(), int(tail) if tail.isdigit() else 0)
 
-    files = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=sort_key, reverse=True)
+
+def _prune_raw_captures(dir_path: Path, keep: int) -> None:
+    """Keep only the newest `keep` files in the ring, oldest deleted first. Newest is
+    `_ring_sort_key`'s answer -- see it for why the sequence number is in there."""
+    files = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=_ring_sort_key,
+                   reverse=True)
     for stale in files[keep:]:
         with contextlib.suppress(OSError):
             stale.unlink()
@@ -225,6 +241,23 @@ def raw_capture_path_if_exists(dir_path: Path, stem: str) -> Path | None:
     return path if path.is_file() else None
 
 
+def list_raw_captures(dir_path: Path) -> list[str]:
+    """The stems in the ring at `dir_path`, newest first. Empty if there is no such
+    directory -- a ring nothing has ever been written to is "nothing kept", not an error,
+    the same tolerance `list_entries` extends to an empty `dataset/`.
+
+    `_ring_sort_key`, the same key `_prune_raw_captures` uses, so "newest" means the same
+    thing to a reader as it does to the pruner -- `ptt recover` decoding a different file
+    from the one the ring considers newest would be a small and thoroughly confusing bug.
+    """
+    dir_path = Path(dir_path)
+    if not dir_path.is_dir():
+        return []
+    files = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=_ring_sort_key,
+                   reverse=True)
+    return [path.name[: -len(_RAW_CAPTURE_SUFFIX)] for path in files]
+
+
 def read_raw_capture(dir_path: Path, stem: str | None = None) -> np.ndarray:
     """The inverse of `write_raw_capture`: `stem`'s file in the ring at `dir_path`, or --
     when `stem` is None -- the newest file currently in the ring. Raises like any ordinary
@@ -233,10 +266,7 @@ def read_raw_capture(dir_path: Path, stem: str | None = None) -> np.ndarray:
     """
     dir_path = Path(dir_path)
     if stem is None:
-        def sort_key(path: Path) -> datetime:
-            return _parse_timestamp(path.name[: -len(_RAW_CAPTURE_SUFFIX)]) or datetime.min
-
-        candidates = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=sort_key,
+        candidates = sorted(dir_path.glob(f"*{_RAW_CAPTURE_SUFFIX}"), key=_ring_sort_key,
                             reverse=True)
         if not candidates:
             raise FileNotFoundError(f"no raw captures in {dir_path}")

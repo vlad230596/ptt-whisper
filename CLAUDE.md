@@ -12,8 +12,10 @@ whether this checkout is behind `origin/main` — described below, and switchabl
 User-facing documentation is [README.md](README.md); ideas not yet done are in
 [BACKLOG.md](BACKLOG.md); installing on another machine is
 [deploy/DEPLOY.md](deploy/DEPLOY.md); everything known about running a second local model
-to clean up the transcript is [LOCAL_LLM.md](LOCAL_LLM.md), and none of it is wired into
-the app. This file is the working context: what must not be
+over the transcript -- rewriting it, and since 2026-09-08 flagging what looks mis-heard in
+it -- is [LOCAL_LLM.md](LOCAL_LLM.md). Both of those live behind the review window's
+experimental Cleanup tab and nowhere near the dictation path; nothing there edits a
+dictation by itself. This file is the working context: what must not be
 broken, and why each decision is what it is.
 
 ## Goals and hard constraints
@@ -67,13 +69,15 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1412 unit + integration tests, pytest  (all green)
+├─ tests\             1499 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
 ├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 2)
 ├─ logs\              pushtotalk.log (rotating) + update.log + update_state.json (see the update check)
+│  ├─ raw_captures\   the exact float32 capture of the last RAW_CAPTURE_KEEP dictations
+│  └─ failed_captures\ the same, for dictations that could not be transcribed -- `ptt recover`
 ├─ assets\            generated .ico files (idle, recording, update-badged)
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
 ├─ .gitattributes     one line: export-subst on pushtotalk/_build_stamp.txt (see version.py)
@@ -2240,6 +2244,92 @@ app's only reason to take the dependency. It accepts a local `.gguf`, an https U
 `owner/repo:file.gguf` form the model cards use, downloads to `<name>.part` and renames,
 so an interrupted download is never offered as an installed model.
 
+### The Cleanup tab has a second prompt that finds mistakes instead of fixing them (2026-09-08)
+The owner's ask, and the failure behind it: *"не для исправления, а для подсветки ошибок
+... оно по смыслу выпадает, но агент, который правит, он это молча просто пропускает,
+потому что не задумывается над смыслом."* The two artifacts they named, from
+`dataset/ptt_20260908_000738_1`: **«смотреть на такие помолчания»** where «по умолчанию»
+was said, and **«В отеле, если я купил на 3000, но в магазине не оказалось товаров»**
+where «второе» was said. A rewrite pass reads for fluency and both of those are fluent, so
+it leaves them exactly as they are -- and the transcript keeps saying that hotels are the
+default. Asking whether a sentence *means* anything is a different question, so it is a
+different prompt, and it changes nothing.
+
+**Two prompts, one Run, one model in VRAM.** `llmclean.FLAG_PROMPT` alongside
+`SYSTEM_PROMPT`, a `Rewrite` / `Flag mistakes` radio on the tab, and the same
+`llama-server` child, the same lifecycle, the same worker thread. No second server and no
+second settings key: the mode is a transient choice like the prompt text next to it.
+
+**Chunk size is the feature, and it is a recall knob rather than a token budget.** The
+transcript is 2162 characters -- ~700 tokens, comfortably inside `LLM_CTX` -- and reading
+it whole still fails. Swept on that recording, 3 greedy repeats per arm, counting how
+often *both* named artifacts came back: **400 characters 3/3; 700, 1000, 1400 and
+whole-text all 0/3**, every failing arm missing the same one («в отеле», the one that
+needs the model to think about meaning rather than spelling). A model handed the whole
+recording skims it; handed a paragraph it reads it. The cost is precision -- 26 findings
+against 10 -- and 15.4 s against 4.3 s. Recall is the right side to buy on for something
+whose job is to catch the eye: a miss is invisible, a false positive is one glance.
+
+**How steep that is caught a bug in this code before the acceptance run did.** The first
+`split_chunks` packed pieces up to *and slightly past* 400 characters, producing 5 pieces
+where the swept chunker made 7 of the same recording -- and scored **0/3**, the 700-char
+arm's failure exactly. `LLM_FLAG_CHUNK_CHARS` is a **ceiling**, not a target, there is a
+test that pins it, and the config comment says which sizes were measured not to work.
+
+**Three things about the prompt are measured, and two of them are negative results.**
+
+* **Prohibitions suppress the work -- the same finding as `SYSTEM_PROMPT`, on a different
+  task.** Two stricter variants telling the model that colloquialisms, numbers and English
+  terms are normal speech roughly halved the false positives and **both stopped finding «в
+  отеле»**. The shipped prompt does not forbid those categories and a test asserts it
+  still does not, so tightening it means re-running the sweep.
+* **Few-shot examples backfire against a fenced input.** A variant carrying two worked
+  examples reported *its own examples* as findings in the transcript, twice. Removed.
+* **The "вероятно сказано" column earns its place by improving where the model points, not
+  by being right.** Asking for a replacement cut false positives from 14 to 5, because a
+  spurious flag is hard to name a replacement for. The guesses themselves are frequently
+  wrong -- «паузы» for «помолчания», «отель» for «в отеле» -- so the window calls it a
+  guess, and nothing in this pass edits anything.
+
+**Nothing new crosses a thread boundary.** `flag()` is a third `_LlmJob.kind` on the
+existing worker, writing fields the render thread reads back, `done` last -- the contract
+`_Run` and the rewrite job already had. Its progress callback carries four numbers rather
+than two (`tokens, expected, piece, pieces`), because "piece 2 of 8" is the honest half of
+a bar whose token estimate is a guess.
+
+**The result is a list, and the highlight is a view of it** -- the same split the rewrite
+side already made after the owner reported that they could not copy a diff. The read-only
+pane holds one line per finding (quote, guess, reason) and is what Copy copies; the
+checkbox swaps in the source with the flagged spans painted amber, through the existing
+`_C_OUT_HOST` child window. `textdiff.mark` produces those runs in the same
+`[(kind, display)]` shape `word_diff` does, so `wrap` and the painting code cannot tell
+which produced what they are drawing.
+
+**A span is an offset into the text as it was, so editing the source drops them.** One
+keystroke in the Source box slides every highlight onto the wrong word, and pointing
+confidently at the wrong word is worse than showing nothing -- so `_on_llm_source_changed`
+clears the findings and the pane goes back to saying nothing until the next Run. Switching
+modes deliberately does *not* clear anything: looking at the same answer the other way
+round is the obvious thing to try, and it must not cost a second run.
+
+**A quote that cannot be found in the text is kept, not dropped.** Models paraphrase
+instead of copying (one run wrote «дай добавим» for «давай добавим»), and such a finding
+usually points at something real -- it just cannot be highlighted. `Finding.located` keeps
+the two cases apart, the list says `[not found in the text]`, and the stats line counts
+them separately, so the highlighted view and the list can never silently disagree.
+
+**What this is measured to do, and what it is not.** On the recording the owner named, all
+four of its known artifacts come back 3/3 (26 findings, 8 pieces, 15.4 s); on their own
+dictation about this task, 3/3 (8 findings, 3.6 s); on a 146-character control with nothing
+wrong with it, 3 findings, all punctuation quibbles. So it is roughly **one flag per 80
+characters** -- it points at the right places and at plenty of others. And the two named
+artifacts are not found equally well, which the 3/3 hides: «помолчания» comes back as
+exactly those ten characters, while «в отеле» comes back all three times as the same
+160-character clause with a guess about «2,5», a different part of the same sentence. The
+right sentence, the wrong reason. That funds a person scanning for where to look, which is
+what stage one is; it does not fund an edit, which is why LOCAL_LLM.md's "this is a bench,
+not a feature that edits your dictations" still stands for both prompts.
+
 ### "A new version" means commits on `origin/main`, not a release (2026-09-07)
 The owner's ask: *"я хочу уведомление, ну или хотя бы да, в идеале значочек, что есть
 новая версия, периодически ее проверять на гитхабе."* The cadence is theirs too — **at
@@ -2546,7 +2636,225 @@ no-upstream, no-`.git`), cross-checked against `git rev-list --left-right --coun
 the dirty refusal and the two "not while dictating" refusals with nothing spawned. **The
 real end-to-end apply — an actual `uv sync` and an actual stop/start of the owner's running
 instance — is unverified**, deliberately: running it would have stopped a live instance and
-changed a working tree holding three tasks' worth of uncommitted work.
+changed a working tree holding three tasks' worth of uncommitted work. **The first real one
+failed at the restart, on the one step that gap covered — see the next decision.**
+
+### The restart at the end of an update launched the wrong interpreter (2026-09-07)
+The first real `ptt update --apply` the owner ran did everything except come back.
+Reported as *"судя по всему само обновление не прошло. Окно закрылось, где были всякие
+команды, значка я не вижу"* — and the update had in fact **succeeded**: `logs/update.log`
+records the fast-forward `e7d20a7..1a56a53`, eleven files changed, `uv sync` clean, and
+then `starting PushToTalk again: the process was launched but never registered its window`.
+That log had **not one line** about the attempt. No tray icon, because there was no app.
+
+**`pythonw()` asked `sys.prefix`, and the updater is the one caller for which that is not
+this project's venv.** The decision above runs `apply()` on the **base** interpreter on
+purpose, so `uv sync` is not replacing files its own interpreter holds open. From there
+`Path(sys.prefix) / "Scripts" / "pythonw.exe"` does not exist, so the old second candidate
+won: `Path(sys.executable).with_name("pythonw.exe")` — the **base** `pythonw.exe`, which
+has none of this project's packages. So the restart launched PushToTalk outside its venv,
+where it died on `ModuleNotFoundError: No module named 'av'` importing `archive`.
+
+**Three separate things then conspired to make it leave no evidence at all**, and that is
+the part worth remembering:
+
+* The traceback went to `service.start()`'s `stderr=subprocess.DEVNULL`.
+* A failed import is a **clean non-zero exit**, not an access violation, so unlike the
+  MSVC crash two decisions above there is no `APPCRASH` in the Event Log — checked, the
+  Application log has nothing for that minute.
+* `setup_logging()` was the first statement of `app.main()`, i.e. **after** every
+  module-level import in `app.py`. So the one thing that could have recorded it had not
+  been reached.
+
+**Diagnosed by bisecting the interpreter rather than by reading.** A plain stop-then-start
+from the venv python succeeds in 0.6 s, so the first suspicion — that `stop()` returns as
+soon as the tray *window* is gone while the dying process still holds the single-instance
+mutex — was measured and cleared: the window goes at 18 ms, the mutex is free at 114 ms and
+the process is gone at 143 ms, against ~400 ms before a new process reaches
+`claim_single_instance()`, and interpreter teardown is 25 ms whether or not dearpygui and
+sounddevice are loaded. Running the actual failing step, `updater._restart`, from the
+**base** interpreter reproduced it exactly — 20.1 s and a failure — and printing
+`pythonw()` from both interpreters showed the split outright: the venv's own
+`pythonw.exe` from the venv, the uv-managed base one from the base. Launching that second
+one by hand printed the `import av` traceback that `start()` had been swallowing. After
+the fix the same `_restart` takes **0.6 s** and leaves a running instance.
+
+**The fix is three parts, because the cause and the silence are different bugs.**
+
+* **`pythonw()` asks the project, not the process.** Current environment first *but only
+  when `sys.prefix != sys.base_prefix`*, so a developer running out of another venv still
+  gets their own; then `service.VENV_DIR` (`PROJECT_ROOT/.venv`, where `uv sync` puts it),
+  which is the answer the base interpreter needs; then the interpreter's own sibling,
+  which is right for a genuine non-venv install and is now only reached when this project
+  has no venv at all. All four callers — `start()`, `autostart_command()`, `status()` and
+  `App._spawn_review()` — wanted the venv, so the fix is in the one function.
+* **`start()` watches the child, not only the clock.** It keeps the `Popen` and reports
+  `pythonw.exe exited with code 1 before registering its window -- it was started from
+  <path>`, naming the interpreter and telling the reader to run it by hand if the log is
+  empty. **0.21 s instead of 20 s**, measured by pointing it back at the base interpreter.
+  Polling the handle is safe because the trampoline `pythonw()` returns *stays alive as
+  the parent* of the real interpreter for the app's whole life — confirmed in the process
+  tree, and the same fact `App._stop_review_process` already relies on — and the window is
+  re-checked once after a signalled poll, so a uv layout whose trampoline exited early
+  cannot turn a working start into a reported failure.
+* **`setup_logging()` moved into `logsetup.py` so `cli._run` can call it *before*
+  importing `app`.** Stdlib plus `config` only, and there are tests pinning that, because
+  an import in there that could fail is an import ahead of the log file it exists to open.
+  The import of `app` is now inside a `try` that logs the traceback and re-raises.
+  Verified against the real failure: the `ModuleNotFoundError` is in `pushtotalk.log` with
+  its full traceback. It is idempotent, since `app.main()` still calls it for every other
+  way `main()` is reached, and two `RotatingFileHandler`s on one file would double every
+  line and give two handlers the same file to rotate.
+
+This is the third time in this file that "the first loader / the current process wins"
+has been the bug — after CTranslate2's `cublas64_12.dll` and the MSVC runtime base name.
+The general lesson is the same one: **what this process happens to have is not what the
+next process needs.**
+
+### A dictation that fails keeps its audio, and a lost CUDA context says so (2026-09-09)
+Reported from ordinary use: *"я надиктовал 5 минут назад существенный объём текста, но
+после диктовки появилось окно, что не получилось что-то сделать с cuda"* — and the
+dictation was nowhere. The owner's facts all checked out, and the reason all three of
+them were true at once is that **three separate defects lined up**, each of which alone
+would have cost only a little.
+
+**What happened.** The machine slept at 03:07:14 and resumed at 03:07:17, then suspended
+and resumed again at 09:08:03 (Kernel-Power 42/107/130 in the System log). The app had
+been running since 23:26 the previous night with CUDA long since initialised — it loaded
+the model at 23:35 and unloaded it at 01:14. At 09:19:26 the owner pressed F1, spoke for
+**57 seconds**, and got
+
+    RuntimeError: CUDA failed with error unknown error
+
+A suspend invalidates every CUDA context in every live process and there is no way back
+*in that process*: the context is destroyed, not faulted, and CTranslate2 exposes nothing
+that could rebuild it. A new process is fine, which is exactly why `nvidia-smi` showed a
+perfectly healthy GPU (1364 MiB used, 0%) minutes later and why nothing looked wrong.
+
+**Defect 1: the audio was thrown away, and that is the expensive one.**
+`_transcribe()`'s first statement was `_ensure_model()`, ahead of the raw-capture write —
+for no reason beyond the order the two features had been written in. The raw capture is a
+copy of bytes already in memory and depends on the model for nothing, so a load that
+raised left the function before anything reached the disk: no `dataset/` entry (there is
+no transcript to build one from), no raw capture, nothing to re-decode after the restart
+that fixed the GPU. **Audio is the only thing on this path that cannot be recomputed**, so
+it is now written before anything that can fail.
+
+**And the ring alone is not enough, which is the part that needed a second mechanism.**
+`raw_capture_keep` defaults to **2**, and the first thing anybody does when a dictation
+fails is dictate it again — two retries and the lost recording has been pruned away by the
+attempts to replace it. So a failed dictation is also written to `cfg.FAILED_CAPTURE_DIR`
+(`logs/failed_captures/`, `FAILED_CAPTURE_KEEP = 5`), a ring only another failure can
+displace. It needs **no new archive code**: `archive.write_raw_capture` already takes the
+directory and the depth as arguments, so it is the same tested writer, pruner and WAV
+codec pointed somewhere else. Deliberately independent of `raw_capture_keep`, including
+when that is 0: what somebody opts out of there is debug data about *successful*
+dictations, whose audio is in `dataset/<stem>.mp3` for good anyway — a failed dictation's
+audio is here or nowhere. `FAILED_CAPTURE_KEEP = 0` opts out of this one.
+
+`ptt recover` is the other end: it decodes the newest kept capture (or a named stem, or
+`--list`s them) with **a fresh engine of its own**. That last part is not laziness — the
+failure this exists for is a context destroyed in *another* process, so borrowing a
+running instance's model the way the review window does would be asking the one process
+that cannot decode anything. It is a console command rather than a place in the review
+window because that window browses `dataset/`, and a dictation with no transcript has no
+entry there — which is the whole reason its audio needed rescuing.
+
+**Defect 2: the app knew 1.9 seconds in and said nothing for the other 55.** The
+key-down load's failure was silent *by documented design*, on the reasoning that
+"`_ensure_model` is about to report the same failure where it belongs, and two banners
+for one problem is one too many". That reasoning holds only while the load might still
+succeed. Here the two banners are not two for one problem — they are **55 seconds apart**,
+and the first one is the only one that can stop somebody talking. A failed key-down load
+is now a red banner with `timeout_ms=0`, so it stays for the rest of the recording.
+Cancelling live mode is the right trade rather than a cost: an elapsed counter over a
+dictation that cannot be decoded is the least useful thing that could be on that screen.
+The success case stays silent, for the reason it always was.
+
+That banner needed one ordering change to be reliable. `_status()` is an ordinary `show()`
+and an ordinary show *cancels live mode*, so with `_begin_model_load()` called before
+`_show_recording()` there was a window — narrow, but real — in which a load failing early
+had its banner immediately painted over by the recording line. Both calls are
+non-blocking state writes plus a `PostMessage`, so `_begin_model_load()` moved *after*
+`_show_recording()`: the load loses microseconds of overlap and gains a guaranteed
+ordering. **It still reports and never cancels the recording**, the same rule the silence
+warning follows — `_ensure_model` retries at key-up and a failure that has cleared
+meanwhile still produces the transcript.
+
+**Defect 3: the process stayed indistinguishable from a healthy one.** Tray icon,
+tooltip, hotkey — all alive; only dictating into it revealed otherwise, and "idle" (which
+`_finish_recording`'s `finally` writes immediately after the failure) is a claim that the
+next F1 will work. So `asr.CudaContextLost` exists, `App._cuda_lost` latches it once and
+never clears it, and four things change while it is set: `_tooltip` replaces the state
+outright (it outranks even the update news), the tray's Restart line reads "Restart
+(required — GPU context lost)", `_ensure_model` **raises instead of loading**, and
+`_begin_model_load` starts nothing. The latch is one-way because there is no in-process
+recovery: every later load fails identically, and rediscovering that costs ~2 s in front
+of a dictation plus a banner naming a library error instead of the one action that helps.
+
+**The classification is narrow, and what is kept out of it is the safety property.**
+`asr.is_cuda_context_lost` matches the message, because that is all there is — CTranslate2
+raises a plain `RuntimeError` with `cudaGetErrorString()` interpolated in and no error code
+to switch on. **Only `unknown error` is observed here**; the rest of `_CUDA_CONTEXT_LOST`
+is the same class of failure named by CUDA's own taxonomy, included because a machine that
+sleeps can produce any of them. Deliberately *not* matched: `out of memory` (transient —
+another process freeing VRAM fixes it, so it must stay retryable),
+`CUBLAS_STATUS_NOT_SUPPORTED` (the sm_120 int8 gap — a configuration problem a restart
+reproduces exactly), and `no CUDA-capable device is detected` (a different sentence to say
+to somebody than "it slept"). Each of those would be actively misdiagnosed by the restart
+advice a match triggers, and two would have their real fix hidden by it.
+
+`transcribe()` is wrapped as well as `load()`, and not for symmetry: under
+`MODEL_POLICY="always"` a model built before the machine slept is still `ready` afterwards,
+so there is no load left to fail and the dead context surfaces on the **decode**. The
+generator drain is inside that handler rather than after it, because faster-whisper decodes
+lazily and the failure lands on the first `generate()` — i.e. while the loop pulls, not at
+the call that created it.
+
+**Restarting became reachable without a console.** `service.spawn_restart()` +
+`_ACTION_RESTART` + a tray line above Quit — a separate process for the same mechanical
+reason `updater.spawn_apply` is one (the first thing `restart()` does is `stop()`, and the
+instance cannot wait for its own death and then start a replacement). Unlike the updater it
+gets **no** console (one `stop()` and one `start()`, both of which already log) and the
+venv's own `pythonw()` rather than the base interpreter, since nothing here touches
+`.venv`. It refuses over a dictation exactly as `_show_update` does — **except** when
+`_cuda_lost` is latched, where `_busy` is routinely set (the failure surfaces *inside* a
+dictation, so the click that follows the banner arrives while the worker is still finishing
+that one off) and there is nothing left to protect anyway.
+
+**One small correctness fix came out of testing this.** `_ring_sort_key` now includes the
+stem's trailing sequence number. `_parse_timestamp` resolves to whole seconds and threw
+`_<seq>` away, so the order of two same-second captures was whatever `glob` returned and
+the pruner deleted an arbitrary one of them — and for `FAILED_CAPTURE_DIR` that could be
+the file somebody is about to run `ptt recover` on. The sequence number exists for exactly
+this (`App._next_seq`). The listing and the pruner now share one key, so they cannot
+disagree.
+
+**What was verified for real, and what was not.** The tray menu was read back off the
+screen through the live Win32 popup (`MN_GETHMENU` + `GetMenuStringW`, the technique the
+version work already used): nine items, `Restart` at position 7, enabled, above `Quit`.
+`ptt recover` was run against two genuine captures from the previous night's dictations
+and decoded `ptt_20260909_001433_9` to text **byte-identical to the log line that
+dictation produced** — real model load, real GPU. The whole failure path was then driven
+through the real `App` with the real recorder and a `model_dir` pointed at an empty
+directory: 4.2 s of real microphone audio (rms 0.00625) landed in
+`logs/failed_captures/`, the key-down banner went up mid-recording with `timeout=0`, the
+final banner named the stem and `ptt recover`, no `dataset/` entry was written, and
+`_cuda_lost` correctly stayed unlatched — that failure is a missing `model.bin`, not a
+dead context. **Not verified:** the resume-induced failure itself, which needs the machine
+to sleep; and the clipboard half of `ptt recover`, because this session's tooling is
+denied both `OpenClipboard` and `SendInput` (GLE 5), so what got exercised there was the
+degradation path rather than the success one.
+
+**Two flaws were found by running it rather than by reading it**, which is the argument
+for having run it. `ptt recover` printed the transcript before copying it, and `print()`
+of a Russian transcript raised `UnicodeEncodeError` on a cp1252 stdout — taking the whole
+command down *after* a successful 3 GB model load and decode, with the words in memory and
+nowhere to go. The clipboard now comes first (it is the half that carries the text exactly)
+and `_print_text` degrades to replacement characters instead of raising. And the failure
+banner said "run `ptt recover` after the restart" for every failure, which tells somebody
+whose `model_dir` is merely wrong to restart for nothing; the restart advice belongs only
+to the lost-context message, which already carries it.
 
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
@@ -2574,7 +2882,7 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 1412 tests, ~33 s
+uv run pytest                        # 1499 tests, ~49 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
 ptt doctor                           # environment, GPU, model, microphone
@@ -2710,6 +3018,20 @@ on live speech.
 - **Not every device can be metered.** A Bluetooth headset on this machine fails to open
   under WDM-KS (`WdmSyncIoctl ... GLE 0x48F`) with COM initialised and everything else
   right; the chooser reports it in the window rather than pretending it is silent.
+- **A suspend destroys the running instance's CUDA context, and nothing detects it in
+  advance.** Confirmed 2026-09-09, from ordinary use, on a machine that sleeps nightly:
+  the first dictation after a resume dies with `CUDA failed with error unknown error` and
+  no load in that process can ever succeed again. It is now *named* rather than reported
+  as a library error (`asr.CudaContextLost`), the audio survives it (`logs/failed_captures/`
+  + `ptt recover`) and the tray asks for the restart that fixes it — see the decision
+  above. What is still not solved, deliberately: it is only discovered when a dictation
+  meets it. A `WM_POWERBROADCAST`/`PBT_APMRESUMESUSPEND` hook would let the app unload
+  pre-emptively on resume and reload clean on the next dictation, which under the default
+  `"cached"` policy would make the whole failure invisible; it is not built, has not been
+  measured, and would need testing across sleep, hibernate and modern standby before it
+  could be trusted — BACKLOG item 30 has the design, the three reasons it did not ship on
+  that reasoning alone, and how to tell whether it is worth the measurement. Restarting
+  after a resume avoids it entirely in the meantime.
 - **The review window's process survives a crash of PushToTalk.** It is ended by
   `App._stop_review_process` on a clean quit; if the app is killed instead, the hidden
   window stays behind with nothing left to raise it (its own F2 lives in the app that

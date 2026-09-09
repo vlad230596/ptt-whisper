@@ -248,3 +248,162 @@ def test_clear_llm_override_goes_back_to_unconfigured(tmp_path: Path) -> None:
     settings.set_llm_override(override, llm_model="m.gguf")
     assert settings.clear_llm_override(override=override)
     assert settings.effective_llm_model(override)[0] is None
+
+
+# ------------------------------------------------------------------ the flag prompt
+
+def test_the_flag_prompt_fences_the_transcript_as_data() -> None:
+    """Same reason as the cleanup prompt: these dictations are instructions at an agent,
+    and one of the two recordings this pass was tuned against literally asks for a
+    feature to be built. Without the fence the model builds it instead of reading it."""
+    assert "<t>" in llmclean.FLAG_PROMPT and "</t>" in llmclean.FLAG_PROMPT
+    assert "ДАННЫЕ" in llmclean.FLAG_PROMPT
+
+
+def test_the_flag_prompt_asks_for_a_guess_column() -> None:
+    """The three-column format is what cut false positives from 14 to 5 -- see the
+    comment above FLAG_PROMPT. Losing the middle column silently would give a pass that
+    still runs and flags twice as much."""
+    assert llmclean.FLAG_PROMPT.count("|") >= 2
+    assert "вероятно сказано" in llmclean.FLAG_PROMPT
+
+
+def test_the_flag_prompt_does_not_forbid_the_categories_that_suppressed_recall() -> None:
+    """Two stricter variants that told the model to ignore colloquialisms, numbers and
+    English terms both stopped finding the harder of the two artifacts. This pins the
+    negative result: whoever tightens this prompt has to re-run the sweep."""
+    for banned in ("разговорные обороты", "английские термины", "числа"):
+        assert banned not in llmclean.FLAG_PROMPT
+
+
+def test_flagging_and_rewriting_are_different_prompts() -> None:
+    assert llmclean.FLAG_PROMPT != llmclean.SYSTEM_PROMPT
+
+
+# ------------------------------------------------------------------ split_chunks
+
+def test_chunk_offsets_are_exact_indexes_into_the_source() -> None:
+    """The offsets are what let a finding be located in its own piece rather than in the
+    first place the same words happen to appear, so a drifting offset is a wrong
+    highlight rather than a crash."""
+    text = "Первое предложение. Второе предложение. Третье предложение. И четвёртое."
+    for offset, piece in llmclean.split_chunks(text, 25):
+        assert text[offset:offset + len(piece)] == piece
+
+
+def test_chunks_stay_near_the_measured_size() -> None:
+    """LLM_FLAG_CHUNK_CHARS is a recall measurement, not a token budget: 700 characters
+    already failed in the sweep. A piece that quietly grew to twice the target would be
+    running a configuration that was measured not to work."""
+    text = " ".join(f"Предложение номер {i}." for i in range(200))
+    pieces = llmclean.split_chunks(text, 400)
+    assert pieces and all(len(piece) <= 400 for _offset, piece in pieces)
+
+
+def test_an_unpunctuated_run_is_still_split() -> None:
+    """The transcripts this pass is for are the ones that lost their full stops -- the
+    whole recording is then one "sentence", and a sentence-only split would hand the
+    model the whole thing and reproduce the failing configuration."""
+    text = "слово " * 400
+    pieces = llmclean.split_chunks(text, 400)
+    assert len(pieces) > 1
+    assert all(len(piece) <= 400 for _offset, piece in pieces)
+
+
+def test_a_short_transcript_is_one_chunk() -> None:
+    assert llmclean.split_chunks("Короткая диктовка.", 400) == [(0, "Короткая диктовка.")]
+
+
+def test_an_empty_transcript_produces_no_chunks() -> None:
+    assert llmclean.split_chunks("   ", 400) == []
+
+
+# ------------------------------------------------------------------ parse_findings
+
+SOURCE = ("В принципе, мне не сильно интересно смотреть на такие помолчания. "
+          "Я думаю, надо выключить.")
+
+
+def test_a_finding_is_located_in_the_source() -> None:
+    found, = llmclean.parse_findings("помолчания | по умолчанию | нет такого слова",
+                                     SOURCE)
+    assert found.quote == "помолчания"
+    assert found.guess == "по умолчанию"
+    assert found.reason == "нет такого слова"
+    assert SOURCE[found.start:found.end] == "помолчания"
+    assert found.located
+
+
+def test_a_quote_is_located_case_insensitively() -> None:
+    """The model lower-cases what it copies about half the time, and a span that failed
+    to locate for that reason would drop a real finding out of the highlighted view."""
+    found, = llmclean.parse_findings("в принципе | -- | оборот", SOURCE)
+    assert SOURCE[found.start:found.end] == "В принципе"
+
+
+def test_a_paraphrased_quote_is_kept_but_not_located() -> None:
+    """It usually points at something real; it just cannot be highlighted. Dropping it
+    would make the count disagree with what the model actually said."""
+    found, = llmclean.parse_findings("что-то про молчание | тишина | не по смыслу",
+                                     SOURCE)
+    assert not found.located and found.start is None
+
+
+def test_the_hint_picks_the_occurrence_in_the_piece_that_reported_it() -> None:
+    """A word repeats across a long dictation; the one the model was looking at is the
+    one in its own chunk. Without the hint every repeat highlights the first occurrence."""
+    text = "по умолчанию раз. Много других слов посередине тут. по умолчанию два."
+    second = text.rindex("по умолчанию")
+    found, = llmclean.parse_findings("по умолчанию | -- | подозрительно", text,
+                                     offset=second - 5)
+    assert found.start == second
+
+
+def test_a_hint_past_the_only_occurrence_still_finds_it() -> None:
+    """The hint is where to start looking, not a requirement -- a model quoting across a
+    chunk boundary must not silently lose its span."""
+    found, = llmclean.parse_findings("помолчания | -- | нет слова", SOURCE, offset=999)
+    assert found.located
+
+
+def test_an_all_clear_answer_is_no_findings() -> None:
+    assert llmclean.parse_findings("OK", SOURCE) == []
+    assert llmclean.parse_findings("ОК.", SOURCE) == []
+
+
+def test_prose_and_bullets_around_the_lines_are_tolerated() -> None:
+    raw = ("Вот что я нашёл:\n"
+           "- помолчания | по умолчанию | нет такого слова\n"
+           "2) выключить | отключить | оборот\n"
+           "Больше ничего.")
+    quotes = [f.quote for f in llmclean.parse_findings(raw, SOURCE)]
+    assert quotes == ["помолчания", "выключить"]
+
+
+def test_a_repeated_finding_is_reported_once() -> None:
+    """A model on a long text repeats itself freely -- one run in measurement emitted its
+    whole list three times over."""
+    raw = "помолчания | по умолчанию | нет слова\nПомолчания | по умолчанию | нет слова"
+    assert len(llmclean.parse_findings(raw, SOURCE)) == 1
+
+
+@pytest.mark.parametrize("cell", ["-", "--", "—", "?", "прочерк", "нет"])
+def test_no_guess_is_recorded_as_no_guess(cell: str) -> None:
+    """The prompt offers a way to say "I have no idea", and a finding carrying "прочерк"
+    as its guess would show that word to the owner as if it were a word to paste."""
+    found, = llmclean.parse_findings(f"помолчания | {cell} | нет слова", SOURCE)
+    assert found.guess == ""
+
+
+def test_a_two_column_answer_is_read_as_quote_and_reason() -> None:
+    """A model that drops the middle column is answering the older two-column shape, and
+    what it dropped is the guess, not the reason."""
+    found, = llmclean.parse_findings("помолчания | нет такого слова", SOURCE)
+    assert found.guess == "" and found.reason == "нет такого слова"
+
+
+def test_findings_report_whether_they_can_be_highlighted() -> None:
+    result = llmclean.FlagResult(
+        findings=[llmclean.Finding("a", start=0, end=1), llmclean.Finding("b")],
+        ms=1.0, chunks=1, in_tokens=1, out_tokens=1)
+    assert [f.quote for f in result.located] == ["a"]

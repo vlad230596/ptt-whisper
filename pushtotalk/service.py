@@ -21,6 +21,7 @@ import sys
 import time
 import winreg
 from pathlib import Path
+from typing import Callable
 
 from . import winapi as W
 from .tray import CLASS_NAME
@@ -62,8 +63,13 @@ CREATE_NEW_CONSOLE = 0x00000010
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+# The project's own virtual environment, which is where `uv sync` puts it and therefore
+# where every launch here has to look. Not `sys.prefix`: see `pythonw()`.
+VENV_DIR = PROJECT_ROOT / ".venv"
+
+
 def pythonw() -> Path:
-    """The windowed interpreter of the environment we are running in.
+    """The windowed interpreter that can *run this application*.
 
     "Windowed" is the intent, not a guarantee. Under uv this path is a trampoline
     compiled for the *console* subsystem which re-execs the base `python.exe` -- verified
@@ -72,13 +78,37 @@ def pythonw() -> Path:
     and the *console* `python.exe` at that, not its pythonw sibling.
     So a caller must not assume launching this shows nothing; see the flag note above,
     and `cli`'s `--hide-console` for the launches that cannot pass creation flags at all.
+
+    **It asks the project, not `sys.prefix`, and that is a bug this shipped rather than a
+    preference (2026-09-07).** `sys.prefix` is the environment *this* process happens to
+    run in, and there is one caller for which those two are not the same: `ptt update
+    --apply` runs deliberately on the **base** interpreter (see `base_python()`), so that
+    `uv sync` is not replacing files its own interpreter holds open. From there
+    `Path(sys.prefix) / "Scripts" / "pythonw.exe"` does not exist and the old second
+    candidate, `Path(sys.executable).with_name("pythonw.exe")`, *does* -- the base
+    `pythonw.exe`, which has no site-packages of ours. So the restart at the end of a
+    successful update launched PushToTalk outside its venv, where it died on
+    `ModuleNotFoundError: No module named 'av'` while importing `archive`. That import is
+    ahead of `setup_logging()`, so it left **no line at all** in `pushtotalk.log`, no
+    Event Log entry (a clean exit is not a crash) and no window -- which is exactly what
+    `start()` then reported, 20 s later, pointing at an empty log. Reproduced by running
+    `updater._restart` from the base interpreter, and confirmed by launching that
+    interpreter by hand and reading the traceback `start()` sends to DEVNULL.
+
+    So: the current environment first, but only when it really is a venv, so that a
+    developer running out of some other one keeps getting their own; then the project's
+    `.venv`, which is the answer the base interpreter needs; then the interpreter's own
+    sibling, which is right for a non-venv install and is only reached when this project
+    has no venv at all.
     """
-    candidate = Path(sys.prefix) / "Scripts" / "pythonw.exe"
-    if candidate.is_file():
-        return candidate
-    candidate = Path(sys.executable).with_name("pythonw.exe")
-    if candidate.is_file():
-        return candidate
+    candidates = []
+    if sys.prefix != sys.base_prefix:  # we are inside a venv -- use it
+        candidates.append(Path(sys.prefix) / "Scripts" / "pythonw.exe")
+    candidates.append(VENV_DIR / "Scripts" / "pythonw.exe")
+    candidates.append(Path(sys.executable).with_name("pythonw.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
     return Path(sys.executable)  # last resort: a console will flash
 
 
@@ -178,25 +208,50 @@ def reachable(pid: int) -> tuple[bool, str]:
 
 # ------------------------------------------------------------------ lifecycle
 def start(timeout: float = 20.0) -> tuple[bool, str]:
+    """Launch the app in the background and wait until it registers its tray window.
+
+    **It watches the child for death, not only the clock, and that is a diagnostic fix
+    rather than a nicety (2026-09-07).** An app that dies before `setup_logging()` --
+    which every module-level import in `app.py` is ahead of, so any missing package, any
+    broken CUDA library, any `pin_msvc_runtime` failure -- leaves nothing whatsoever
+    behind: its traceback goes to the DEVNULL below, a clean non-zero exit writes no
+    Event Log entry, and the old code sat out the full `timeout` and then pointed at a
+    `pushtotalk.log` with not one line about the attempt. That is exactly how the
+    `pythonw()` bug documented above stayed invisible. Polling the handle is safe because
+    the trampoline that `pythonw()` really points at *stays alive as the parent* of the
+    real interpreter for the whole life of the app (checked in the process tree, and it
+    is the same fact `App._stop_review_process` relies on), so a signalled handle means
+    the app is genuinely gone. The window is still re-checked once afterwards, so a uv
+    layout where the trampoline did exit early cannot turn a working start into a
+    reported failure.
+    """
     if is_running():
         return False, "already running"
     interpreter = pythonw()
-    subprocess.Popen(
+    proc = subprocess.Popen(
         [str(interpreter), "-m", "pushtotalk", "run"],
         cwd=str(PROJECT_ROOT),
         creationflags=CREATE_NO_WINDOW,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True,
     )
+    log_path = PROJECT_ROOT / "logs" / "pushtotalk.log"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         hwnd = find_instance()
         if hwnd:
             return True, (f"started (pid {pid_of(hwnd)}); the model loads in the "
                           f"background, the hotkey already works")
+        code = proc.poll()
+        if code is not None and not find_instance():
+            return False, (f"{interpreter.name} exited with code {code} before "
+                           f"registering its window -- it was started from "
+                           f"{interpreter}; see {log_path}, and if that says nothing "
+                           f"the failure is ahead of logging (run "
+                           f"`{interpreter} -m pushtotalk run` by hand to see it)")
         time.sleep(0.1)
     return False, ("the process was launched but never registered its window -- "
-                   f"see {PROJECT_ROOT / 'logs' / 'pushtotalk.log'}")
+                   f"see {log_path}")
 
 
 def stop(timeout: float = 10.0, *, force: bool = False) -> tuple[bool, str]:
@@ -238,6 +293,38 @@ def restart() -> tuple[bool, str]:
         if not ok:
             return False, f"restart aborted: {message}"
     return start()
+
+
+def spawn_restart(spawn: Callable[..., object] | None = None) -> tuple[bool, str]:
+    """Launch `ptt restart` as a separate process, and return at once.
+
+    **A separate process, for the same mechanical reason `updater.spawn_apply` is one:**
+    the first thing `restart()` does is `stop()`, and the instance cannot be the thing
+    that waits for its own death and then starts a replacement. So the running app hands
+    the whole sequence to a child and returns to its action loop; a Windows child outlives
+    its parent (nothing here is in a job object), so the stop it performs does not take
+    the restarter with it.
+
+    Unlike `spawn_apply` this gets **no console**: there are no third-party tools whose
+    output somebody needs to watch -- it is one `stop()` and one `start()`, both of which
+    already log -- so `CREATE_NO_WINDOW` and the venv's `pythonw()` keep it to the
+    project's ordinary no-window rule. And unlike the updater it does not touch `.venv`,
+    so there is no reason to reach for the base interpreter.
+
+    `spawn` is injectable so the tests can assert the argv and the flags without starting
+    anything, the same seam `spawn_apply` has. Reports through the `(ok, message)` tuple
+    every other function in this module reports through, and logs nothing itself -- this
+    module has no logger on purpose, its callers do the reporting.
+    """
+    argv = [str(pythonw()), "-m", "pushtotalk", "restart"]
+    launch = spawn or subprocess.Popen
+    try:
+        launch(argv, cwd=str(PROJECT_ROOT), creationflags=CREATE_NO_WINDOW,
+               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+               stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError as exc:
+        return False, f"could not restart: {exc}"
+    return True, "restarting PushToTalk ..."
 
 
 def instance_started(hwnd: int | None = None) -> float | None:

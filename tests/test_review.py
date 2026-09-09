@@ -2293,3 +2293,41 @@ def test_apply_never_writes_a_correction(review, monkeypatch) -> None:
     monkeypatch.setattr(review_module.archive, "confirm_correct", fail)
 
     review._on_apply_clicked(user_data="left")
+
+
+# ------------------------------------------------------------------ findings_text
+
+def _finding(**kwargs):
+    from pushtotalk import llmclean
+    base = dict(quote="помолчания", guess="по умолчанию", reason="нет такого слова",
+                start=0, end=10)
+    base.update(kwargs)
+    return llmclean.Finding(**base)
+
+
+def test_findings_text_leads_with_the_quote() -> None:
+    """It is what you search the transcript for, and this text is what leaves the window
+    on the clipboard."""
+    line = review_module.findings_text([_finding()])
+    assert line.startswith("«помолчания»")
+    assert "по умолчанию" in line and "нет такого слова" in line
+
+
+def test_findings_text_omits_an_absent_guess() -> None:
+    assert "probably" not in review_module.findings_text([_finding(guess="")])
+
+
+def test_findings_text_says_when_a_finding_could_not_be_located() -> None:
+    """It is in the list but not in the highlighted view, and without the note the two
+    disagree for no visible reason."""
+    line = review_module.findings_text([_finding(start=None, end=None)])
+    assert "not found in the text" in line
+
+
+def test_findings_text_is_one_line_per_finding() -> None:
+    text = review_module.findings_text([_finding(), _finding(quote="отеле")])
+    assert len(text.splitlines()) == 2
+
+
+def test_findings_text_of_nothing_is_empty() -> None:
+    assert review_module.findings_text([]) == ""

@@ -487,3 +487,117 @@ def test_audio_source_mp3_reaches_the_batched_pipeline_too(
 def test_effective_options_reports_audio_source(engine: asr.Engine, settings_file) -> None:
     assert engine.effective_options()["audio_source"] == cfg.AUDIO_SOURCE
     assert engine.effective_options({"audio_source": "raw"})["audio_source"] == "raw"
+
+
+# --------------------------------------------------- a CUDA context that is not coming back
+# The 2026-09-09 failure: the machine slept, and the first dictation after the resume died
+# on `RuntimeError: CUDA failed with error unknown error` inside `WhisperModel(...)`. A
+# suspend invalidates every CUDA context in every live process and there is no way back in
+# that process -- so the only useful thing to say about it is "restart", which needs the
+# failure told apart from an ordinary one first. Classified on the message because that is
+# all CTranslate2 gives: a plain RuntimeError with cudaGetErrorString() interpolated in,
+# no error code to switch on. Needs no GPU to test, which is the point -- whether a
+# restart is the answer is decided by the string, in microseconds.
+@pytest.mark.parametrize("message", [
+    # The one actually observed here, from logs/pushtotalk.log at 09:19:28 on 2026-09-09.
+    "CUDA failed with error unknown error",
+    "CUDA failed with error initialization error",
+    "CUDA failed with error invalid device context",
+    "CUDA failed with error context is destroyed",
+    "CUDA failed with error all CUDA-capable devices are busy or unavailable",
+    "CUDA failed with error OS call failed or operation not supported on this OS",
+    "cuBLAS error: CUBLAS_STATUS_NOT_INITIALIZED",
+    # The wrapping text around the error string must not matter.
+    "Failed to load model: CUDA failed with error unknown error (device 0)",
+])
+def test_a_destroyed_context_is_recognised(message: str) -> None:
+    assert asr.is_cuda_context_lost(RuntimeError(message))
+
+
+@pytest.mark.parametrize("message", [
+    # Transient: another process freeing VRAM fixes it, so it must stay retryable.
+    "CUDA failed with error out of memory",
+    # The sm_120 int8 kernel gap (CLAUDE.md, "float16 is mandatory on this GPU"). A
+    # configuration problem -- a restart reproduces it exactly.
+    "cuBLAS error: CUBLAS_STATUS_NOT_SUPPORTED",
+    # Says the GPU or the driver is missing, which is a different sentence to say to
+    # somebody than "it slept".
+    "CUDA failed with error no CUDA-capable device is detected",
+    "Library cublas64_12.dll is not found",
+    "model.bin is not a valid CTranslate2 model",
+])
+def test_an_ordinary_failure_is_not_mistaken_for_it(message: str) -> None:
+    """The narrowness is the safety property: every one of these would be actively
+    misdiagnosed by the "restart PushToTalk" advice a True here triggers, and two of them
+    would have their real fix hidden by it."""
+    assert not asr.is_cuda_context_lost(RuntimeError(message))
+
+
+def test_a_lost_context_during_a_decode_is_reraised_as_such(engine: asr.Engine) -> None:
+    """`transcribe()` and not only `load()`, because under MODEL_POLICY="always" a model
+    built before the machine slept is still `ready` afterwards -- there is no load left to
+    fail, and the dead context surfaces on the decode instead."""
+    def boom(audio, **options):
+        raise RuntimeError("CUDA failed with error unknown error")
+
+    engine._model.transcribe = boom
+
+    with pytest.raises(asr.CudaContextLost):
+        engine.transcribe(_audio(1.0))
+
+
+def test_a_lost_context_while_the_generator_drains_is_reraised_too(
+    engine: asr.Engine,
+) -> None:
+    """faster-whisper decodes lazily, so with a dead context the failure surfaces on the
+    first `generate()` -- i.e. while `transcribe()` pulls the generator, not at the call
+    that created it. That is why the drain is inside the handler and not after it."""
+    def lazy(audio, **options):
+        def segments():
+            raise RuntimeError("CUDA failed with error unknown error")
+            yield  # pragma: no cover -- makes this a generator function
+
+        return segments(), object()
+
+    engine._model.transcribe = lazy
+
+    with pytest.raises(asr.CudaContextLost):
+        engine.transcribe(_audio(1.0))
+
+
+def test_an_ordinary_decode_failure_keeps_its_own_type(engine: asr.Engine) -> None:
+    def boom(audio, **options):
+        raise ValueError("something else entirely")
+
+    engine._model.transcribe = boom
+
+    with pytest.raises(ValueError, match="something else entirely"):
+        engine.transcribe(_audio(1.0))
+
+
+def test_the_message_says_what_to_do_rather_than_what_failed() -> None:
+    """"CUDA failed with error unknown error" is true and useless. The one thing somebody
+    can act on is that this process has to be replaced, and there are two ways to do it."""
+    assert "restart" in asr.CUDA_LOST_MESSAGE.lower()
+    assert "ptt restart" in asr.CUDA_LOST_MESSAGE
+
+
+def test_a_failed_load_leaves_no_half_built_engine(engine: asr.Engine, monkeypatch) -> None:
+    """`ready` is `self._model is not None`, so a pipeline that failed *after* the model
+    was built would otherwise leave an engine claiming to be ready with no batched
+    pipeline for `transcribe()` to use."""
+    engine._model = None
+    engine._batched = None
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("CUDA failed with error unknown error")
+
+    # Stand in for the faster_whisper import inside load(), which needs no GPU to refuse.
+    monkeypatch.setattr(asr.cudalibs, "preload", lambda: None)
+    monkeypatch.setitem(__import__("sys").modules, "faster_whisper",
+                        type("m", (), {"WhisperModel": boom,
+                                       "BatchedInferencePipeline": boom})())
+
+    with pytest.raises(asr.CudaContextLost):
+        engine.load()
+    assert engine.ready is False

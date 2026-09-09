@@ -27,6 +27,12 @@ import re
 # text, not about how it is painted.
 SAME, DEL, INS = "same", "del", "ins"
 
+# A fourth kind, produced by `mark` rather than by a diff: this token sits inside a span
+# somebody flagged. It shares the pipeline with the diff kinds because everything
+# downstream of here -- `wrap`, and the caller that paints one `add_text` per run -- only
+# ever asks which colour a run is, and having two of those pipelines would be one too many.
+MARK = "mark"
+
 # (leading whitespace, token). The whitespace is captured rather than skipped so the
 # rendered diff can tell "word word" from "word, word" -- but it is normalised to a
 # single space on the way out, because a diff shown as wrapped coloured runs has nowhere
@@ -108,6 +114,45 @@ def wrap(pieces: list[tuple[str, str]], width: int) -> list[list[tuple[str, str]
     if line:
         lines.append(line)
     return lines
+
+
+def mark(text: str, spans) -> list[tuple[str, str]]:
+    """`text` as [(kind, display), ...] with the tokens inside `spans` flagged MARK.
+
+    `spans` are (start, end) character ranges into `text` -- what a flagging pass located
+    -- and they may overlap, nest or arrive in any order, because they come from a model
+    quoting the same sentence more than once. A token counts as flagged if it overlaps a
+    span at all: a span that ends inside a word marks that word rather than half of it,
+    since half a highlighted word reads as a rendering bug.
+
+    Same output shape as `word_diff`, so `wrap` and the painting code do not need to know
+    which of the two produced what they are drawing.
+    """
+    raw = text or ""
+    stripped = raw.strip()
+    shift = raw.find(stripped) if stripped else 0
+    ranges = _merge_spans(spans)
+    out: list[tuple[str, str]] = []
+    for match in _TOKEN_RE.finditer(stripped):
+        lead, token = match.group(1), match.group(2)
+        start = match.start(2) + shift
+        end = start + len(token)
+        flagged = any(s < end and start < e for s, e in ranges)
+        out.append((MARK if flagged else SAME, f" {token}" if lead else token))
+    return out
+
+
+def _merge_spans(spans) -> list[tuple[int, int]]:
+    """Overlapping ranges folded together, in order. Empty and reversed ones are dropped."""
+    clean = sorted((int(s), int(e)) for s, e in spans or [] if s is not None
+                   and e is not None and int(e) > int(s))
+    merged: list[tuple[int, int]] = []
+    for start, end in clean:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def soft_wrap(text: str, width: int) -> str:
