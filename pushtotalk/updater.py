@@ -62,6 +62,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -1007,6 +1008,10 @@ class Service(Protocol):
     module, so nothing about starting, stopping or finding the instance is restated here
     -- `service.py` already owns that, including both autostarts. A test passes an object
     with the same three methods.
+
+    `is_running` and `stop` run before the pull, so this module's own copy of them is the
+    right one by definition. `start` runs *after* it, and is therefore only the fallback
+    for a fresh process that could not be launched at all -- see `_restart`.
     """
 
     def is_running(self) -> bool: ...          # pragma: no cover
@@ -1047,7 +1052,9 @@ def apply(*, root: str | Path | None = None,
     6. **Start it again if it was running**, and do so even when a step above failed --
        leaving the owner with no dictation is a worse outcome than leaving them on a
        half-updated checkout that at least runs, and the failure is on screen and in
-       `logs/update.log` either way.
+       `logs/update.log` either way. This one step runs in a **new process**, because it
+       is the only step whose behaviour must come from the code that was just pulled
+       rather than from the copy this process imported before the pull -- see `_restart`.
     """
     root = Path(root or PROJECT_ROOT)
     lines: list[str] = []
@@ -1094,18 +1101,20 @@ def apply(*, root: str | Path | None = None,
     if code != 0:
         message = f"git pull --ff-only failed (exit {code})"
         say(message)
-        return Outcome(False, message, stopped=stopped,
-                       restarted=_restart(control, stopped, say), lines=tuple(lines))
+        restarted = _restart(control, stopped, say, step=step, root=root)
+        return Outcome(False, message, stopped=stopped, restarted=restarted,
+                       lines=tuple(lines))
 
     code = step(["uv", "sync"], root, say)
     if code != 0:
         message = (f"uv sync failed (exit {code}) -- the checkout was pulled, so the "
                    f"code is new and the dependencies may not be")
         say(message)
+        restarted = _restart(control, stopped, say, step=step, root=root)
         return Outcome(False, message, stopped=stopped, pulled=True,
-                       restarted=_restart(control, stopped, say), lines=tuple(lines))
+                       restarted=restarted, lines=tuple(lines))
 
-    restarted = _restart(control, stopped, say)
+    restarted = _restart(control, stopped, say, step=step, root=root)
     message = "updated" + (" and restarted" if restarted else
                            " -- start it with `ptt start`")
     say(message)
@@ -1113,19 +1122,70 @@ def apply(*, root: str | Path | None = None,
                    restarted=restarted, lines=tuple(lines))
 
 
-def _restart(control: Service, was_running: bool,
-             say: Callable[[str], None]) -> bool:
-    """Start the instance again, if there was one. Never raises: by the time this runs the
-    working tree has already been changed, and an exception here would replace a real
-    report with a traceback."""
+def restart_argv() -> list[str]:
+    """The command that starts the instance again, as its own process.
+
+    `sys.executable` rather than the venv's python: this process is running it, so it is
+    guaranteed to exist -- including after a `uv sync` that failed and left `.venv` in
+    whatever state it left it in -- and `python -m pushtotalk start` needs no third-party
+    package to reach `service.start()`, exactly as `service.base_python` documents for
+    the update itself. Which interpreter *runs* the restart does not decide which
+    interpreter the app is *started with*: `service.pythonw()` resolves that from
+    `VENV_DIR`, and resolving it from the new code is the entire point of the spawn.
+    """
+    return [sys.executable, "-m", "pushtotalk", "start"]
+
+
+def _restart(control: Service, was_running: bool, say: Callable[[str], None], *,
+             step: Callable[[Sequence[str], str | Path, Callable[[str], None]], int],
+             root: str | Path) -> bool:
+    """Start the instance again, if there was one -- in a **fresh process**.
+
+    **This is the one step of `apply()` that must not run in this process, and the reason
+    is mechanical rather than tidy.** Everything in `pushtotalk.*` was imported when the
+    update process started, which is *before* `git pull`. So a fix to `service.pythonw`,
+    `service.start` or this function itself cannot take effect for the update that
+    delivers it -- it is the second-to-last thing the old code does. That is not a
+    hypothesis: it is what happened on 2026-09-09, where the commit fixing the restart's
+    choice of interpreter was pulled and then the *old* chooser was used to launch the
+    app, out of the venv, and it died on `ModuleNotFoundError: No module named 'av'`.
+    `python -m pushtotalk start` in a new process reads the code that was just installed,
+    so a restart-path fix now lands on the update that ships it.
+
+    It goes through the same `step` runner as the pull and the sync, so the child's own
+    "started (pid ...)" reaches the console and `logs/update.log` line by line, the way
+    every other command here does.
+
+    **Falls back to this process's `control.start()` only when the command could not be
+    launched at all** (`_stream`'s -1) -- an update must never end having made no attempt.
+    A start that ran and *failed* (any other non-zero) is not retried: the fallback would
+    be the older code, which is what the spawn exists to get away from.
+
+    Never raises: by the time this runs the working tree has already been changed, and an
+    exception here would replace a real report with a traceback.
+    """
     if not was_running:
         return False
+    say("starting PushToTalk again, with the code that was just pulled")
+    code = step(restart_argv(), root, say)
+    if code == 0:
+        return True
+    if code == -1:
+        return _restart_in_process(control, say)
+    say(f"could not start PushToTalk again (exit {code}) -- start it with `ptt start`")
+    return False
+
+
+def _restart_in_process(control: Service, say: Callable[[str], None]) -> bool:
+    """The fallback for a fresh process that would not launch: start it from here, with
+    this process's own (pre-pull) code. Worse than the spawn for the reason `_restart`
+    gives, and better than leaving the owner with no dictation at all."""
     try:
         ok, message = control.start()
     except Exception as exc:  # pragma: no cover -- service.start is not expected to throw
         say(f"could not start PushToTalk again: {exc}")
         return False
-    say(f"starting PushToTalk again: {message}")
+    say(f"starting PushToTalk again, from the update process: {message}")
     return ok
 
 

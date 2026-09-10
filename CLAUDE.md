@@ -18,6 +18,10 @@ experimental Cleanup tab and nowhere near the dictation path; nothing there edit
 dictation by itself. This file is the working context: what must not be
 broken, and why each decision is what it is.
 
+**Before running anything that takes the screen or the keyboard — the `integration`
+tests, `tools/selftest.py`, any of the app's windows — ask the owner first.** This is
+their working machine. See *Verifying a change* at the end of this file.
+
 ## Goals and hard constraints
 
 Set by the project owner and not up for silent revision:
@@ -69,13 +73,13 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1499 unit + integration tests, pytest  (all green)
+├─ tests\             1514 unit + integration tests, pytest  (all green)
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
 ├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 2)
-├─ logs\              pushtotalk.log (rotating) + update.log + update_state.json (see the update check)
+├─ logs\              pushtotalk.log (rotating) + review.log (the review process's own) + update.log + update_state.json
 │  ├─ raw_captures\   the exact float32 capture of the last RAW_CAPTURE_KEEP dictations
 │  └─ failed_captures\ the same, for dictations that could not be transcribed -- `ptt recover`
 ├─ assets\            generated .ico files (idle, recording, update-badged)
@@ -2711,6 +2715,56 @@ has been the bug — after CTranslate2's `cublas64_12.dll` and the MSVC runtime 
 The general lesson is the same one: **what this process happens to have is not what the
 next process needs.**
 
+### ...and the fix could not reach the update that shipped it, so the restart is now its own process (2026-09-09)
+The decision above was pulled by the tray's own Update button and the app **still did not
+come back** — reported as *"После обновления по кнопке в приложении, опять не
+запустилось"*. The update itself
+was clean: `logs/update.log` records the fast-forward `1a56a53..9ede206`, 21 files, a
+`uv sync` with nothing to do — and then the same
+`starting PushToTalk again: the process was launched but never registered its window` as
+the time before, with the *new* logging finally putting the cause in `pushtotalk.log`:
+`the application could not be imported -- it was started with ...\Python313\pythonw.exe`,
+`ModuleNotFoundError: No module named 'av'`.
+
+**The fixed `pythonw()` was on disk and was not the one that ran.** The updater spawned at
+13:59:57 and imported `pushtotalk.service` at 13:59:58; `git pull` landed at 13:59:59.
+Python binds a module at import, so `_restart` called the **pre-pull** `service.start()`,
+whose `pythonw()` still asked `sys.prefix` — and `apply()` deliberately runs under the
+*base* interpreter (see `service.base_python`), where `sys.prefix` is
+`AppData\Local\Programs\Python\Python313` and there is no `Scripts\pythonw.exe`, so the
+second candidate won and started the app outside its venv. Two failures, two different
+causes, one gap: **the last step of an update is the one step whose code is guaranteed to
+be stale.** Any future change to `service.pythonw`, `service.start` or `_restart` would
+have failed the same way on the update that delivered it.
+
+**So `_restart` spawns `python -m pushtotalk start` instead of calling `control.start()`**
+(`updater.restart_argv`), through the same `step` runner as the pull and the sync — so the
+child's own `started (pid ...)` streams into the console and `logs/update.log` line by
+line like everything else. A new process reads the code that was just installed, which is
+the entire property being bought; it is not about which interpreter *runs* the restart,
+since `service.pythonw()` resolves the app's interpreter from `VENV_DIR` either way.
+
+**`sys.executable`, not the venv's python.** This process is running it, so it is
+guaranteed to exist — including after a `uv sync` that failed and left `.venv` in whatever
+state it left it in — and `python -m pushtotalk start` needs no third-party package to
+reach `service.start()`, the same standard-library-only argument `base_python` already
+rests on.
+
+**The fallback is narrow on purpose.** `_stream` answers **-1** when the command could not
+be launched at all, and only that falls back to the in-process `control.start()`, so an
+update never ends having made no attempt. A start that *ran* and returned any other
+non-zero is **not** retried here: the retry would be the older code, which is what the
+spawn exists to get away from. The `Service` protocol keeps `start` for that one case —
+`is_running` and `stop` run before the pull and are the right copy by definition.
+
+Verified with the interpreter that actually does this on this machine: the base
+`Python313\python.exe` running the new code resolves `pythonw()` to
+`D:\Git\ptt-whisper\.venv\Scripts\pythonw.exe`, and a real `stop` followed by a real
+`...\Python313\python.exe -m pushtotalk start` from the project root exited **0** and left
+a running instance. `tests/test_updater.py` carries the bug as a test — the restart must be
+a third command, `control.start` must not be called, and `restart_argv()` must be
+`sys.executable -m pushtotalk start`.
+
 ### A dictation that fails keeps its audio, and a lost CUDA context says so (2026-09-09)
 Reported from ordinary use: *"я надиктовал 5 минут назад существенный объём текста, но
 после диктовки появилось окно, что не получилось что-то сделать с cuda"* — and the
@@ -2856,6 +2910,85 @@ banner said "run `ptt recover` after the restart" for every failure, which tells
 whose `model_dir` is merely wrong to restart for nothing; the restart advice belongs only
 to the lost-context message, which already carries it.
 
+### The decodes table is in time order, and the review window logs somewhere (2026-09-10)
+Reported as *"я как-то сломал review mode"*: a 3.7 s dictation came out in English, and
+after seven Runs on it -- *"в какой-то момент у меня просто встали записи. Сейчас я вижу
+только восьмую запись пустую ... Но я видел их точно много."* Nothing was broken in the
+archive. `dataset/ptt_20260910_172805_35.json` holds all eight decodes, read back and
+rendered through this window's own pure functions to reproduce exactly what was on
+screen. What was wrong was where the window looked.
+
+**Storage order is not screen order, and `_poll_run` read it as though it were.** A
+record groups its decodes by (preset, settings) and folds a repeat into the run it
+belongs to (schema 2 -- see the archiving decision above), so an attempt under settings
+already on file lands in the **middle** of `archive.iter_decodes()`. That recording's
+runs, in the order the file holds them: batched (the live decode), batched from the raw
+source, sequential (3 attempts), sequential + `multilingual=False` (2), and
+`vad_filter=False` (1 attempt, which produced **no text at all**). So the flat list's
+last element was the empty `vad_filter=False` decode, and each of the three Runs after it
+folded into an earlier run:
+
+    #1 17:28:06  #2 17:28:24  #3 17:28:31  #4 17:28:54  #5 17:29:13  #6 17:28:42  #7 17:28:52  #8 17:28:49 (empty)
+
+`_poll_run` did `self._right = decode_label(len(self._decodes) - 1, self._decodes[-1])`,
+so all three of those Runs pointed the right pane at **decode #8, the empty one** --
+"восьмую запись пустую" -- and the status line said `#8 (21 chars)`, contradicting
+itself. From the outside that is indistinguishable from Run having stopped working.
+
+**Two fixes, and they are deliberately separate.**
+
+* **`in_time_order`** is what the window shows: a stable sort on `at`, so the newest
+  attempt is last and the `#` column reads as the log of attempts the repair bench
+  actually is. Grouping stays a decision about the *file* -- it is what stops eight
+  repeats writing the same fourteen-key settings dict eight times -- and
+  `archive.iter_decodes`'s own docstring already said to sort on `at` when chronological
+  order across runs is what matters. A decode with no `at` (a migrated record, which has
+  exactly one) keeps its place at the front rather than being moved or dropped. One
+  consequence worth naming: repeats of one arm are no longer adjacent, which the
+  "Settings that differ here" column already distinguishes anyway. The cost is also that
+  `_load_decodes`'s own comment -- "a decode label carries its index, so appending never
+  invalidates an existing one" -- was **only true in this order**, and is now.
+* **`decode_index_at(decodes, run.decode_at)`** is how `_poll_run` finds the row it
+  produced: by the microsecond timestamp `make_decode` gave that attempt, which the worker
+  stashes on the `_Run` after the append. In time order the newest *is* last, so the sort
+  alone would have hidden the symptom -- asking for the decode that was written is what
+  makes this correct rather than what makes it happen to work, and it is what puts the
+  right number in the status line. It falls back to the last row, since a pane naming
+  nothing is worse than one naming something.
+
+**And the review process had been logging into nowhere the entire time.** `ptt review`
+never called `setup_logging()` -- `cli._run` does it for the app and `app.main()` covers
+every other way `main()` is reached, and this path did neither -- so every line
+`review.py` logs was discarded: the resolved overrides, the capture source, which engine
+path a Run took, the model load. Those lines were added specifically so that "which
+settings did that Run actually use" would never again need the archive JSON read by hand
+(see the singleton/shared-model decision above), and they were never reaching a file.
+It is why this incident left **not one line anywhere**, and why the diagnosis had to be
+made from the app's log plus the record on disk. `setup_logging(path)` takes the file
+now, `cfg.REVIEW_LOG_FILE` is `logs/review.log`, and the import of `review` sits inside
+the same `try` that logs a traceback which `cli._run` has, for the same reason.
+
+**A file of its own, not `pushtotalk.log`**, and the reason is the mechanical one
+`update.log` already has: the review window is a *second* long-lived process running
+beside the instance that owns `pushtotalk.log`'s `RotatingFileHandler`, and two processes
+rotating one file means a rename that fails while the other holds the handle. Rotating
+rather than plain append, unlike `update.log`: a long review session with a sweep in it
+is not a few KB.
+
+**What is deliberately not fixed here.** The runs table does not scroll to the row a Run
+just added -- the newest is at the bottom now, but the host is a 150 px child window, so
+with enough decodes it can still be below the fold. And the English transcript that
+started the session is a separate matter: `HOTWORDS` is empty in `config.py` today, so
+`INITIAL_PROMPT` is `""` and the setting documented above as *the single most valuable*
+is not in effect at all -- on 2.4 s of speech after VAD, that is exactly where it would
+have mattered.
+
+**Verified by tests rather than by driving the window** (the owner's own review process
+was live at the time, and this session cannot inject input): each half of the fix has a
+test that was checked to fail without it -- the three-Run sequence that folds back into
+an earlier arm, asserting both that the table is chronological and that the right pane
+and the status name the decode just produced.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the
@@ -2882,17 +3015,33 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest                        # 1499 tests, ~49 s
-uv run pytest -m "not integration"   # skip the ones that take focus
-uv run python tools/selftest.py      # injects a real press of the dictation key (F1)
+uv run pytest -m "not integration"   # the default: 1474 tests, ~19 s, nothing on screen
+uv run pytest                        # 1514 tests, ~43 s -- ASK FIRST, see below
+uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```
+
+**Anything that takes the screen or the keyboard needs the owner's go-ahead first, every
+time.** That means the `integration`-marked tests (the full `uv run pytest` runs them),
+`tools/selftest.py`, and opening any of the app's own windows to look at something. They
+are not slow or risky — they are *disruptive*: windows pop up in front of whatever is
+being worked on, synthetic keystrokes land in whichever window has focus at that
+instant, and the machine cannot be typed on until the run ends. This is the owner's
+working machine and it is normally in use.
+
+So: make the change, run `-m "not integration"`, and then **ask** — naming what will
+happen on screen — before running anything in the first group. If the answer is no, say
+plainly which verification is therefore outstanding instead of running it anyway. It was
+written down here on 2026-09-10 after a session that ran the full suite three times
+without asking, over the owner's work.
 
 The paste tests build their own window with an edit control and inject real keystrokes, so
 focus handling and Ctrl+V are covered rather than assumed. The hook ignores only input
 carrying its own signature in `dwExtraInfo`, which is what makes `selftest.py` possible.
 Clipboard and paste tests **skip on a locked workstation** — a real skip, not a silent
-pass.
+pass. A sandboxed agent session may be denied `SendInput`/`OpenClipboard` outright (GLE 5),
+in which case those tests cannot pass there at all and the honest report is that they were
+not run.
 
 ## Status
 

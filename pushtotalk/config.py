@@ -505,6 +505,17 @@ UPDATE_REFUSED_MS = 9000
 # rotation: a few KB per update, a few updates a month.
 UPDATE_LOG_FILE = str(Path(LOG_DIR) / "update.log")
 
+# The review window's own log, for the same mechanical reason update.log is a file of its
+# own: the review window is a *second*, long-lived process running beside the app that
+# owns pushtotalk.log's RotatingFileHandler, and two processes rotating one file means a
+# rename that fails when the other holds the handle. Until 2026-09-10 `ptt review` called
+# `setup_logging()` nowhere at all, so every line review.py logs -- the resolved
+# overrides, the capture source, which engine path a Run took, all of it added
+# specifically to end a settings confusion -- was discarded, and a review-window bug
+# reported from ordinary use had not left a single line anywhere. Same rotation as the
+# main log: a long review session with a sweep in it is not small.
+REVIEW_LOG_FILE = str(Path(LOG_DIR) / "review.log")
+
 # How long `ptt update --apply --pause` leaves its console up after a *success*, so
 # "done -- PushToTalk restarted" can be read before the window closes. A failure does not
 # use this: it waits for Enter instead, because a failure nobody saw is the thing that

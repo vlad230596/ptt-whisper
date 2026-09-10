@@ -2331,3 +2331,106 @@ def test_findings_text_is_one_line_per_finding() -> None:
 
 def test_findings_text_of_nothing_is_empty() -> None:
     assert review_module.findings_text([]) == ""
+
+
+# ------------------------------------------------------------------ the decode order on screen
+# The bug reported 2026-09-10, in one sentence: a record groups its decodes by
+# (preset, settings) and folds a repeat into the run it belongs to, so the flat list's
+# *last* element is not the newest attempt -- and this window read it as though it were.
+def test_in_time_order_puts_the_newest_attempt_last() -> None:
+    """Storage order is run order, then attempt order within a run, so a repeat of
+    settings already on file lands in the middle. On screen the newest has to be last."""
+    decodes = [
+        {"at": "2026-09-10T17:28:31", "text": "first of run A"},
+        {"at": "2026-09-10T17:29:13", "text": "the repeat, written last"},
+        {"at": "2026-09-10T17:28:49", "text": "run B, filed after run A"},
+    ]
+    assert [d["text"] for d in review_module.in_time_order(decodes)] == [
+        "first of run A", "run B, filed after run A", "the repeat, written last"]
+
+
+def test_in_time_order_keeps_a_decode_with_no_timestamp() -> None:
+    """A migrated historical record has no `at` at all. It must still show a row -- at
+    the front, where the one decode such a record has belongs."""
+    decodes = [{"text": "a review decode", "at": "2026-09-10T17:28:31"},
+               {"text": "migrated, no at"}]
+    assert [d["text"] for d in review_module.in_time_order(decodes)] == [
+        "migrated, no at", "a review decode"]
+
+
+def test_decode_index_at_finds_the_attempt_that_was_written() -> None:
+    decodes = [{"at": "2026-09-10T17:28:31.100000"},
+               {"at": "2026-09-10T17:28:31.900000"}]
+    assert review_module.decode_index_at(decodes, "2026-09-10T17:28:31.900000") == 1
+
+
+@pytest.mark.parametrize("at", [None, "", "2026-09-10T00:00:00"])
+def test_decode_index_at_of_something_not_there_is_none(at) -> None:
+    assert review_module.decode_index_at([{"at": "2026-09-10T17:28:31"}], at) is None
+
+
+def test_the_runs_table_is_in_time_order_not_storage_order(
+    ready_to_run, dataset_dir,
+) -> None:
+    """Three Runs: one arm, a second arm, then back to the first. The third folds into
+    the first arm's run, so the record's own last decode is the *second* arm's -- and the
+    table must not read that way."""
+    from pushtotalk import archive
+
+    run = ready_to_run
+    run._on_run_clicked()
+    run._join_run()
+    run._dpg.set_value(review_module._F_VAD, False)
+    run._on_run_clicked()
+    run._join_run()
+    run._dpg.set_value(review_module._F_VAD, True)
+    run._on_run_clicked()
+    run._join_run()
+
+    stored = archive.iter_decodes(
+        archive.read_record(dataset_dir, "ptt_20260819_120000_1"))
+    # The trap this test exists for: in storage order the newest attempt is not last.
+    assert stored[-1]["settings"]["vad_filter"] is False
+    assert max(stored, key=lambda d: d["at"])["settings"]["vad_filter"] is True
+    # On screen it is.
+    ats = [d["at"] for d in run._decodes]
+    assert ats == sorted(ats)
+
+
+def test_run_points_the_right_pane_at_its_own_decode_not_the_last_stored_one(
+    ready_to_run,
+) -> None:
+    """Reported from ordinary use: seven Runs on one recording, and after the fourth the
+    right pane showed an empty `vad_filter=False` decode every time instead of the text
+    just produced -- `_poll_run` took `_decodes[-1]` as "the one just asked about"."""
+    run = ready_to_run
+    run._on_run_clicked()
+    run._join_run()
+    run._dpg.set_value(review_module._F_VAD, False)
+    run._on_run_clicked()
+    run._join_run()
+    run._dpg.set_value(review_module._F_VAD, True)
+    run._on_run_clicked()
+    run._join_run()
+
+    newest = max(run._decodes, key=lambda d: d["at"])
+    index = run._decodes.index(newest)
+    assert run._right == review_module.decode_label(index, newest)
+    assert newest["settings"]["vad_filter"] is True
+    # And the status line names that decode's own number, not the row count of a list it
+    # was never at the end of.
+    assert f"#{index + 1} " in run._dpg.values[review_module._STATUS]
+
+
+def test_a_run_whose_decode_cannot_be_found_still_points_at_a_row(ready_to_run) -> None:
+    """`decode_at` is the record's own timestamp, so it is there in practice -- but a
+    pane left naming nothing would be worse than one naming the last row. The worker is
+    joined before the field is mangled, or it would write the real value back over it."""
+    run = ready_to_run
+    run._on_run_clicked()
+    run._run_thread.join(5)
+    run._run.decode_at = "not a timestamp any decode has"
+    run._poll_run()
+    assert run._right == review_module.decode_label(
+        len(run._decodes) - 1, run._decodes[-1])
+    assert "decoded in" in run._dpg.values[review_module._STATUS]

@@ -18,6 +18,7 @@ real instance on this machine last learnt.
 from __future__ import annotations
 
 import json
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -1313,12 +1314,43 @@ def test_the_happy_path_is_stop_pull_sync_start_in_that_order() -> None:
     assert outcome.ok
     assert (outcome.stopped, outcome.pulled, outcome.synced, outcome.restarted) == (
         True, True, True, True)
-    assert (control.stops, control.starts) == (1, 1)
+    assert control.stops == 1
     assert ran[0][:2] == ["git", "-C"]
     assert ran[0][-2:] == ["pull", "--ff-only"]
     assert ran[1] == ["uv", "sync"]
-    assert len(ran) == 2
+    assert ran[2] == updater.restart_argv(), "the restart is the third command"
+    assert len(ran) == 3
     assert "restarted" in outcome.message
+
+
+def test_the_restart_is_a_new_process_and_not_this_one() -> None:
+    """The bug of 2026-09-09, as a test. Everything in `pushtotalk.*` was imported before
+    `git pull`, so a restart run from here uses the *old* `service.pythonw()` -- which is
+    how a machine ended up starting the app with the base interpreter and dying on
+    `ModuleNotFoundError: No module named 'av'`, one commit after that was fixed.
+    """
+    outcome, control, ran, _said = _apply(_state(behind=3))
+    assert outcome.restarted is True
+    assert control.starts == 0, "the update process must not start the app itself"
+    assert ran[-1][1:] == ["-m", "pushtotalk", "start"]
+
+
+def test_the_restart_runs_the_interpreter_this_process_is_running() -> None:
+    """`sys.executable` is guaranteed to exist -- we are inside it -- including after a
+    `uv sync` that failed. Which interpreter the *app* is then started with is
+    `service.pythonw()`'s decision, read from the new code, which is the whole point."""
+    assert updater.restart_argv()[0] == sys.executable
+    assert updater.restart_argv()[1:] == ["-m", "pushtotalk", "start"]
+
+
+def test_a_restart_that_cannot_be_launched_at_all_falls_back_to_this_process() -> None:
+    """`_stream` answers -1 when the command could not be run. An update must never end
+    having made no attempt, so the older in-process start is better than nothing."""
+    outcome, control, ran, said = _apply(_state(behind=3), codes=(0, 0, -1))
+    assert outcome.restarted is True
+    assert control.starts == 1
+    assert len(ran) == 3
+    assert any("from the update process" in line for line in said)
 
 
 def test_the_pull_is_fast_forward_only_and_never_a_merge() -> None:
@@ -1353,29 +1385,33 @@ def test_a_stop_that_fails_aborts_before_the_pull() -> None:
 def test_a_failed_pull_puts_the_app_back() -> None:
     """Leaving the owner with no dictation is a worse outcome than leaving them where
     they were; the failure is on screen and in logs/update.log either way."""
-    outcome, control, ran, said = _apply(_state(behind=3), codes=(1,))
+    outcome, control, ran, said = _apply(_state(behind=3), codes=(1, 0))
     assert not outcome.ok and "git pull --ff-only failed" in outcome.message
     assert outcome.pulled is False and outcome.synced is False
-    assert len(ran) == 1, "uv sync must not run after a failed pull"
-    assert (control.stops, control.starts) == (1, 1)
+    assert [argv for argv in ran if argv[:2] == ["uv", "sync"]] == [], \
+        "uv sync must not run after a failed pull"
+    assert ran[-1] == updater.restart_argv(), "the app is put back"
+    assert (control.stops, len(ran)) == (1, 2)
     assert outcome.restarted is True
 
 
 def test_a_failed_sync_says_the_code_is_new_and_the_deps_may_not_be() -> None:
-    outcome, control, ran, _said = _apply(_state(behind=3), codes=(0, 2))
+    outcome, control, ran, _said = _apply(_state(behind=3), codes=(0, 2, 0))
     assert not outcome.ok
     assert outcome.pulled is True and outcome.synced is False
     assert "uv sync failed" in outcome.message and "code is new" in outcome.message
-    assert (control.stops, control.starts) == (1, 1)
-    assert len(ran) == 2
+    assert (control.stops, outcome.restarted) == (1, True)
+    assert len(ran) == 3 and ran[-1] == updater.restart_argv()
 
 
 def test_a_start_that_fails_is_reported_rather_than_hidden() -> None:
-    service = _FakeService(start_ok=False)
-    outcome, _control, _ran, said = _apply(_state(behind=3), service=service)
+    """A start that *ran* and failed is not retried in this process: the fallback would
+    be the older code, which is exactly what the spawn exists to get away from."""
+    outcome, control, _ran, said = _apply(_state(behind=3), codes=(0, 0, 1))
     assert outcome.ok and outcome.restarted is False
+    assert control.starts == 0
     assert "ptt start" in outcome.message
-    assert any("never registered its window" in line for line in said)
+    assert any("could not start PushToTalk again (exit 1)" in line for line in said)
 
 
 def test_every_line_reaches_the_caller_and_the_outcome() -> None:
@@ -1496,4 +1532,4 @@ def test_nothing_here_fetches_for_real(monkeypatch, checkout) -> None:
     runner, ran = _steps(0, 0)
     outcome = updater.apply(root=checkout, state_fn=lambda: state, runner=runner,
                             control=_FakeService(), which=_which())
-    assert outcome.ok and len(ran) == 2
+    assert outcome.ok and len(ran) == 3, "pull, sync and the fresh-process restart"

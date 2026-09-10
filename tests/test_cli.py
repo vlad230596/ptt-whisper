@@ -1013,3 +1013,60 @@ def test_setup_logging_is_idempotent() -> None:
     before = len(logging.getLogger().handlers)
     logsetup.setup_logging()
     assert len(logging.getLogger().handlers) == before
+
+
+# ------------------------------------------------------ logging in the review process
+# Found while diagnosing a review-window bug reported from ordinary use (2026-09-10):
+# `ptt review` configured logging *nowhere*, so a process that lives for the whole
+# session, decodes on a GPU and appends to `dataset/` had thrown away every line
+# `review.py` logs -- including the ones added specifically so that "which settings did
+# that Run actually use" would never again need the archive JSON read by hand. The
+# incident left not one line anywhere.
+def test_review_configures_logging_before_importing_review(monkeypatch) -> None:
+    from pushtotalk import logsetup, review
+
+    seen: list = []
+    monkeypatch.setattr(logsetup, "setup_logging", lambda path=None: seen.append(path))
+    monkeypatch.setattr(review, "open_window", lambda: True)
+    args = build_parser().parse_args(["review"])
+    assert cli._review(args) == 0
+    assert seen == [cfg.REVIEW_LOG_FILE]
+
+    # Ordering, the same property `cli._run` is pinned on: an import that fails must fail
+    # after the log file is open, or it is silent again.
+    import inspect
+
+    source = inspect.getsource(cli._review)
+    assert source.index("setup_logging(") < source.index("from . import review")
+
+
+def test_the_review_window_logs_to_a_file_of_its_own() -> None:
+    """Not `pushtotalk.log`: the review window is a second long-lived process beside the
+    app that owns that file's RotatingFileHandler, and two processes rotating one file
+    means a rename that fails when the other holds the handle -- the same reason
+    `update.log` is separate."""
+    assert Path(cfg.REVIEW_LOG_FILE) != Path(cfg.LOG_DIR) / "pushtotalk.log"
+    assert Path(cfg.REVIEW_LOG_FILE).parent == Path(cfg.LOG_DIR)
+
+
+def test_setup_logging_opens_the_file_it_is_given(tmp_path, monkeypatch) -> None:
+    """The `path` argument is what makes the separate file possible, so it is the file
+    that actually gets written -- and the directory is created, since `logs/` may not
+    exist on a fresh clone."""
+    import logging
+
+    from pushtotalk import logsetup
+
+    root = logging.getLogger()
+    before = list(root.handlers)
+    monkeypatch.setattr(logsetup, "_configured", False)
+    target = tmp_path / "logs" / "review.log"
+    try:
+        logsetup.setup_logging(target)
+        logging.getLogger("pushtotalk.test").info("a line from the review process")
+        assert "a line from the review process" in target.read_text(encoding="utf-8")
+    finally:
+        for handler in [h for h in root.handlers if h not in before]:
+            root.removeHandler(handler)
+            handler.close()
+    assert list(root.handlers) == before

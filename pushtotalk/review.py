@@ -609,6 +609,47 @@ def reference_status(buffer: str, reference: str | None) -> str:
     return "my text differs from the saved reference (unsaved)"
 
 
+def in_time_order(decodes: list[dict]) -> list[dict]:
+    """`archive.iter_decodes`'s decodes, oldest first -- what this window shows.
+
+    **The storage order is not this order, and reading it as though it were is a bug this
+    shipped (2026-09-10).** A record groups its decodes by (preset, settings) and folds a
+    repeat into the run it belongs to (schema 2, see `archive._fold_decode`), so a Run
+    under settings already on file appends *inside* an earlier group -- the new row lands
+    in the middle of the table and the last element of the flat list is some older
+    attempt. Reported from ordinary use as "the rows just stopped": seven Runs on one
+    3.7 s recording, and each new one after the fourth landed above the bottom row, which
+    stayed an empty `vad_filter=False` decode -- and `_poll_run` pointed the right pane at
+    that empty row every time, because it took `_decodes[-1]` as "the one just produced".
+
+    Grouping is right for the file (it is what stops eight repeats writing the same
+    fourteen-key settings dict eight times) and wrong for the screen: the repair bench is
+    a log of attempts, and "the one I just ran" has to be findable without reading
+    timestamps. `archive.iter_decodes`'s own docstring says to sort on `at` when
+    chronological order across runs is what matters; here it is.
+
+    A stable sort on the ISO `at` string, which sorts correctly as text because every
+    writer formats it the same way. A decode with no `at` at all -- a migrated historical
+    record, which has exactly one -- keeps its place at the front rather than being
+    dropped or moved to the end.
+    """
+    return sorted(decodes, key=lambda d: str(d.get("at") or ""))
+
+
+def decode_index_at(decodes: list[dict], at: str | None) -> int | None:
+    """Which decode was written at `at`, or None if none was.
+
+    `_poll_run` uses this to point the right pane and the status line at the decode a Run
+    actually produced, rather than inferring it from a position in the list. `at` is
+    `make_decode`'s microsecond timestamp, so it identifies one attempt even among
+    repeats of the same settings a second apart -- and unlike an index it cannot be
+    invalidated by where the record chose to fold that attempt in.
+    """
+    if not at:
+        return None
+    return next((i for i, d in enumerate(decodes) if d.get("at") == at), None)
+
+
 def pane_options(decodes: list[dict]) -> list[str]:
     """Everything either pane can be pointed at, newest decode last.
 
@@ -884,6 +925,9 @@ class _Run:
     error: BaseException | None = None
     text: str | None = None
     asr_ms: float | None = None
+    # `at` of the decode this run appended to the record -- how `_poll_run` finds the row
+    # it produced without assuming where the record filed it (see `in_time_order`).
+    decode_at: str | None = None
 
     # Short of 100% so the bar never claims to finish before the decode does -- the same
     # number and the same reasoning as `app.py._ProgressTicker._ESTIMATE_CAP`.
@@ -987,8 +1031,9 @@ class _Review:
         # _refresh_raw_capture_option. Most stems have none (raw_capture_keep defaults to
         # a small ring), so this is False far more often than True.
         self._raw_capture_available = False
-        # The selected recording's decodes, flattened out of its record (see
-        # archive.iter_decodes) -- the rows of the runs table, and what A/B index into.
+        # The selected recording's decodes, flattened out of its record and put in time
+        # order (see `in_time_order`, which is also where the storage order's own bug is
+        # written down) -- the rows of the runs table, and what A/B index into.
         self._decodes: list[dict] = []
         # What the two panes are pointed at (a `pane_options` label each), and the live
         # editable buffer `MY_TEXT` shows. `_my_text` is state rather than "whatever is in
@@ -1781,14 +1826,15 @@ class _Review:
             # have no decodes at all.
             record = (archive.read_record(self._data_dir, self._selected.stem)
                       or archive.legacy_record(self._data_dir, self._selected.stem))
-            self._decodes = archive.iter_decodes(record)
+            self._decodes = in_time_order(archive.iter_decodes(record))
         options = pane_options(self._decodes)
         if reset_panes:
             self._left, self._right = default_panes(self._decodes)
         else:
-            # A decode label carries its index, so appending never invalidates an existing
-            # one -- but a pane pointed at a decode that is somehow gone must not be left
-            # naming a row that is not there.
+            # In time order a new decode really is appended, so an existing label keeps
+            # naming the decode it named -- which is not true of the storage order this
+            # used to show (see `in_time_order`). A pane pointed at a decode that is
+            # somehow gone anyway must not be left naming a row that is not there.
             self._left = self._left if self._left in options else MY_TEXT
             self._right = self._right if self._right in options else MY_TEXT
         self._populate_runs()
@@ -2524,14 +2570,17 @@ class _Review:
                 raw = texttools.join_segments(segments, drop_hallucinations=False)
             record = archive.read_record(self._data_dir, run.stem)
             repeat = archive.next_repeat(record, run.preset, effective)
+            decode = archive.make_decode(clean, raw_text=raw, source="review",
+                                         preset=run.preset, repeat=repeat,
+                                         asr_ms=round(asr_ms, 1), settings=effective,
+                                         capture_source=run.capture_source)
             archive.append_decode(
-                self._data_dir, run.stem,
-                archive.make_decode(clean, raw_text=raw, source="review",
-                                    preset=run.preset, repeat=repeat,
-                                    asr_ms=round(asr_ms, 1), settings=effective,
-                                    capture_source=run.capture_source),
+                self._data_dir, run.stem, decode,
                 duration_s=len(run.audio) / cfg.SAMPLE_RATE,
             )
+            # Kept so `_poll_run` can find this attempt in the reloaded record by its own
+            # timestamp instead of guessing at its position -- see `in_time_order`.
+            run.decode_at = decode.get("at")
             run.asr_ms = asr_ms
             run.text = clean
             log.info("review: run for %s finished -- %d chars in %.2fs (repeat %d)",
@@ -2570,12 +2619,23 @@ class _Review:
         self._load_decodes()
         # Point the right pane at the attempt that was just asked about and leave the left
         # one where it was: keep the reference on the left, keep trying on the right.
-        if self._decodes:
-            self._right = decode_label(len(self._decodes) - 1, self._decodes[-1])
+        #
+        # By `at`, never by position. This used to take `_decodes[-1]` and was wrong for
+        # every repeat of settings already on file: the record folds such an attempt into
+        # its existing run, so the last element of the list was an older decode -- see
+        # `in_time_order` for the report that found it. The list is in time order now, so
+        # the new attempt is in fact last, but asking for the one that was written is
+        # what makes this correct rather than what makes it happen to work.
+        index = decode_index_at(self._decodes, run.decode_at)
+        if index is None and self._decodes:
+            index = len(self._decodes) - 1
+        if index is not None:
+            self._right = decode_label(index, self._decodes[index])
             self._sync_pane_combos(pane_options(self._decodes))
             self._render_panes()
         self._status(f"decoded in {run.asr_ms / 1000:.2f}s as decode "
-                     f"#{len(self._decodes)} ({len(run.text or '')} chars) -- "
+                     f"#{(index + 1) if index is not None else len(self._decodes)} "
+                     f"({len(run.text or '')} chars) -- "
                      "nothing was saved as a reference")
 
     def _join_run(self, timeout: float = 120.0) -> bool:

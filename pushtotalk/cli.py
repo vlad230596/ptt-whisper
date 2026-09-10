@@ -260,8 +260,24 @@ def _review(_args: argparse.Namespace) -> int:
     Does not return when the window is closed: closing hides it and the process stays
     alive so the next F2 shows a window that is already built (see review.py). If another
     review process is already running, that one is raised and this returns instead.
+
+    Logging first, and into `cfg.REVIEW_LOG_FILE` rather than the app's own log -- see
+    that constant for both halves of why. Until 2026-09-10 this path configured logging
+    nowhere, so a process that lives for the whole session, decodes on a GPU and writes to
+    `dataset/` recorded nothing at all; the `try` around the import is `cli._run`'s, for
+    the same reason it has one.
     """
-    from . import review
+    from . import config as cfg
+    from .logsetup import setup_logging
+
+    setup_logging(cfg.REVIEW_LOG_FILE)
+    try:
+        from . import review
+    except Exception:
+        logging.getLogger("pushtotalk").exception(
+            "the review window could not be imported -- it was started with %s",
+            sys.executable)
+        raise
 
     if not review.open_window():
         # Not a failure: an already-running review process was raised instead of a second
