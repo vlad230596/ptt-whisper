@@ -51,7 +51,21 @@ def raw_capture_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def review(dataset_dir):
+def external_dir(tmp_path, monkeypatch):
+    """A scratch folder for another engine's transcripts of these recordings.
+
+    Isolated for the same reason `dataset_dir` is, and it matters more here: whatever
+    this machine happens to have in `logs/external` would otherwise be read by every
+    test that reloads or selects, and a source that turned up there would change what
+    `default_panes` puts on the right.
+    """
+    path = tmp_path / "external"
+    monkeypatch.setattr(cfg, "EXTERNAL_DIR", str(path))
+    return path
+
+
+@pytest.fixture
+def review(dataset_dir, external_dir):
     """A `_Review` built without ever touching Dear PyGui -- `__init__` makes no `dpg.*`
     call, so this is safe alongside the "no context" rule this file is built around."""
     return review_module._Review()
@@ -275,6 +289,13 @@ class _FakeDpg:
         # `_scroll_to_top` puts every scrolling container back to its first row on each
         # show; the offsets are recorded so a test can assert that happened.
         self.y_scroll: dict[str, float] = {}
+        # Tagged tables, and the host each was built in. The recordings table is
+        # tagged so the backfill can append rows to it (see `_add_table_row`), and
+        # deleting *that* host's children is what takes it away again -- which is what
+        # decides append-vs-rebuild. Keyed by parent because `_populate_runs` deletes a
+        # different host's children on every selection and must not be read as having
+        # taken the recordings table with it.
+        self.table_tags: dict[str, str | None] = {}
         self.shown: dict[str, bool] = {}
         self.clipboard: str | None = None
 
@@ -295,6 +316,10 @@ class _FakeDpg:
         self.selectables = []
         self.texts = []
         self.groups = []
+        for table, parent in list(self.table_tags.items()):
+            if parent == tag:
+                self.values.pop(table, None)
+                del self.table_tags[table]
 
     def add_selectable(self, *, label, tag=None, callback=None, user_data=None,
                        parent=None, **kwargs):
@@ -325,6 +350,10 @@ class _FakeDpg:
         raise AssertionError(f"no {label!r} on the menu for {popup_parent}")
 
     def table(self, *a, **kw):
+        tag = kw.get("tag")
+        if tag is not None:
+            self.values[tag] = "table"
+            self.table_tags[tag] = kw.get("parent")
         return _Ctx()
 
     def table_row(self, *a, **kw):
@@ -1922,6 +1951,7 @@ def test_winapi_does_not_offer_the_unicode_subclass_forms() -> None:
 
 def test_a_second_review_process_hands_over_instead_of_opening(monkeypatch) -> None:
     sent = []
+    monkeypatch.setattr(review_module.W, "mutex_exists", lambda name: True)
     monkeypatch.setattr(review_module.reviewipc, "send_command",
                         lambda command, **kw: sent.append(command) or {"ok": True})
     built = []
@@ -1933,6 +1963,9 @@ def test_a_second_review_process_hands_over_instead_of_opening(monkeypatch) -> N
 
 
 def test_nothing_listening_means_this_process_builds_the_window(monkeypatch) -> None:
+    # "Nothing there" is decided by the mutex now, not by a refused connection -- see
+    # winapi.mutex_exists for the two seconds that change bought back.
+    monkeypatch.setattr(review_module.W, "mutex_exists", lambda name: False)
     monkeypatch.setattr(review_module.reviewipc, "send_command", lambda *a, **kw: None)
     assert review_module._hand_over_to_running_window() is False
 
@@ -2434,3 +2467,626 @@ def test_a_run_whose_decode_cannot_be_found_still_points_at_a_row(ready_to_run) 
     assert run._right == review_module.decode_label(
         len(run._decodes) - 1, run._decodes[-1])
     assert "decoded in" in run._dpg.values[review_module._STATUS]
+
+
+# ------------------------------------------- another engine's transcripts, as a pane
+def _external(external_dir, name: str, rows: dict[str, str],
+              ms: dict[str, float] | None = None) -> None:
+    import json
+
+    external_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    for stem, text in rows.items():
+        row = {"stem": stem, "text": text}
+        if ms and stem in ms:
+            row["ms"] = ms[stem]
+        lines.append(json.dumps(row, ensure_ascii=False))
+    (external_dir / f"{name}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_an_external_source_is_offered_as_a_pane_and_resolves_to_its_text(
+        review, dataset_dir, external_dir) -> None:
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    options = review._dpg.configured[review_module._L_SOURCE]["items"]
+    assert "[gigaam-v3]" in options
+    # With the fixed entries, not appended after the decodes: its label does not move
+    # when a Run appends one.
+    assert options[:3] == [review_module.MY_TEXT, review_module.REFERENCE, "[gigaam-v3]"]
+    assert review._pane_text("[gigaam-v3]") == "their answer"
+
+
+def test_a_source_with_nothing_for_this_recording_offers_no_pane(
+        review, dataset_dir, external_dir) -> None:
+    _external(external_dir, "gigaam-v3", {"ptt_some_other_stem": "not this one"})
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    assert "[gigaam-v3]" not in review._dpg.configured[review_module._L_SOURCE]["items"]
+    assert review._right != "[gigaam-v3]"
+
+
+def test_with_an_external_source_the_panes_default_to_ours_against_theirs(
+        review, dataset_dir, external_dir) -> None:
+    """The whole point of paging through the archive with one of these on disk: our best
+    answer on the left, theirs on the right, no click per recording."""
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    live = next(i for i, d in enumerate(review._decodes) if d.get("source") == "live")
+    assert review._left == review_module.decode_label(live, review._decodes[live])
+    assert review._right == "[gigaam-v3]"
+
+
+def test_a_saved_reference_is_what_the_left_pane_defaults_to(
+        review, dataset_dir, external_dir) -> None:
+    """"Our best transcription, or the only one there is" -- the reference when there is
+    one, the live decode when there is not."""
+    from pushtotalk import archive
+
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
+    _three_decodes(dataset_dir)
+    archive.set_correction(dataset_dir, "ptt_20260819_120000_1", "what I actually said")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    assert review._left == review_module.REFERENCE
+    assert review._pane_text(review._left) == "what I actually said"
+    assert review._right == "[gigaam-v3]"
+
+
+def test_without_an_external_source_the_defaults_are_unchanged(
+        review, dataset_dir) -> None:
+    """No sidecar on disk is the normal state, and it must behave exactly as before:
+    live decode on the left, newest attempt on the right."""
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    live = next(i for i, d in enumerate(review._decodes) if d.get("source") == "live")
+    assert review._left == review_module.decode_label(live, review._decodes[live])
+    assert review._right == review_module.decode_label(
+        len(review._decodes) - 1, review._decodes[-1])
+
+
+def test_the_summary_line_carries_the_two_decode_times(
+        review, dataset_dir, external_dir) -> None:
+    """Speed is half of what a comparison against another engine is for, and the
+    recordings table's ASR column only ever shows this recording's *live* decode."""
+    from pushtotalk import archive
+
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"},
+              ms={"ptt_20260819_120000_1": 1561.0})
+    _record_with(dataset_dir, "ptt_20260819_120000_1",
+                 archive.make_decode("what was pasted", source="live", asr_ms=5680.0))
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    summary = review._dpg.values[review_module._DIFF_SUMMARY]
+    assert "5.68s -> 1.56s" in summary
+
+
+def test_a_reference_has_no_decode_time_to_show(review, dataset_dir, external_dir) -> None:
+    """An em dash rather than a number: a reference is something a person decided on, not
+    a decode with a duration."""
+    from pushtotalk import archive
+
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"},
+              ms={"ptt_20260819_120000_1": 1561.0})
+    _record_with(dataset_dir, "ptt_20260819_120000_1",
+                 archive.make_decode("what was pasted", source="live", asr_ms=5680.0))
+    archive.set_correction(dataset_dir, "ptt_20260819_120000_1", "what I said")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+
+    assert "— -> 1.56s" in review._dpg.values[review_module._DIFF_SUMMARY]
+
+
+def test_an_external_pane_is_never_written_into_the_archive(
+        review, dataset_dir, external_dir) -> None:
+    """The archive's `settings` block is a Whisper decode's options and a foreign engine
+    has none of them, so none of this may reach `dataset/`."""
+    from pushtotalk import archive
+
+    _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
+    _three_decodes(dataset_dir)
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+    before = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
+    review._render_panes()
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1") == before
+    assert all(d.get("text") != "their answer"
+               for d in archive.iter_decodes(before))
+
+
+# ------------------------------------------------- arrow keys page the recordings table
+@pytest.fixture
+def three_rows(review, dataset_dir):
+    """Three recordings, newest first (archive.list_entries' own order), none selected."""
+    for stamp in ("120000", "130000", "140000"):
+        _make_pair(dataset_dir, f"ptt_20260819_{stamp}_1", text=f"take {stamp}")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._populate_table()
+    return review
+
+
+def _stems(review):
+    return [entry.stem for entry, _text in review._visible]
+
+
+def test_down_and_up_step_through_the_recordings(three_rows) -> None:
+    review = three_rows
+    review._select(0)
+    review._on_next_recording()
+    assert review._selected.stem == _stems(review)[1]
+    review._on_next_recording()
+    assert review._selected.stem == _stems(review)[2]
+    review._on_prev_recording()
+    assert review._selected.stem == _stems(review)[1]
+
+
+def test_stepping_stops_at_both_ends(three_rows) -> None:
+    review = three_rows
+    review._select(0)
+    review._on_prev_recording()
+    assert review._selected_index == 0
+    review._select(2)
+    review._on_next_recording()
+    assert review._selected_index == 2
+
+
+def test_the_first_arrow_selects_the_newest_recording(three_rows) -> None:
+    """Nothing is selected until a show command does it, so an arrow arriving before one
+    has to mean something rather than nothing."""
+    review = three_rows
+    assert review._selected_index is None
+    review._on_next_recording()
+    assert review._selected_index == 0
+
+
+def test_an_arrow_key_moves_nothing_while_a_decode_is_running(three_rows) -> None:
+    """Same refusal `_show_newest` makes, for the same reason: re-selecting pulls the
+    settings, the panes and the editable text out from under a Run still writing to
+    them."""
+    review = three_rows
+    review._select(0)
+    review._run = review_module._Run(
+        stem=_stems(review)[0], overrides={}, preset=None,
+        audio=np.zeros(16000, dtype=np.float32), speech_seconds=1.0, rtf=None)
+    assert review._run.done is False
+    review._on_next_recording()
+    assert review._selected_index == 0
+    assert "decode is running" in review._dpg.values[review_module._STATUS]
+
+
+def test_an_arrow_key_moves_nothing_on_the_cleanup_tab(three_rows) -> None:
+    review = three_rows
+    review._select(0)
+    review._llm_tab_active = True
+    review._on_next_recording()
+    assert review._selected_index == 0
+
+
+def test_an_arrow_key_inside_a_text_box_is_a_caret_move(three_rows) -> None:
+    """Up/Down in "My text" or the search box belongs to that box. The window can only
+    tell the two apart by asking which widget has the keyboard."""
+    review = three_rows
+    review._select(0)
+    # The guard asks whether the item exists before asking whether it has the keyboard,
+    # so the widget has to be present here the way it is in a built window.
+    review._dpg.values[review_module._L_MINE] = ""
+    review._dpg.is_item_focused = lambda tag: tag == review_module._L_MINE
+    review._on_next_recording()
+    assert review._selected_index == 0
+    # ...and with nothing focused it pages as usual.
+    review._dpg.is_item_focused = lambda tag: False
+    review._on_next_recording()
+    assert review._selected_index == 1
+
+
+def _scrollable(review, *, visible=100.0, limit=200.0, at=0.0):
+    """Point the fake at a table host with room to scroll: 3 rows + a header in a
+    300 px content area showing 100 px of it."""
+    review._dpg.get_item_rect_size = lambda tag: (800.0, visible)
+    review._dpg.get_y_scroll_max = lambda tag: limit
+    review._dpg.get_y_scroll = lambda tag: at
+
+
+def test_stepping_onto_an_offscreen_row_scrolls_it_into_view(three_rows) -> None:
+    review = three_rows
+    review._select(0)
+    _scrollable(review)
+    review._dpg.y_scroll.clear()
+    review._on_next_recording()
+    review._on_next_recording()
+    # Row 2 of 3 (plus a header) in a 300 px content area: 75 px rows, so its bottom is
+    # at 300 and the 100 px viewport has to sit at 200.
+    assert review._dpg.y_scroll[review_module._TABLE_HOST] == pytest.approx(200.0)
+
+
+def test_a_row_already_on_screen_does_not_move_the_scroll(three_rows) -> None:
+    """The least movement that works: a table that jumped on every arrow key would make
+    the row you are reading change position under you."""
+    review = three_rows
+    review._select(0)
+    _scrollable(review, visible=300.0, limit=0.0)
+    review._dpg.y_scroll.clear()
+    review._on_next_recording()
+    assert review_module._TABLE_HOST not in review._dpg.y_scroll
+
+
+# ------------------------------------------------------------------ the row index
+# What `ptt review` opens with, and what a show costs afterwards. The window used to
+# re-read every record on both -- 223 ms of JSON parsing over this machine's 557
+# recordings, on every single F2 -- and now reads a page up front, backfills the rest on
+# a thread, and afterwards asks one os.scandir whether anything moved at all.
+def _count_reads(monkeypatch) -> list[str]:
+    """Every stem `archive.entry_for` is asked for from here on, in order."""
+    read: list[str] = []
+    real = review_module.archive.entry_for
+
+    def counted(data_dir, stem):
+        read.append(stem)
+        return real(data_dir, stem)
+
+    monkeypatch.setattr(review_module.archive, "entry_for", counted)
+    return read
+
+
+def _drain_backfill(review) -> None:
+    """Wait for the backfill thread and hand its rows to the render thread, the way the
+    frame loop would."""
+    if review._backfill_thread is not None:
+        review._backfill_thread.join(timeout=5)
+    review._poll_backfill()
+
+
+def test_first_load_reads_only_a_page_and_backfills_the_rest(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    for hour in range(10, 15):
+        _make_pair(dataset_dir, f"ptt_20260819_{hour}0000_1", text=f"at {hour}")
+    monkeypatch.setattr(cfg, "REVIEW_FIRST_PAGE", 2)
+    review._dpg = _FakeDpg()
+    read = _count_reads(monkeypatch)
+
+    review._first_load()
+
+    # The newest two, and only those, are what the window is built from. (`read` may
+    # already be longer: the backfill thread is running by now, which is the point.)
+    assert [entry.stem for entry, _text in review._rows] == [
+        "ptt_20260819_140000_1", "ptt_20260819_130000_1"]
+    assert read[:2] == ["ptt_20260819_140000_1", "ptt_20260819_130000_1"]
+
+    _drain_backfill(review)
+
+    assert [entry.stem for entry, _text in review._rows] == [
+        "ptt_20260819_140000_1", "ptt_20260819_130000_1", "ptt_20260819_120000_1",
+        "ptt_20260819_110000_1", "ptt_20260819_100000_1",
+    ]
+    assert review._backfill is None
+
+
+def test_first_load_with_no_page_reads_everything_up_front(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """REVIEW_FIRST_PAGE = 0 is the behaviour this window had before the split, kept as
+    a way back to it on a machine where the thread is not wanted."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1")
+    monkeypatch.setattr(cfg, "REVIEW_FIRST_PAGE", 0)
+    review._dpg = _FakeDpg()
+
+    review._first_load()
+
+    assert len(review._rows) == 2
+    assert review._backfill is None
+
+
+def test_the_backfill_appends_rows_and_keeps_the_selection(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """It appends rather than repopulating, which is what lets the archive fill in under
+    a window somebody is already using: the rows on screen keep their numbers, their
+    tags and the selection."""
+    for hour in range(10, 14):
+        _make_pair(dataset_dir, f"ptt_20260819_{hour}0000_1", text=f"at {hour}")
+    monkeypatch.setattr(cfg, "REVIEW_FIRST_PAGE", 1)
+    dpg = _FakeDpg()
+    review._dpg = dpg
+    review._first_load()
+    review._populate_table()
+    review._select(0)
+    deleted_before = len(dpg.deleted)
+
+    _drain_backfill(review)
+
+    assert review._selected.stem == "ptt_20260819_130000_1"
+    assert review._selected_index == 0
+    # The recordings table was never emptied -- the three older rows were added to it.
+    # (The hosts that *were* emptied belong to the selection: the decodes table and the
+    # two diff panes, repainted by `_select` above.)
+    assert review_module._TABLE_HOST not in dpg.deleted[deleted_before:]
+    assert [row["user_data"] for row in dpg.selectables] == [1, 2, 3]
+    assert [row["tag"] for row in dpg.selectables] == [
+        review._row_tag(index) for index in (1, 2, 3)]
+
+
+def test_the_backfill_honours_the_search_box(review, dataset_dir, monkeypatch) -> None:
+    """A query typed while the archive is still loading has to keep applying to what
+    arrives, or the older half of the table would ignore it."""
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="keep me")
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="keep me too")
+    _make_pair(dataset_dir, "ptt_20260819_110000_1", text="something else")
+    monkeypatch.setattr(cfg, "REVIEW_FIRST_PAGE", 1)
+    review._dpg = _FakeDpg()
+    review._first_load()
+    review._query = "keep me"
+    review._apply_filter()
+    review._populate_table()
+
+    _drain_backfill(review)
+
+    assert len(review._rows) == 3
+    assert [entry.stem for entry, _text in review._visible] == [
+        "ptt_20260819_130000_1", "ptt_20260819_120000_1"]
+
+
+def test_a_show_that_finds_nothing_new_reads_nothing_and_redraws_nothing(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """The cost this whole change is about. A show used to re-read every record and
+    rebuild every row to arrive at exactly the table already on screen."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+    review._hwnd = 4242
+    dpg = _FakeDpg()
+    review._dpg = dpg
+    monkeypatch.setattr(review_module.W, "ShowWindow", lambda hwnd, cmd: None)
+    monkeypatch.setattr(review_module.W, "IsIconic", lambda hwnd: False)
+    monkeypatch.setattr(review_module.paste, "activate", lambda hwnd, timeout=0.0: True)
+    review._reload()
+    review._populate_table()
+    deleted_before = len(dpg.deleted)
+    read = _count_reads(monkeypatch)
+
+    review._show()
+
+    assert read == []          # no record was opened
+    # and no row was redrawn: the only hosts emptied are the ones a *selection* repaints
+    # (the decodes table and the two diff panes), never the recordings table.
+    assert review_module._TABLE_HOST not in dpg.deleted[deleted_before:]
+    assert review._selected.stem == "ptt_20260819_130000_1"  # still selects the newest
+
+
+def test_a_refresh_reads_only_the_record_that_changed(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+    review._dpg = _FakeDpg()
+    review._reload()
+    read = _count_reads(monkeypatch)
+    (dataset_dir / "ptt_20260819_120000_1.txt").write_text("corrected\n", encoding="utf-8")
+
+    assert review._refresh_rows() is True
+    assert read == ["ptt_20260819_120000_1"]
+    assert [text for _entry, text in review._rows] == ["newer", "corrected"]
+
+
+def test_a_refresh_puts_a_new_recording_first(review, dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    review._dpg = _FakeDpg()
+    review._reload()
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+
+    assert review._refresh_rows() is True
+    assert [entry.stem for entry, _text in review._rows] == [
+        "ptt_20260819_130000_1", "ptt_20260819_120000_1"]
+
+
+def test_a_refresh_drops_a_recording_that_has_gone(review, dataset_dir) -> None:
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1")
+    review._dpg = _FakeDpg()
+    review._reload()
+    (dataset_dir / "ptt_20260819_130000_1.mp3").unlink()
+
+    assert review._refresh_rows() is True
+    assert [entry.stem for entry, _text in review._rows] == ["ptt_20260819_120000_1"]
+
+
+def test_rescan_also_drops_a_recording_that_has_gone(review, dataset_dir) -> None:
+    """`force` widens what counts as changed, and nothing else: what has gone is asked of
+    the real previous scan, or the forced path -- whose "previous" is empty by
+    construction -- would be the one that could not notice a deletion."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1")
+    review._dpg = _FakeDpg()
+    review._reload()
+    (dataset_dir / "ptt_20260819_130000_1.mp3").unlink()
+
+    review._on_rescan_clicked()
+
+    assert [entry.stem for entry, _text in review._rows] == ["ptt_20260819_120000_1"]
+
+
+def test_rescan_re_reads_every_record(review, dataset_dir, monkeypatch) -> None:
+    """The button's own meaning, and the escape hatch: a signature is a size and an
+    mtime, so a rewrite that changed neither is the one thing it cannot see."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1")
+    review._dpg = _FakeDpg()
+    review._reload()
+    read = _count_reads(monkeypatch)
+
+    review._on_rescan_clicked()
+
+    assert sorted(read) == ["ptt_20260819_120000_1", "ptt_20260819_130000_1"]
+
+
+# ------------------------------------------------------------------ the archived push
+def test_archived_folds_in_the_new_dictation_and_keeps_the_selection(
+    review, dataset_dir,
+) -> None:
+    """app.py says a dictation was archived; a window that is open shows it without
+    waiting to be shown again -- and without moving whatever is being worked on."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="the one being repaired")
+    review._dpg = _FakeDpg()
+    review._reload()
+    review._populate_table()
+    review._select(0)
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="just dictated")
+
+    review._on_archived({"stem": "ptt_20260819_130000_1"})
+
+    assert [entry.stem for entry, _text in review._rows] == [
+        "ptt_20260819_130000_1", "ptt_20260819_120000_1"]
+    assert review._selected.stem == "ptt_20260819_120000_1"
+    assert review._selected_index == 1
+    assert review._rows_stale is False
+
+
+def test_archived_during_a_decode_is_folded_in_when_it_finishes(
+    review, dataset_dir,
+) -> None:
+    """Renumbering the rows under a Run pulls the selection, the panes and the editable
+    text out from under it -- the reason a show refuses there too."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="being decoded")
+    review._dpg = _FakeDpg()
+    review._reload()
+    review._populate_table()
+    review._select(0)
+    review._run = SimpleNamespace(done=False)
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="just dictated")
+
+    review._on_archived({"stem": "ptt_20260819_130000_1"})
+
+    assert len(review._rows) == 1
+    assert review._rows_stale is True
+
+    review._run = SimpleNamespace(done=True)
+    review._poll_rows()
+
+    assert len(review._rows) == 2
+    assert review._rows_stale is False
+    assert review._selected.stem == "ptt_20260819_120000_1"
+
+
+def test_archived_is_a_command_the_app_can_send() -> None:
+    """The wire's own vocabulary: `send_command` refuses anything not in COMMANDS, so a
+    name added on one side only would raise in app.py rather than be ignored here."""
+    assert "archived" in review_module.reviewipc.COMMANDS
+
+
+def test_archived_arriving_on_the_command_queue_does_not_show_the_window(
+    review, dataset_dir,
+) -> None:
+    """It is news about the archive, not a request for a window. A hidden window folds it
+    in and stays hidden."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1")
+    review._dpg = _FakeDpg()
+    review._reload()
+    review._hidden = True
+    review._hwnd = 4242
+    _make_pair(dataset_dir, "ptt_20260819_130000_1")
+
+    review._commands.put(("archived", {"stem": "ptt_20260819_130000_1"}))
+    review._drain_commands()
+
+    assert review._hidden is True
+    assert len(review._rows) == 2
+
+
+# ------------------------------------------------------------------ the presence mutex
+def test_handover_asks_the_mutex_before_it_opens_any_socket(monkeypatch) -> None:
+    """The expensive question asked cheaply. With no review process there, this must not
+    reach the port at all -- on this machine that connect is a ~2 s wait, and it happens
+    inside the freshly spawned process, between the click and the window."""
+    sent = []
+    monkeypatch.setattr(review_module.W, "mutex_exists", lambda name: False)
+    monkeypatch.setattr(review_module.reviewipc, "send_command",
+                        lambda *a, **kw: sent.append(a) or {"ok": True})
+
+    assert review_module._hand_over_to_running_window() is False
+    assert sent == []
+
+
+def test_handover_raises_the_running_window_when_the_mutex_says_there_is_one(
+    monkeypatch,
+) -> None:
+    sent = []
+    monkeypatch.setattr(review_module.W, "mutex_exists", lambda name: True)
+    monkeypatch.setattr(review_module.reviewipc, "send_command",
+                        lambda command, **kw: sent.append(command) or {"ok": True})
+
+    assert review_module._hand_over_to_running_window() is True
+    assert sent == ["show"]
+
+
+def test_a_process_that_holds_the_mutex_but_does_not_answer_still_wins(
+    monkeypatch,
+) -> None:
+    """It claims the mutex before it binds its port, so "no answer" means "still starting
+    up" far more often than "gone". Building a second window is not the fix for either --
+    that is the two-processes-one-window state this whole function exists to prevent."""
+    monkeypatch.setattr(review_module.W, "mutex_exists", lambda name: True)
+    monkeypatch.setattr(review_module.reviewipc, "send_command", lambda *a, **kw: None)
+
+    assert review_module._hand_over_to_running_window() is True
+
+
+def test_open_window_claims_the_mutex_before_building_anything(monkeypatch) -> None:
+    """Claimed before the window exists, not after: the interesting couple of seconds are
+    the ones somebody is waiting through, and a process that announced itself only once
+    it was ready would be invisible for exactly that stretch."""
+    order = []
+    monkeypatch.setattr(review_module, "_hand_over_to_running_window", lambda: False)
+    monkeypatch.setattr(review_module.W, "claim_mutex",
+                        lambda name: order.append(("claim", name)) or True)
+
+    class _Fake:
+        def run(self):
+            order.append(("run", None))
+
+    monkeypatch.setattr(review_module, "_Review", _Fake)
+
+    assert review_module.open_window() is True
+    assert [step for step, _ in order] == ["claim", "run"]
+    assert order[0][1] == cfg.REVIEW_MUTEX_NAME
+
+
+def test_the_freshly_built_window_already_has_the_newest_recording_selected(
+    review, dataset_dir, monkeypatch,
+) -> None:
+    """A spawned review process never receives a "show": app.py sends the command before
+    it spawns, to something that is not listening yet. So the build has to select the
+    newest itself, or the first window of every run comes up with nothing selected and
+    both panes empty -- which is exactly what it did."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="older")
+    _make_pair(dataset_dir, "ptt_20260819_130000_1", text="newer")
+    dpg = _FakeDpg()
+    review._dpg = dpg
+    review._first_load()
+
+    review._populate_table()
+    review._select_newest()      # the one line `_build` calls, and so does every show
+
+    assert review._selected.stem == "ptt_20260819_130000_1"
+    assert review._selected_index == 0
+    assert dpg.values[review._row_tag(0)] is True    # the row is actually lit

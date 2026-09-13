@@ -19,6 +19,7 @@ import numpy as np
 from . import archive
 from . import config as cfg
 from . import cudalibs
+from . import engines
 from . import settings
 
 if TYPE_CHECKING:
@@ -278,6 +279,12 @@ class _Diagnostics:
 
 
 class Engine:
+    # Its name in `engines.SPECS`, and the only thing about this class the multi-engine
+    # plumbing in app.py reads directly. A class attribute rather than a lookup so that
+    # an engine object always knows what it is called -- which is what ends up in the
+    # record when a companion transcript is archived.
+    name = engines.WHISPER
+
     def __init__(self) -> None:
         self._model: WhisperModel | None = None
         self._batched: BatchedInferencePipeline | None = None

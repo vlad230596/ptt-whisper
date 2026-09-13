@@ -2832,3 +2832,143 @@ Three reasons it is not shipped on that reasoning alone:
 failure, so the frequency answers itself: grep for `CudaContextLost` over a month of
 ordinary use. If it is once a week, the banner and `ptt recover` are enough; if it is
 every morning, this is worth the measurement.
+
+## 31. What the multi-engine architecture left open (2026-09-13)
+
+The engine set, the paste engine and companions landed in one pass (CLAUDE.md, *"Two
+recognisers at once"*; GIGAAM.md, *"It runs live now"*). These are the parts that were
+named and deliberately not built.
+
+**a. The merge is still step 3 of a three-step plan, and steps 1 and 2 have not run.**
+GIGAAM.md's own ordering: a *mechanical* merge (GigaAM as the base, Whisper's latin-script
+tokens and digits substituted in by alignment) scored against the 18 human references
+first, an LLM merge on the existing `llama-server` second, and only if one of them beats a
+single engine does any of this matter. What this pass bought is the prerequisite: a
+two-engine machine now produces a matched pair on **every** dictation, automatically, in
+the record, with no extra GPU time. The bound to beat is in GIGAAM.md: an oracle picking
+per word gets 4.5 % error against GigaAM's 8.5 % and Whisper's 13.8 %.
+
+**b. The CPU contention with the keyboard hook — measured 2026-09-14, and this paragraph
+called the right suspect for the wrong reason. It shipped as a real bug; see item 32.**
+The guess here was CPU contention from eight onnxruntime threads. It is not that: the
+*decode* is invisible to the hook (0.3 ms worst GIL gap) and `gigaam_threads` turned out
+to be beside the point. What costs is the **load**, and what it costs is the **GIL**, not
+the CPU — `rt.InferenceSession` on the encoder holds it in one 905 ms block, three times
+`LowLevelHooksTimeout`. This paragraph was right that the load is the risky half and right
+that `_begin_companion_load` overlapping it with the recording is what makes it reachable.
+The mitigation shipped the same day (`gigaam_policy`, defaulting to `"always"`, so the
+freeze is paid at startup with no key held); the structural problem is item 32, and the
+cross-machine measurement this paragraph asked for is still worth having, since a machine
+with fewer cores will have a longer freeze, not a shorter one.
+
+**c. onnxruntime is pinned at 1.28.0 and the benchmark ran on 1.30.0.** The port is
+byte-identical to the verbatim reference *in this venv* (checked, 3 of 3 recordings), and
+differs from the 2026-09-11 benchmark on all three for that reason alone — a greedy RNN-T
+decoder turns an int8 near-tie into a different word. It was left alone deliberately:
+faster-whisper's Silero VAD runs on onnxruntime too and `vad_filter=True` is not optional
+here, so bumping it to make a bench reproduce, with no measurement of what it does to VAD,
+is not a trade this project makes. Worth doing if it is ever bumped for another reason:
+re-decode a handful of `dataset/` recordings through the real `Engine.transcribe` before
+and after, and check the VAD-only path separately.
+
+**d. The review window cannot Run a companion engine.** The repair bench re-decodes with
+Whisper only — presets, per-call overrides, repeats, the runs table, the Ref column, all of
+it is Whisper's. A companion appears as a pane and nothing more. Worth having: "decode this
+recording with GigaAM now" for a recording archived before the engine set included it, and
+for the 530 already in `dataset/`. It is not a small change: a companion has no presets and
+no run identity, so it would need its own row shape rather than joining `runs`, which is
+the same argument that put `companions` in a flat list.
+
+**e. The chooser's "Engines" tab has never been on screen in a test.** Its pure helpers
+(`_engine_save_hint`, `_install_status_text`, `_engine_run_tag`) have tests; the tab
+itself, the paste combo re-populating when a checkbox is ticked, and the install button's
+progress line during a real 95 s download have only been read, not watched. This suite
+deliberately never creates a Dear PyGui context, so that gap is structural — it is closed
+by the owner opening the window, not by another test.
+
+**f. No GPU provider for GigaAM, on purpose.** onnxruntime has CUDA and DirectML and this
+build ships neither. Beyond the wheel size, putting it on the GPU would give up the reason
+it is free: it would then compete with Whisper for the same device, which is exactly what
+`engines.Spec.device` and `engines.devices()` exist to warn about.
+
+**g. A second engine has never been run on a machine that is not this one.** Everything
+above is one 24-core desktop with an RTX 4060 Ti. The thread default
+(`min(8, cpu_count)`) is the reference implementation's, not a measurement of what is
+right beside a live dictation on four cores.
+
+## 32. A Python hook callback cannot survive another thread holding the GIL, and one of our own models does (2026-09-14)
+
+Reported from ordinary use, in the owner's words: F1 *"стала часто запускать основное
+действие от клавиши F1, то есть открытие справки ... наверное, в двух случаях из трёх"*.
+Dictation itself kept working. What had changed was the GigaAM companion (item 31).
+
+**The mechanism, measured rather than reasoned about.** The hook callback
+(`hotkeys.HookListener._callback`) is Python, so Windows cannot deliver a key event to it
+until it gets the GIL. A background thread that holds the GIL for longer than
+`LowLevelHooksTimeout` — unset on this machine, i.e. the 300 ms default — makes the system
+give up on the callback and hand the keystroke to the focused window. A probe thread
+measuring the largest gap between its own iterations, against each thing a key-down starts:
+
+| what | wall time | worst GIL gap |
+|---|---|---|
+| `gigaam.Engine.load()` on a thread | 1.21 s | **905 ms** (plus a 138 ms block) |
+| `asr.Engine.load()` (CTranslate2) on a thread | 2.91 s | 54 ms |
+| `gigaam.Engine.transcribe()` on a thread | 0.09 s | 0.3 ms |
+| `gigaam.Engine.unload()` (incl. `gc.collect()`) | 0.03 s | 27.9 ms |
+| `recorder.start()` / `media.pause()` (winrt) | 0.02 s | 0.2 / 1.5 ms |
+
+All of the freeze is **one session**, the encoder, inside pybind: 834 ms at
+`ORT_ENABLE_ALL`, 1164 ms at `ORT_DISABLE_ALL`, 637 ms reloading a graph already optimised
+and saved via `optimized_model_filepath`. The decoder and joint sessions are 3–5 ms each.
+So there is no knob inside onnxruntime that brings it under 300 ms, and graph optimisation
+is not what costs.
+
+**Why it presents as Help rather than as a dead hotkey.** The load starts at key-*down*,
+after the hook has already swallowed that press. What lands inside the freeze is the
+**auto-repeat**, which the hook otherwise swallows (`if repeat: return 1`). With
+`KeyboardDelay=1` (~500 ms to the first repeat) and `KeyboardSpeed=31` (~32 ms apart), the
+0.15–1.2 s freeze window catches the first repeat and roughly twenty more, and every one
+of them reaches the focused window as a plain `WM_KEYDOWN` for VK_F1.
+
+**Why it was *every other* dictation rather than once a session.** A second, independent
+bug: `_touch_model()` was only ever called by Whisper's load and decode, so the single
+idle clock stood still on a machine where Whisper cannot run — the owner's, after a sleep
+destroyed its CUDA context — every 30 s watchdog tick read "idle for hours", and GigaAM
+was dropped seconds after each dictation and reloaded on the next one. In the log for
+00:28–01:01 that is 6 loads across 11 dictations.
+
+**What shipped instead of a fix.** One lifetime policy per engine
+(`gigaam_policy`/`gigaam_idle_min`, config.py's GIGAAM_POLICY), defaulting to `"always"`
+so the second is paid at startup — before the hook is installed, where F1 belonging to the
+focused window is the correct answer — and a per-engine idle clock so a `"cached"` machine
+pays it once per burst rather than once per sentence. That narrows the exposure; it does
+not remove it. Any GigaAM load at key-down still leaks auto-repeats, and `"cached"` and
+`"per_dictation"` remain reachable settings.
+
+**What an actual fix would be, in rough order of cost.**
+
+1. **Take the GIL out of the hook's path.** A tiny C trampoline (or a `ctypes`-buildable
+   thunk) installed as the real `HOOKPROC`, deciding swallow/pass from a plain C struct
+   this process updates, and only *queueing* the event for Python. That is the only option
+   that makes the hook immune to anything any thread does — including a future dependency
+   nobody has profiled. It is also a new native artefact in a project whose whole Win32
+   surface is `ctypes` against system DLLs, and it needs testing against an injected
+   keystroke, which this project can do (`tools/selftest.py`) but not cheaply.
+2. **Load the companion in a subprocess** and keep it there, talking over the loopback
+   channel `reviewipc` already establishes. No GIL of ours is involved and the decode is
+   already comfortably fast enough to afford the round trip. The cost is a second
+   long-lived process and a second lifecycle to get right — `App._stop_review_process`
+   exists precisely because that is not free.
+3. **Suppress the auto-repeat differently.** The hook cannot, because the hook is what is
+   frozen. Nothing else sees the events. Recorded here only so it is not re-proposed.
+4. **Raise `LowLevelHooksTimeout`.** A per-user registry value under
+   `HKCU\Control Panel\Desktop`, needing a sign-out, and it slows down every low-level
+   hook on the machine, not ours. This project does not write to the registry outside the
+   Run key, and making the whole desktop's input path wait on us is not a trade worth
+   making. Rejected, not pending.
+
+**What to check the next time this is looked at.** Whether a newer onnxruntime releases
+the GIL during session initialisation (nothing suggests it is planned); whether the
+encoder can be loaded from a pre-serialised `.ort` format faster than the 637 ms measured
+here; and what the freeze is on a machine with fewer cores, since item 31b's
+cross-machine measurement is still outstanding and this one has headroom to spare.

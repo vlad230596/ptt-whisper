@@ -96,9 +96,18 @@ def _step_machine(root: Path) -> doctor.Report:
 
 
 def _step_model(repo: str, skip: bool) -> bool:
+    from . import engines
+
     _title("2. Model")
     if skip:
         _info("skipped (--skip-model)")
+        return True
+    running, source = settings.effective_engines()
+    if engines.WHISPER not in running:
+        # 2.9 GB is not a thing to download for an engine this machine has said it does
+        # not run. Not a failure either: the next step installs what it *does* run.
+        _info(f"skipped -- the engine set is {', '.join(running)} (from {source}), no "
+              f"whisper in it")
         return True
     # Check presence against the *effective* model_dir -- a machine already pointed at
     # an override should not be told its (unrelated) default location is missing. But
@@ -124,6 +133,43 @@ def _step_model(repo: str, skip: bool) -> bool:
     else:
         _note(message)
     return ok
+
+
+def _step_engines(skip: bool) -> None:
+    """The second recogniser's weights, but only for a machine that asked for one.
+
+    Silent unless `asr_engines` actually names something besides Whisper, which is the
+    whole of the policy here: the default engine set is Whisper alone, and downloading
+    204 MB for an engine nobody configured would be setup deciding something the owner
+    did not.
+
+    Unlike step 2, a failure here does *not* stop setup. On the default configuration
+    Whisper is what pastes, so a machine whose companion did not download still dictates
+    perfectly well -- and `doctor`, three steps later, fails the run and says so, which
+    is the right loudness for "the thing you configured is not installed yet".
+    """
+    from . import engines, gigaam
+
+    _title("2b. Second recogniser")
+    running, source = settings.effective_engines()
+    extra = [name for name in running if name != engines.WHISPER]
+    if not extra:
+        _info(f"engine set is {', '.join(running)} (from {source}) -- nothing else to "
+              f"install")
+        return
+    if skip:
+        _info("skipped (--skip-model)")
+        return
+    if engines.GIGAAM in extra:
+        directory = Path(settings.effective_gigaam_model_dir()[0])
+        gaps = gigaam.missing(directory)
+        if not gaps:
+            _good(f"already present: {directory} ({gigaam.size_mb(directory):.0f} MB)")
+            return
+        _info(f"missing: {', '.join(gaps)}")
+        _info(f"downloading GigaAM v3 -> {directory} (about 204 MB)")
+        ok, message = gigaam.fetch(directory)
+        (_good if ok else _note)(message)
 
 
 def _step_icons(root: Path) -> None:
@@ -205,6 +251,7 @@ def main(
     if not _step_model(repo, skip_model):
         print("\nStopping: without the model there is nothing to check.")
         return 1
+    _step_engines(skip_model)
     _step_icons(root)
     needs_prefix = _step_path(root, add_to_path)
     _step_autostart(autostart, elevated)

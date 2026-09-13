@@ -43,7 +43,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import archive, asr, config as cfg, media, micui, paste, recorder
+from . import archive, asr, config as cfg, engines, media, micui, paste, recorder
 from . import reviewipc, service, settings, text, updater
 from . import winapi as W
 from .hotkeys import HookListener, pump_messages
@@ -379,6 +379,143 @@ class _IdleUnloader:
                 log.exception("the model-idle watchdog tick failed")
 
 
+@dataclass(frozen=True)
+class _Decoded:
+    """One engine's finished answer for one recording.
+
+    The shape `_transcribe` works in once it stops caring which engine produced what:
+    the paste comes from one of these and the archive is written from one or two of them.
+    `clean` is the hallucination-filtered text that gets pasted, `raw` the unfiltered one
+    (stored only when the two differ -- see `archive.make_decode`).
+    """
+
+    engine: str
+    clean: str
+    raw: str
+    asr_ms: float
+    settings: dict | None
+
+
+class _CompanionRun:
+    """One companion engine decoding one recording, on a thread of its own.
+
+    This is what "run both engines at once" actually is. The worker thread owns Whisper
+    (it is serialised there against every review decode and the whole model-lifetime
+    machinery), so every *other* engine in the set gets a thread, started before the
+    Whisper decode so the two overlap. Measured on this archive, a median 18.5 s dictation
+    costs Whisper ~2.0 s on the GPU and GigaAM ~0.45 s on the CPU: run in parallel the
+    companion is finished about 1.5 s before the engine already being waited for, so it
+    adds nothing to the wait at all (GIGAAM.md, "The merge idea, and what it would cost").
+
+    **It archives itself, and that is the part with a race in it.** The companion usually
+    finishes *before* the primary, i.e. before `archive.store()` has created the record --
+    and whether there will be a record at all is not known until the primary decode comes
+    back, since a take that turns out silent is archived nowhere. So the worker tells this
+    object which it was, once it knows: `keep(stem)` or `discard()`. Whichever of the two
+    threads gets there second does the append, under this object's own lock, which is why
+    neither has to wait for the other. `archive.append_companion` is safe to call from
+    here: it takes the same cross-process record lock `append_decode` does.
+
+    **Nothing here can fail a dictation.** A companion that raises -- a model that is not
+    installed, an onnxruntime that will not start -- records the reason as the companion's
+    `error` and is otherwise invisible: the paste, the primary transcript and the record
+    are exactly what they would have been with no companion configured. The one exception
+    is when this engine *is* the paste engine, where the worker waits for it and reports
+    its failure like any other decode failure.
+    """
+
+    def __init__(self, engine, audio, data_dir: Path, duration_s: float) -> None:
+        self.engine = engine
+        self.name = getattr(engine, "name", "?")
+        self.text: str = ""
+        self.raw_text: str = ""
+        self.asr_ms: float | None = None
+        self.settings: dict | None = None
+        self.error: str | None = None
+        self.done = False
+        self._data_dir = data_dir
+        self._duration_s = duration_s
+        self._lock = threading.Lock()
+        self._stem: str | None = None
+        self._keep = False
+        self._archived = False
+        self._thread = threading.Thread(
+            target=self._run, args=(audio,), daemon=True,
+            name=f"companion-{self.name}",
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the decode is over. True if it finished within `timeout`."""
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def _run(self, audio) -> None:
+        started = time.monotonic()
+        try:
+            if not self.engine.ready:
+                self.engine.load()
+                started = time.monotonic()
+            segments = self.engine.transcribe(audio)
+            self.asr_ms = (time.monotonic() - started) * 1000
+            # The same two-line treatment a primary decode gets, and for the same reason:
+            # `raw_text` is only stored when the blocklist actually changed something, so
+            # its presence is the signal. It has never fired on GigaAM output -- that
+            # model does not produce the subtitle-credit artefact large-v3 does -- which
+            # makes running the filter here nearly free and its one hit, if it ever comes,
+            # worth knowing about.
+            self.text = text.clean(segments)
+            self.raw_text = text.join_segments(segments, drop_hallucinations=False)
+            self.settings = self.engine.effective_options()
+            log.info("companion %s: %d chars in %.2f s", self.name, len(self.text),
+                     (self.asr_ms or 0) / 1000)
+        except Exception as exc:  # noqa: BLE001 -- a companion may never cost a dictation
+            self.error = f"{type(exc).__name__}: {exc}"
+            log.warning("companion %s failed: %s", self.name, self.error)
+        finally:
+            with self._lock:
+                self.done = True
+                if self._keep:
+                    self._archive()
+
+    def keep(self, stem: str) -> None:
+        """The recording was archived under `stem`; write this companion into its record
+        now, or as soon as the decode finishes. Worker thread."""
+        with self._lock:
+            self._keep = True
+            self._stem = stem
+            if self.done:
+                self._archive()
+
+    def discard(self) -> None:
+        """There is no record to write into -- the take was silent, or the primary decode
+        failed -- so this result is dropped. Worker thread."""
+        with self._lock:
+            self._keep = False
+
+    def _archive(self) -> None:
+        """Caller holds `self._lock`. Never raises: `append_decode`'s contract is that a
+        lost decode is worse than a stopped sweep, but a companion is a comparison aid,
+        and losing the paste over one would invert that trade."""
+        if self._archived or self._stem is None:
+            return
+        self._archived = True
+        try:
+            archive.append_companion(
+                self._data_dir, self._stem,
+                archive.make_companion(
+                    self.name, self.text, raw_text=self.raw_text, source="live",
+                    asr_ms=self.asr_ms, settings=self.settings, error=self.error,
+                ),
+                duration_s=self._duration_s,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("archiving the %s companion for %s failed", self.name,
+                          self._stem)
+
+
 def claim_single_instance() -> bool:
     """False if another copy is already running. The handle is leaked deliberately:
     it must stay open for the lifetime of the process."""
@@ -513,6 +650,22 @@ class App:
     def __init__(self) -> None:
         self._actions: queue.Queue[str] = queue.Queue()
         self._engine = asr.Engine()
+        # Every engine in the set other than Whisper, built on first use and then kept --
+        # `engines.create` is cheap (it constructs an unloaded object), but the *model*
+        # behind it is not, and a fresh engine per dictation would reload 300 MB of ONNX
+        # every time. Only ever touched on the worker and loader threads, both of which
+        # go through `_companion_engine`.
+        #
+        # Whisper deliberately keeps its own attribute rather than joining this dict.
+        # Everything special in this file is special because of CUDA -- the `_cuda_lost`
+        # latch, the key-down preload's own thread, the review-IPC decode, the idle
+        # watchdog's VRAM arithmetic -- and none of it is true of an engine that never
+        # touches the GPU. Folding the two would mean a dict lookup at every one of those
+        # sites and a branch inside most of them.
+        self._companions: dict[str, engines.Engine] = {}
+        # The names a companion load is already running for, so a second key-down during
+        # the first one does not start a second load of the same model.
+        self._companion_loading: set[str] = set()
         # "the model is loaded and usable right now" -- set by whichever load got there
         # first (the startup preload under model_policy="always", or a lazy load on the
         # worker thread under the other two), cleared again by _unload_model. Only
@@ -528,12 +681,22 @@ class App:
         # started by a key-down is over in 2.4-2.7 s and the worker serves the review
         # decode right after it, whereas the startup one can be 9.5 s plus a warm-up.
         self._startup_preloading = threading.Event()
-        # Monotonic clock of the last thing that used the model (a load, a dictation, a
-        # review decode). Written on the worker/loader threads, read on the watchdog's;
-        # a float assignment is atomic enough for a fifteen-minute threshold. Initialised
-        # to "now" rather than 0.0: time.monotonic() is time since boot on Windows, so a
-        # zero would read as "idle for days" the moment a model appeared.
+        # Monotonic clock of the last thing that used the *Whisper* model (a load, a
+        # dictation, a review decode). Written on the worker/loader threads, read on the
+        # watchdog's; a float assignment is atomic enough for a fifteen-minute threshold.
+        # Initialised to "now" rather than 0.0: time.monotonic() is time since boot on
+        # Windows, so a zero would read as "idle for days" the moment a model appeared.
         self._model_used = time.monotonic()
+        # The same clock, one per companion, because each engine now has a lifetime
+        # policy of its own (config.py's GIGAAM_POLICY). One shared clock was the bug
+        # this splits up: it was only ever touched by Whisper's load and decode, so on a
+        # machine where Whisper cannot run -- the owner's, after a sleep killed its CUDA
+        # context -- it stood still at process start, every tick read "idle for hours",
+        # and GigaAM was dropped 30 s after each dictation and reloaded on the next one.
+        # That turned a once-per-session GIL freeze (see GIGAAM_POLICY) into a
+        # once-per-dictation one. Keyed by engine name and written on the loader and
+        # worker threads, same as the scalar above.
+        self._companion_used: dict[str, float] = {}
         # Started in run() whatever the policy, because the policy is read fresh on every
         # tick -- switching to "cached" at runtime must not need a restart to be watched.
         self._idle_unloader: _IdleUnloader | None = None
@@ -989,12 +1152,44 @@ class App:
         # undo: whether this run preloaded. Everything else about the policy is read
         # fresh (see _ensure_model/_model_is_idle), but by the time anyone changes the
         # file, startup has either loaded the model or it has not.
-        policy, policy_source = settings.effective_model_policy()
-        log.info("model policy %r (from %s)", policy, policy_source)
-        if policy == "always":
-            self._preloading.set()
-            self._startup_preloading.set()
-            threading.Thread(target=self._load_model, name="loader", daemon=True).start()
+        #
+        # Per engine since 2026-09-14, and for GigaAM this is the *normal* path rather
+        # than an opt-in: its default policy is "always" precisely so that its ~0.9 s of
+        # held GIL is paid here, where no key is down, instead of at key-down where it
+        # feeds the dictation key's auto-repeat to the focused window (config.py's
+        # GIGAAM_POLICY).
+        #
+        # Before the hook is installed, not after, and that ordering is the point rather
+        # than an accident: the main thread needs the GIL to reach `listener.install()`
+        # at all, so a GigaAM load started here delays the install by its own duration --
+        # during which there is no hook to time out and F1 belongs to whatever has focus,
+        # which is the correct answer for an app that is not listening yet. Starting it
+        # after the install would put the same second *behind* a live hook, which is
+        # exactly the failure this default exists to end.
+        running, _paste_engine = self._engine_plan()
+        preloading_whisper = False
+        for name in running:
+            try:
+                policy, policy_source, _idle, _idle_source = \
+                    settings.effective_engine_lifetime(name)
+            except KeyError:
+                log.warning("no model-lifetime setting for %r -- not preloading it", name)
+                continue
+            log.info("%s policy %r (from %s)", name, policy, policy_source)
+            if policy != "always":
+                continue
+            if name == engines.WHISPER:
+                # Only when Whisper is actually in the set: a machine configured for
+                # GigaAM alone must not pull 3.1 GB into VRAM at startup for a model
+                # nothing is going to ask, which is the same rule `_begin_model_load`
+                # already follows at key-down.
+                preloading_whisper = True
+                self._preloading.set()
+                self._startup_preloading.set()
+                threading.Thread(target=self._load_model, name="loader",
+                                 daemon=True).start()
+            else:
+                self._begin_companion_load(name, startup=True)
         # Started regardless of the policy, so switching to "cached" at runtime is
         # watched without a restart -- the tick itself asks what the policy is, and
         # returns immediately when there is no model resident to drop.
@@ -1017,11 +1212,14 @@ class App:
         )
         log.info("%s", build.line())
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
-        if policy == "always":
+        if preloading_whisper:
             self._status(f"Loading the model — hold {self._hotkey_rec} to dictate", 2500)
         else:
-            # Nothing is loading, and saying it was would be the first thing this line
-            # ever got wrong. The model arrives on the first dictation instead.
+            # Nothing is loading that anybody would wait for, and saying otherwise would
+            # be the first thing this line ever got wrong. A companion preloading in the
+            # background does not change it: the whole reason its policy defaults to
+            # "always" is that it lands before the first dictation rather than during
+            # one, so there is nothing here to warn about.
             self._status(f"Ready — hold {self._hotkey_rec} to dictate "
                          f"(the model loads when you do)", 2500)
         self._tray_state(f"hold {self._hotkey_rec} to dictate")
@@ -1163,7 +1361,22 @@ class App:
         all". A destroyed CUDA context cannot be rebuilt in this process, so retrying it
         buys nothing and spends 2 s of the recording plus a banner. `_ensure_model` says
         the same thing at key-up, where somebody is waiting for an answer.
+
+        **Since 2026-09-13 it loads the whole engine set, not only Whisper**, and the
+        arithmetic is the same one: GigaAM's load is 1.09-1.11 s against a dictation
+        that is usually longer, so overlapping the two removes the wait from the common
+        case rather than shortening it. Whisper is skipped outright when it is not in the
+        set -- a machine configured for `asr_engines: ["gigaam-v3"]` must not pull 3 GB
+        into VRAM for a model nothing is going to ask.
         """
+        running, _paste = self._engine_plan()
+        if engines.WHISPER in running:
+            self._begin_whisper_load()
+        for name in running:
+            if name != engines.WHISPER:
+                self._begin_companion_load(name)
+
+    def _begin_whisper_load(self) -> None:
         if self._cuda_lost is not None or self._engine.ready or self._preloading.is_set():
             return
         self._preloading.set()
@@ -1172,12 +1385,186 @@ class App:
             name="loader-keydown", daemon=True,
         ).start()
 
+    # ------------------------------------------------------------------ the engine set
+    def _engine_plan(self) -> tuple[list[str], str]:
+        """`(engines to run, the one whose transcript is pasted)`, read fresh.
+
+        Read fresh on every dictation and every key-down, like `model_policy` and unlike
+        `compute_type`: nothing here is baked into an object at construction, so changing
+        the engine set in the chooser reaches the very next dictation with no restart.
+        The one thing a restart still decides is whether a model that is no longer in the
+        set gets dropped promptly -- the idle watchdog does that within
+        `MODEL_IDLE_TICK_SEC` under a lazy policy, and not at all under `"always"`.
+        """
+        running, _source = settings.effective_engines()
+        paste_engine, _paste_source = settings.effective_paste_engine()
+        return running, paste_engine
+
+    def _companion_engine(self, name: str):
+        """The live engine object for `name`, built on first use.
+
+        Constructing one is cheap and loading one is not, so the object is kept for the
+        life of the process even after its model has been unloaded -- `load()`/`unload()`
+        are what cost, and both are on the object.
+        """
+        engine = self._companions.get(name)
+        if engine is None:
+            engine = engines.create(name)
+            self._companions[name] = engine
+        return engine
+
+    def _begin_companion_load(self, name: str, *, startup: bool = False) -> None:
+        """Start loading a companion's model on a thread. Two callers, and `startup` is
+        which: `run()`'s preload under that engine's `"always"` policy, and key-down under
+        the two lazy ones.
+
+        A thread rather than the worker for exactly the reason the Whisper key-down load
+        is on one: the worker handles key-up, and a worker inside `load()` would leave the
+        recorder capturing past the release for as long as the load took.
+
+        **The startup caller is the one that matters for the keyboard, and it is why
+        `gigaam_policy` defaults to `"always"`.** A GigaAM load holds the GIL for ~0.9 s
+        in one block (config.py's GIGAAM_POLICY has the measurement), which is three
+        times Windows' `LowLevelHooksTimeout`, so for that second the hook callback
+        cannot run and the dictation key's auto-repeat goes to the focused window
+        instead. At startup nobody is holding a key; at key-down somebody is, by
+        definition.
+
+        A failure here is deliberately quiet -- one log line, no banner. Unlike Whisper's
+        key-down load, which owns the transcript and whose failure means there will not be
+        one, a companion that cannot load costs nothing anybody is waiting for; the
+        decode's own thread will meet the same failure again in a moment and record it as
+        the companion's `error`, which is where it belongs. The exception, as everywhere
+        else in this feature, is a companion that is also the paste engine: there
+        `_transcribe` waits for it and reports what it says. That holds for the startup
+        load too -- a machine whose GigaAM weights are missing must still reach its
+        hotkey, and `ptt doctor` is what says so in words.
+        """
+        if name in self._companion_loading:
+            return
+        try:
+            engine = self._companion_engine(name)
+        except Exception:  # noqa: BLE001 -- an unknown engine name must not stop a dictation
+            log.exception("could not create the %s engine", name)
+            return
+        if engine.ready:
+            return
+        self._companion_loading.add(name)
+
+        def load() -> None:
+            try:
+                took = engine.load()
+                self._touch_companion(name)
+                log.info("%s loaded %s in %.2f s", name,
+                         "at startup" if startup else "during the recording", took)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("loading %s failed: %s: %s", name, type(exc).__name__, exc)
+            finally:
+                self._companion_loading.discard(name)
+
+        threading.Thread(target=load, name=f"loader-{name}", daemon=True).start()
+
     # ------------------------------------------------------------------ model lifetime
     def _touch_model(self) -> None:
-        """Restart the idle clock. Called by every load and after every decode, live or
-        review -- "idle" means "nothing has used the model since", so the review window
-        borrowing it counts exactly as much as a dictation does."""
+        """Restart Whisper's idle clock. Called by every load and after every decode,
+        live or review -- "idle" means "nothing has used the model since", so the review
+        window borrowing it counts exactly as much as a dictation does."""
         self._model_used = time.monotonic()
+
+    def _touch_companion(self, name: str) -> None:
+        """The same, for one companion. Called where the companion is loaded and where a
+        dictation starts one decoding -- the two things that "used it" can mean for an
+        engine with no review-window path of its own."""
+        self._companion_used[name] = time.monotonic()
+
+    def _last_use(self, name: str) -> float:
+        """When `name` was last used. An engine that is resident without ever having been
+        touched (nothing can produce that today, but a future load path could) reads as
+        used *now* rather than at the epoch, so a missing entry can never be the reason a
+        model is dropped."""
+        if name == engines.WHISPER:
+            return self._model_used
+        return self._companion_used.get(name, time.monotonic())
+
+    def _any_engine_ready(self) -> bool:
+        """Whether *any* engine is holding a model right now.
+
+        The idle watchdog's cheapest check, and it has to span the whole set rather than
+        ask Whisper: a machine running only GigaAM would otherwise never unload anything,
+        because the attribute the watchdog used to read would be False forever.
+        """
+        return self._engine.ready or any(e.ready for e in self._companions.values())
+
+    def _resident_engines(self) -> list[tuple[str, engines.Engine]]:
+        """`(name, engine)` for every model currently in memory, Whisper included."""
+        resident: list[tuple[str, engines.Engine]] = []
+        if self._engine.ready:
+            resident.append((engines.WHISPER, self._engine))
+        for name, engine in self._companions.items():
+            if engine.ready:
+                resident.append((name, engine))
+        return resident
+
+    def _engines_to_drop(self, *, idle: bool,
+                         now: float | None = None) -> list[tuple[str, engines.Engine]]:
+        """Which resident models this moment's policies say to unload, and why.
+
+        One function for both callers, because the question only differs in which policy
+        it is looking for: the watchdog asks for the `"cached"` models that have gone
+        unused for their own idle minutes (`idle=True`), and the end of a dictation asks
+        for the `"per_dictation"` ones (`idle=False`).
+
+        **Read fresh, per engine, every time**, which is what makes a `settings.json`
+        edit reach a running process -- and what makes the two engines independent: since
+        2026-09-14 each one has its own policy and its own idle minutes
+        (`settings.effective_engine_lifetime`), so Whisper can be `"cached"` at an hour
+        while GigaAM is `"always"`, which is the shipped default and the reason the
+        keyboard hook is not frozen once per dictation (config.py's GIGAAM_POLICY).
+
+        An engine whose name this build has no lifetime keys for is left resident: that
+        can only mean the engine registry and the settings table have drifted apart
+        (`settings._LIFETIME_ACCESSORS` has a test against exactly that), and dropping a
+        model on the strength of a policy nobody chose for it is the worse guess.
+        """
+        now = time.monotonic() if now is None else now
+        targets: list[tuple[str, engines.Engine]] = []
+        for name, engine in self._resident_engines():
+            try:
+                policy, _psrc, idle_min, _isrc = settings.effective_engine_lifetime(name)
+            except KeyError:
+                log.warning("no model-lifetime setting for %r -- leaving it loaded", name)
+                continue
+            if idle:
+                if policy == "cached" and now - self._last_use(name) >= idle_min * 60:
+                    targets.append((name, engine))
+            elif policy == "per_dictation":
+                targets.append((name, engine))
+        return targets
+
+    def _unload_engines(self, targets: list[tuple[str, engines.Engine]]) -> None:
+        """Drop the given models. Worker thread, so this is serialised against every
+        `transcribe()` in the process -- the property that makes the unload safe at all.
+
+        `Engine.unload()` never raises (see its docstring), and the `except` is there to
+        hold a companion to that same contract: a model that will not go away costs
+        memory, and nothing here may cost a dictation.
+
+        `_model_ready` is cleared only when *Whisper* went, not when anything went. It is
+        Whisper's own "there is a model to decode with" event, which `_ensure_model`
+        waits on; clearing it because a companion was dropped would have been a lie about
+        a model still sitting in VRAM.
+        """
+        released = False
+        for name, engine in targets:
+            try:
+                if engine.unload():
+                    released = True
+                    if name == engines.WHISPER:
+                        self._model_ready.clear()
+            except Exception:  # noqa: BLE001 -- unload() promises not to raise; hold it to it
+                log.exception("unloading %s failed", name)
+        if released:
+            self._tray_state(f"hold {self._hotkey_rec} to dictate")
 
     def _ensure_model(self) -> bool:
         """Worker thread only. Make sure there is a model to decode with.
@@ -1251,40 +1638,50 @@ class App:
         fifteen minutes -- the same shape `recorder.SilenceTracker` already uses.
 
         Cheapest check first: `ready` is an attribute read and is False for the whole
-        time a "cached" machine is not dictating, so the usual tick costs nothing and
+        time a fully lazy machine is not dictating, so the usual tick costs nothing and
         never opens settings.json at all. `_recording`/`_busy` keep it quiet across a
         dictation in progress; they are belt and braces rather than the safety property,
         since the unload runs on the worker thread and so cannot land inside a decode
         either way.
+
+        The verdict itself is `_engines_to_drop`'s, per engine and per policy, so a
+        machine holding GigaAM under `"always"` and Whisper under `"cached"` -- the
+        shipped default -- ticks True for Whisper alone and leaves the other one where it
+        is. Under the old single policy the answer was one bool for the whole set.
         """
-        if not self._engine.ready:
-            return False
-        policy, _source = settings.effective_model_policy()
-        if policy != "cached":
+        if not self._any_engine_ready():
             return False
         if self._recording or self._busy.is_set():
             return False
-        idle_min, _source = settings.effective_model_idle_min()
-        now = time.monotonic() if now is None else now
-        return now - self._model_used >= idle_min * 60
+        return bool(self._engines_to_drop(idle=True, now=now))
 
     def _unload_model(self) -> None:
         """The worker-thread half of the watchdog, and `_ACTION_UNLOAD_MODEL`'s handler.
 
-        Re-checks the policy because minutes can pass between the tick that queued this
-        and the worker reaching it, and an "always" arriving in settings.json during that
-        gap has to win. `Engine.unload()` never raises (see its docstring): a model that
-        will not go away costs VRAM, and nothing here may cost a dictation.
+        Asks `_engines_to_drop` again rather than trusting the tick that queued this:
+        minutes can pass in between, and an `"always"` arriving in settings.json during
+        that gap has to win. That re-read is also why the answer can legitimately come
+        back empty here, which is not worth a log line -- the tick that queued it said
+        something different a moment ago, and both were true when they were taken.
+
+        **It re-asks the whole question, not just the policy, and that closes a small
+        hole.** The old version dropped every model whenever the one policy was not
+        `"always"`, so an unload queued a moment before a key-down ran *between* key-down
+        and key-up -- the worker is idle there, the recorder is not -- and the model was
+        dropped and immediately reloaded at key-up. Re-running the idle arithmetic makes
+        a model that has just been used ineligible, and `_recording`/`_busy` cover the
+        case the clock cannot see: Whisper's clock is not touched by a key-down that
+        finds it already loaded.
         """
-        if not self._engine.ready:
+        if not self._any_engine_ready():
             return
-        policy, _source = settings.effective_model_policy()
-        if policy == "always":
-            log.info("not unloading: the model policy is %r now", policy)
+        if self._recording or self._busy.is_set():
             return
-        if self._engine.unload():
-            self._model_ready.clear()
-            self._tray_state(f"hold {self._hotkey_rec} to dictate")
+        targets = self._engines_to_drop(idle=True)
+        if targets:
+            log.info("unloading %s: unused for its own idle minutes",
+                     ", ".join(name for name, _engine in targets))
+        self._unload_engines(targets)
 
     def _release_model_if_per_dictation(self) -> None:
         """`per_dictation`'s unload, once a dictation (or a review decode) is completely
@@ -1292,12 +1689,15 @@ class App:
         anyone is actually waiting on, and even 0.04 s does not belong in front of it.
         Swallows rather than raises for the same reason: the text is already in the
         target window by the time this runs, so a failure here is a log line.
+
+        Per engine, like everything else here: a set where Whisper is `"per_dictation"`
+        and GigaAM is `"always"` drops one of the two and keeps the other.
         """
-        policy, _source = settings.effective_model_policy()
-        if policy != "per_dictation":
+        targets = self._engines_to_drop(idle=False)
+        if not targets:
             return
         try:
-            self._unload_model()
+            self._unload_engines(targets)
         except Exception:  # noqa: BLE001 -- the dictation already succeeded
             log.exception("could not release the model after the dictation")
 
@@ -1461,6 +1861,106 @@ class App:
         if cfg.PAUSE_MEDIA:
             self._media_pool.submit(self._media.resume)
 
+    def _start_companions(self, running: list[str], audio,
+                          duration_s: float) -> list[_CompanionRun]:
+        """Start every engine in the set except Whisper, each on its own thread.
+
+        Started before the Whisper decode rather than after it -- that ordering is the
+        entire feature. A companion that began when Whisper did has finished long before
+        it; one started afterwards would add its own time to the wait.
+
+        A companion that cannot even be *constructed* (an engine name this build does not
+        know, because settings.json came from a newer one) is logged and skipped: the
+        dictation goes ahead with whatever is left, which is the same degrade-and-say-so
+        rule `settings.effective_engines` follows for the same input.
+        """
+        runs: list[_CompanionRun] = []
+        for name in running:
+            if name == engines.WHISPER:
+                continue
+            try:
+                run = _CompanionRun(self._companion_engine(name), audio,
+                                    Path(cfg.DATA_DIR), duration_s)
+            except Exception:  # noqa: BLE001 -- a companion may never cost a dictation
+                log.exception("could not start the %s companion", name)
+                continue
+            # The other half of this engine's idle clock, alongside its load. "Idle"
+            # means nothing has used the model since, and a dictation being fed to it is
+            # exactly that -- touched here, on the worker thread, rather than when the
+            # decode finishes, because the run's own thread may outlive this dictation
+            # and a clock written from there would need a callback for nothing: a decode
+            # that started counts as use whatever it goes on to produce.
+            self._touch_companion(name)
+            run.start()
+            runs.append(run)
+        return runs
+
+    def _decode_with_whisper(self, audio, duration: float) -> _Decoded:
+        """The worker thread's own decode -- unchanged from what this method did before
+        there was more than one engine, lifted out so `_transcribe` can call it or not.
+
+        Whisper stays on the worker thread rather than joining the companions on theirs,
+        and that is a safety property rather than symmetry: every `Engine.transcribe()`
+        in this process is serialised here, against every other dictation and against the
+        review window's borrowed decodes, so there is exactly one thread making CUDA calls
+        on the resident model. A companion never touches the GPU, which is what makes it
+        safe to put on a thread of its own.
+        """
+        # Waits for the startup preload, or does the load right here under a lazy
+        # model_policy -- see _ensure_model for why the three cases do not consult the
+        # policy at all, and why a latched `_cuda_lost` is the one thing it refuses.
+        self._ensure_model()
+        self._status("Transcribing ...", 0)
+        self._tray_state("transcribing")
+        started = time.monotonic()
+        ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
+        try:
+            segments = self._engine.transcribe(
+                audio, on_start=ticker.on_start, on_progress=ticker.on_progress
+            )
+        finally:
+            ticker.stop()
+        asr_ms = (time.monotonic() - started) * 1000
+        # The idle watchdog measures from the last *use*, not the last load.
+        self._touch_model()
+        speech_seconds = ticker.speech_seconds
+        if speech_seconds > 0:
+            self._asr_rtf_history.append((asr_ms / 1000) / speech_seconds)
+        return _Decoded(
+            engine=engines.WHISPER,
+            clean=text.clean(segments),
+            raw=text.join_segments(segments, drop_hallucinations=False),
+            asr_ms=asr_ms,
+            settings=self._engine.effective_options(),
+        )
+
+    def _await_paste_companion(self, name: str,
+                               runs: list[_CompanionRun]) -> _Decoded:
+        """Block until the companion whose text is to be pasted has finished.
+
+        The one place a companion is allowed to make anybody wait, and it is not really a
+        wait: when Whisper is also in the set it has already been waited for, and the
+        companion finished about 1.5 s earlier. When it is *not*, this is simply the
+        decode, and the status line is the same one Whisper's own decode shows.
+
+        No timeout, deliberately. There is nothing sensible to do with a half-finished
+        decode of somebody's dictation, and every way the engine can actually fail --
+        a missing model, an onnxruntime that will not start -- comes back as `error`
+        rather than as a hang. A ceiling here would be a guess that turns a slow machine
+        into a lost dictation.
+        """
+        run = next((r for r in runs if r.name == name), None)
+        if run is None:
+            raise RuntimeError(f"{name} is the paste engine but it did not start")
+        if not run.done:
+            self._status("Transcribing ...", 0)
+            self._tray_state("transcribing")
+        run.wait()
+        if run.error is not None:
+            raise RuntimeError(f"{name}: {run.error}")
+        return _Decoded(engine=name, clean=run.text, raw=run.raw_text,
+                        asr_ms=run.asr_ms or 0.0, settings=run.settings)
+
     def _transcribe(self, audio, elapsed_ms: float) -> None:
         duration = len(audio) / cfg.SAMPLE_RATE
         # Computed once, unconditionally, before transcription even runs -- and reused
@@ -1489,40 +1989,55 @@ class App:
         raw_capture_keep, _raw_capture_keep_source = settings.effective_raw_capture_keep()
         archive.write_raw_capture(Path(cfg.RAW_CAPTURE_DIR), stem, audio, cfg.SAMPLE_RATE,
                                   raw_capture_keep)
+        # The engine set for this dictation, read fresh -- see `_engine_plan`. Every
+        # engine other than Whisper is started **here**, before the Whisper decode, so
+        # the two overlap: that is the whole of "run both at once". Measured on this
+        # archive, the companion finishes about 1.5 s before the engine already being
+        # waited for, so on the usual configuration it costs nothing at all.
+        running, paste_engine = self._engine_plan()
+        companion_runs = self._start_companions(running, audio, elapsed_ms / 1000)
+
         # Everything from the model load to the end of the decode, under one handler:
         # these are the two steps that can fail with the audio not yet transcribed and
         # nothing on disk but the ring above, which the next couple of dictations can
         # prune away. See _keep_failed_capture.
+        whisper: _Decoded | None = None
         try:
-            # Waits for the startup preload, or does the load right here under a lazy
-            # model_policy -- see _ensure_model for why the three cases do not consult the
-            # policy at all, and why a latched `_cuda_lost` is the one thing it refuses.
-            self._ensure_model()
-
-            self._status("Transcribing ...", 0)
-            self._tray_state("transcribing")
-            started = time.monotonic()
-            ticker = _ProgressTicker(self._osd, duration, self._current_asr_rtf())
-            try:
-                segments = self._engine.transcribe(
-                    audio, on_start=ticker.on_start, on_progress=ticker.on_progress
-                )
-            finally:
-                ticker.stop()
+            if engines.WHISPER in running:
+                try:
+                    whisper = self._decode_with_whisper(audio, duration)
+                except Exception:
+                    # A Whisper failure is only *this dictation's* failure when Whisper
+                    # is the engine being pasted. With a companion in that role the
+                    # transcript is on its way from somewhere else, and taking the
+                    # dictation down here would throw away a perfectly good one -- so it
+                    # is re-raised for the handler below only in the first case.
+                    if paste_engine == engines.WHISPER:
+                        raise
+                    log.exception("the whisper decode failed; %s is the paste engine, "
+                                  "carrying on without it", paste_engine)
+            if paste_engine == engines.WHISPER:
+                primary = whisper
+            else:
+                primary = self._await_paste_companion(paste_engine, companion_runs)
+            if primary is None:
+                raise RuntimeError(
+                    f"{paste_engine} is the paste engine but produced no transcript")
         except Exception as exc:
+            # Nothing was archived, so there is no record for a companion to be written
+            # into. Their results are in the log and the audio is in failed_captures/,
+            # which is what `ptt recover` reads.
+            for run in companion_runs:
+                run.discard()
             self._keep_failed_capture(stem, audio, exc, elapsed_ms)
             return
-        asr_ms = (time.monotonic() - started) * 1000
-        # The idle watchdog measures from the last *use*, not the last load.
-        self._touch_model()
-        speech_seconds = ticker.speech_seconds
-        if speech_seconds > 0:
-            sample_rtf = (asr_ms / 1000) / speech_seconds
-            self._asr_rtf_history.append(sample_rtf)
+        asr_ms = primary.asr_ms
 
-        clean = text.clean(segments)
-        raw = text.join_segments(segments, drop_hallucinations=False)
+        clean = primary.clean
+        raw = primary.raw
         if not clean:
+            for run in companion_runs:
+                run.discard()
             # A red banner, and up for long enough to be read. This is the other half of
             # BACKLOG item 12 and the one the incident that reopened it actually hit: the
             # microphone was live enough to clear MIN_RMS (so neither the live "no sound"
@@ -1547,13 +2062,43 @@ class App:
             # itself (this variable), independently of whatever Engine.transcribe() did to
             # its own local copy; a second, needless mp3 generation on top of the first
             # must never happen here.
-            archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE, clean, raw,
-                          duration_s=elapsed_ms / 1000, asr_ms=asr_ms,
-                          asr_settings=self._engine.effective_options())
+            #
+            # `runs` holds Whisper decodes and only those (see archive.SCHEMA), so a
+            # dictation with no Whisper in the engine set archives the audio and leaves
+            # the transcript to the companion about to be appended below --
+            # `archive.entry_text` reads it back from there.
+            if whisper is not None:
+                archive.store(data_dir, stem, audio, cfg.SAMPLE_RATE,
+                              whisper.clean, whisper.raw,
+                              duration_s=elapsed_ms / 1000, asr_ms=whisper.asr_ms,
+                              asr_settings=whisper.settings,
+                              paste_engine=primary.engine)
+            else:
+                archive.store_audio(data_dir, stem, audio, cfg.SAMPLE_RATE,
+                                    duration_s=elapsed_ms / 1000,
+                                    paste_engine=primary.engine)
+            # Hand every companion the stem it is to write itself into. The ones already
+            # finished append here and now (~24 ms each, after the archive and before the
+            # paste); the ones still decoding append from their own thread when they land.
+            # See `_CompanionRun` for why that hand-off is what it is.
+            for run in companion_runs:
+                run.keep(stem)
+        else:
+            for run in companion_runs:
+                run.discard()
 
         stats = (f"{len(clean)} chars | rec {elapsed_ms / 1000:.1f}s "
                  f"| asr {asr_ms / 1000:.1f}s")
+        if primary.engine != engines.WHISPER:
+            # Only when it is not the historical answer: on the default one-engine
+            # machine this line is exactly what it has always been.
+            stats += f" | {primary.engine}"
         log.info("%s: %s", stats, clean)
+
+        if cfg.KEEP_AUDIO:
+            # After the paste, never before it: this is a courtesy to a window that may
+            # not even exist, and the words are what the person is waiting for.
+            self._notify_review(stem)
 
         outcome = paste.deliver(clean, self._target_hwnd)
         if outcome is paste.Outcome.OK:
@@ -1691,28 +2236,71 @@ class App:
         The review window is built once and then hidden rather than closed (see
         review.py), so the common case here is a loopback message to a process that is
         already up: the window appears immediately instead of paying a second for a fresh
-        process, its Dear PyGui context, the archive scan and the font. A refused
-        connection is not an error -- it is how this learns that there is no review
-        process yet.
+        process, its Dear PyGui context, the archive scan and the font.
+
+        **Whether there is one at all is asked of a named mutex, not of the port.** A
+        refused connection used to be how this learned that there is no review process
+        yet, and on this machine that answer takes ~2.01 s to arrive (see
+        `winapi.mutex_exists`) -- two of them, since the spawned process asks the same
+        question again, were 4 of the 4.7 seconds measured between F2 and a window on a
+        cold open. `mutex_exists` is 1.5 us and cannot be intercepted, because nothing
+        leaves the kernel.
 
         `send_command` is called from the worker thread and blocks for at most
         REVIEW_UI_TIMEOUT_SEC, which is deliberately short: nothing behind it decodes
         anything, it only queues a flag for that process's render loop, so a slow answer
         means it is wedged and spawning a fresh one is the better move.
         """
+        if not W.mutex_exists(cfg.REVIEW_MUTEX_NAME):
+            self._spawn_review()
+            return
         response = reviewipc.send_command(
             command, host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
             timeout=cfg.REVIEW_UI_TIMEOUT_SEC, **payload)
         if response is not None and response.get("ok"):
             return
-        if self._review_proc is not None and self._review_proc.poll() is None:
-            # It is starting up (or wedged): its command server is not listening yet.
-            # Spawning a second one would leave two processes and one reachable window,
-            # so this waits for the next key press instead.
-            log.info("the review process is running but not answering yet; not spawning "
-                     "a second")
+        # A process holds the mutex and did not answer: it is starting up (it claims the
+        # mutex before it binds its port) or it is wedged. Spawning a second one would
+        # leave two processes and one reachable window, so this waits for the next key
+        # press instead. This used to ask `self._review_proc`, which is None for a
+        # `ptt review` started from a console -- the mutex has no such blind spot.
+        log.info("the review process is running but not answering yet; not spawning "
+                 "a second")
+
+    def _notify_review(self, stem: str) -> None:
+        """Tell a review window, if one is up, that `stem` has been archived.
+
+        It is the review window that refreshes its own table; all this says is "look
+        again now". Which matters only when that window is *visible* -- a hidden one
+        rescans on its next show anyway -- but that is the case the owner asked for: the
+        window open on one screen while dictating into another, listing the dictation
+        seconds after it was spoken instead of whenever it is next shown.
+
+        **Never spawns one**, unlike `_reach_review`: nobody asked for a window, and a
+        machine that has not opened the review window this run must not have a process
+        started for it by dictating. A refused connection is the normal answer and is not
+        logged as a failure.
+
+        **On a thread of its own**, and that is the load-bearing part. `send_command`
+        blocks for up to REVIEW_UI_TIMEOUT_SEC, and this is the worker thread -- the one
+        the next dictation queues behind, and the one `_finish_recording` still has to
+        get back to in order to unload the model under `per_dictation`. A wedged review
+        process must cost this dictation nothing at all, so nothing here is waited on.
+        """
+        if not W.mutex_exists(cfg.REVIEW_MUTEX_NAME):
+            # No review process at all: say nothing, and above all open no socket. This
+            # is the common case on a machine that never opens the window, it is asked
+            # once per dictation, and it costs 1.5 us.
             return
-        self._spawn_review()
+
+        def announce() -> None:
+            response = reviewipc.send_command(
+                "archived", host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
+                timeout=cfg.REVIEW_UI_TIMEOUT_SEC, stem=stem)
+            if response is not None and response.get("ok"):
+                log.info("review window told about %s", stem)
+
+        threading.Thread(target=announce, name="review-notify", daemon=True).start()
 
     def _spawn_review(self) -> None:
         """Launch `ptt review` as its own detached process, which shows its own window.

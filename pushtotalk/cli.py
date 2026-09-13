@@ -173,6 +173,71 @@ def _doctor(_args: argparse.Namespace) -> int:
     return doctor.main(service.PROJECT_ROOT)
 
 
+def _print_engines() -> None:
+    """The engine set and which member of it pastes -- printed by `ptt devices` and by
+    `ptt engines`, so the two cannot describe the machine differently.
+
+    Says where each model is only for the engines actually in the set: listing the
+    GigaAM directory on a machine that does not run GigaAM would be four lines about
+    something switched off.
+    """
+    from . import config as cfg
+    from . import engines, settings
+
+    running, source = settings.effective_engines()
+    paste_engine, paste_source = settings.effective_paste_engine()
+    print(f"\nasr_engines = {', '.join(running)} (from {source})")
+    if source == settings.SETTINGS_SOURCE:
+        print(f"  config.py default is {', '.join(cfg.ASR_ENGINES)}")
+    for name in running:
+        spec = engines.SPECS[name]
+        marker = " <- pasted" if name == paste_engine else ""
+        print(f"  {name:<12} {spec.device:<5} {spec.label}{marker}")
+        # One lifetime per engine since 2026-09-14 -- printed under the engine it belongs
+        # to rather than in a block of its own, because the whole point of the split is
+        # that the two answers differ. See config.py's GIGAAM_POLICY.
+        try:
+            lifetime = settings.effective_engine_lifetime(name)
+        except KeyError:
+            print("    lifetime: no setting for this engine")
+            continue
+        policy, p_source, idle_min, i_source = lifetime
+        detail = (f", {idle_min:g} idle minute(s) (from {i_source})"
+                  if policy == "cached" else "")
+        print(f"    lifetime: {policy!r} (from {p_source}){detail}")
+    print(f"paste_engine = {paste_engine!r} (from {paste_source})")
+    shared = {device: names for device, names in engines.devices(running).items()
+              if len(names) > 1}
+    for device, names in shared.items():
+        print(f"  ! {' and '.join(names)} both run on the {device}: they will not "
+              f"overlap, they will add up")
+    if engines.GIGAAM in running:
+        from . import gigaam
+
+        directory, dir_source = settings.effective_gigaam_model_dir()
+        gaps = gigaam.missing(Path(directory))
+        state = ", ".join(gaps) if gaps else f"{gigaam.size_mb(Path(directory)):.0f} MB"
+        print(f"  gigaam_model_dir = {directory} (from {dir_source}) -- {state}")
+        threads, threads_source = settings.effective_gigaam_threads()
+        print(f"  gigaam_threads = {threads} (from {threads_source})"
+              f"{' -- 0 means min(8, cpu_count)' if threads == 0 else ''}")
+
+
+def _engines(_args: argparse.Namespace) -> int:
+    """Every engine this build knows, and the set this machine is configured for."""
+    from . import engines
+
+    print("available engines:")
+    for name in engines.NAMES:
+        spec = engines.SPECS[name]
+        print(f"  {name:<12} {spec.device:<5} {spec.label}")
+        print(f"  {'':<12} {'':<5} {spec.blurb}")
+    _print_engines()
+    print("\nChange them in the chooser's \"Engines\" tab (`ptt mic`), or by hand in "
+          "settings.json.")
+    return 0
+
+
 def _devices(_args: argparse.Namespace) -> int:
     """Available without a running instance, unlike the microphone chooser."""
     from . import config as cfg
@@ -184,6 +249,7 @@ def _devices(_args: argparse.Namespace) -> int:
     default = getattr(cfg, "MIC", None)
     if source == settings.SETTINGS_SOURCE and default:
         print(f"  config.py default is {default!r}; `ptt mic` changes the choice")
+    _print_engines()
     compute_type, ct_source = settings.effective_compute_type()
     print(f"compute_type = {compute_type!r} (from {ct_source})")
     if ct_source == settings.SETTINGS_SOURCE:
@@ -192,16 +258,11 @@ def _devices(_args: argparse.Namespace) -> int:
     print(f"batch_mode = {batch_mode!r} (from {batch_mode_source})")
     if batch_mode_source == settings.SETTINGS_SOURCE:
         print(f"  config.py default is {cfg.BATCH_MODE!r}")
-    policy, policy_source = settings.effective_model_policy()
-    print(f"model_policy = {policy!r} (from {policy_source})")
-    if policy_source == settings.SETTINGS_SOURCE:
-        print(f"  config.py default is {cfg.MODEL_POLICY!r}")
-    if policy == "cached":
-        # Only meaningful under "cached", and printing it under the other two would
-        # suggest it did something there -- the same call the chooser's Model tab makes
-        # by hiding the field outright (micui._model_idle_visible).
-        idle_min, idle_source = settings.effective_model_idle_min()
-        print(f"  model_idle_min = {idle_min:g} (from {idle_source})")
+    # The model-lifetime policies are printed by `_print_engines` above, one under each
+    # engine in the set -- there is a pair per engine since 2026-09-14, and a standalone
+    # `model_policy` line here would have printed Whisper's on a machine that does not run
+    # Whisper. `model_idle_min` still only appears under "cached", for the reason the
+    # chooser hides that field outright for the other two (micui._model_idle_visible).
     exit_code = 0
     try:
         resolved = recorder.Recorder(mic, cfg.SAMPLE_RATE,
@@ -283,7 +344,7 @@ def _review(_args: argparse.Namespace) -> int:
         # Not a failure: an already-running review process was raised instead of a second
         # window being built (review.open_window's own handover), which is what was
         # wanted anyway.
-        print("a review window is already open -- raised it")
+        print("a review window is already open")
         return 0
     return 0
 
@@ -616,6 +677,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "devices", help="list input devices and resolve the chosen microphone"
     ).set_defaults(handler=_devices)
+
+    sub.add_parser(
+        "engines", help="list the recognisers and the set this machine runs"
+    ).set_defaults(handler=_engines)
 
     mic = sub.add_parser("mic", help="choose the microphone, with a live level meter")
     mic.add_argument("--reset", action="store_true",

@@ -339,7 +339,29 @@ def mp3_roundtrip(samples: np.ndarray, sample_rate: int) -> np.ndarray:
 # `make_decode()` builds one flat dict and `append_decode()` folds it into the right run;
 # `iter_decodes()` unfolds them back, each with its run's `preset`/`settings` merged in,
 # so a reader never has to know which schema the file on disk was written in.
-SCHEMA = 2
+# Schema 3 (2026-09-13) adds one top-level list, `companions`: what a *second*
+# recogniser made of this same recording, when the engine set had one (see engines.py).
+# Purely additive -- no existing field changed meaning and no existing reader of `runs`
+# had to learn anything -- which is the whole reason it is a list of its own rather than
+# `runs` gaining an `engine` field. Two arguments decided that:
+#
+# * A run's `settings` block *is* `asr.Engine.effective_options()`. Another engine's
+#   options are a different set of keys entirely, so a run claiming to be one would
+#   mislead every reader that assumes Whisper's: `varying_keys`, the review window's
+#   "Settings that differ here" column, `tools/sweep.py`'s `already_done`. Each of those
+#   would have had to grow an engine filter, and each of them forgetting to would be a
+#   quiet wrong answer rather than a loud one.
+# * The grouping `runs` exists for buys a companion nothing. It is there so that eight
+#   repeats of one preset do not write the same fourteen-key settings dict eight times --
+#   and GigaAM, the engine this was built for, has *no decoding parameters at all*
+#   (greedy RNN-T: no beam, no temperature, no hotwords). A flat list is the honest
+#   shape for something with nothing to group by.
+#
+# This is also the distinction `external.py` draws, and it still holds: a transcript
+# *benchmarked* from outside stays a file in logs/external/, because backfilling hundreds
+# of the owner's records is not undoable. A companion here is different in kind -- this
+# app produced it, for this dictation, at the moment the record was created.
+SCHEMA = 3
 
 VALID_SOURCES: tuple[str, ...] = ("live", "sweep", "review")
 
@@ -513,6 +535,7 @@ def new_record(stem: str, *, duration_s: float | None = None) -> dict:
         "rating": None,
         "correction": None,
         "runs": [],
+        "companions": [],
     }
 
 
@@ -654,9 +677,123 @@ def next_repeat(record: dict | None, preset: Any, settings: Any) -> int:
     return 0
 
 
+# ------------------------------------------------------------- companions: another engine
+# Schema 3's one addition -- see the comment on SCHEMA for why this is a flat list beside
+# `runs` rather than a kind of run. Everything here is small on purpose: a companion has
+# no presets, no repeats and no run identity, because the engine it comes from has
+# nothing to vary.
+
+# Descriptive, not enforced, the same standing `DECODE_SETTINGS_KEYS` has: the keys a
+# companion's `settings` block is expected to carry, so that a reader knows what to look
+# for. A different engine will have different ones, and that is the point -- nothing
+# validates the contents.
+COMPANION_SETTINGS_KEYS: tuple[str, ...] = ("engine", "model_dir", "device", "threads")
+
+
+def make_companion(
+    engine: str,
+    text: str,
+    *,
+    raw_text: str | None = None,
+    source: str = "live",
+    asr_ms: float | None = None,
+    settings: dict | None = None,
+    at: str | None = None,
+    error: str | None = None,
+) -> dict:
+    """One element of `companions`: what `engine` made of this recording.
+
+    `error` is the field that makes this worth having over simply not writing anything.
+    A companion that failed -- a model that is not installed, an onnxruntime that could
+    not start -- is a fact about this dictation, and a record that silently has no
+    companion is indistinguishable from one where the engine was never enabled. So a
+    failure is recorded with `text=""` and the reason in words, and the review window can
+    say why the pane is empty instead of not offering it.
+
+    `raw_text` follows `make_decode`'s rule exactly: it is stored only when the
+    hallucination filter actually changed something, so passing the unfiltered text is
+    always safe.
+    """
+    if source not in VALID_SOURCES:
+        raise ValueError(
+            f"source must be one of {', '.join(VALID_SOURCES)}, not {source!r}")
+    if not isinstance(engine, str) or not engine.strip():
+        raise ValueError("a companion needs the name of the engine that produced it")
+    if raw_text is not None and raw_text.strip() == text.strip():
+        raw_text = None
+    return {
+        "at": at or datetime.now().isoformat(),
+        "engine": engine.strip(),
+        "source": source,
+        "text": text,
+        "raw_text": raw_text,
+        "asr_ms": asr_ms,
+        "settings": settings,
+        "error": error,
+    }
+
+
+def iter_companions(record: dict | None) -> list[dict]:
+    """Every companion transcript in `record`, in the order they were appended.
+
+    Tolerant of a record written by an older build (no `companions` key at all) and of a
+    malformed element, for the same reason every reader here is: this is a comparison
+    aid, and a half-written list must cost the panes that one entry rather than the
+    window.
+    """
+    if not isinstance(record, dict):
+        return []
+    return [c for c in (record.get("companions") or []) if isinstance(c, dict)]
+
+
+def latest_companions(record: dict | None) -> dict[str, dict]:
+    """`{engine: its newest companion}` for `record`.
+
+    Newest by append order rather than by `at`, deliberately: `append_companion` never
+    reorders, so append order *is* chronological here, and unlike `runs` there is no
+    grouping that could make a later entry land earlier in the list. One entry per engine
+    is what the review window's pane combo wants -- an engine that ran three times on one
+    recording (a repeat from the repair bench, one day) is still one thing to look at.
+    """
+    out: dict[str, dict] = {}
+    for companion in iter_companions(record):
+        engine = companion.get("engine")
+        if isinstance(engine, str) and engine:
+            out[engine] = companion
+    return out
+
+
+def append_companion(
+    data_dir: Path, stem: str, companion: dict, *, duration_s: float | None = None,
+) -> None:
+    """Append one companion transcript to `stem`'s record, creating the record if needed.
+
+    Same durability, same locking and the same raises-on-failure contract as
+    `append_decode` -- it goes through the identical whole-file temp + fsync + rename
+    under the identical cross-process lock, because a companion arriving while a sweep is
+    appending to the same record is exactly the case that lock exists for.
+
+    It does *not* create the mp3. A companion is only ever appended after `store()` has
+    archived the recording, so in the normal case the record is already there; the
+    create-if-missing path exists so that a companion which lands after a failed
+    `store()` is kept rather than dropped, and a record with a transcript and no audio is
+    still better than neither.
+    """
+    path = record_path(data_dir, stem)
+    with _record_lock(path):
+        record = _load_for_update(data_dir, stem)
+        if duration_s is not None and record.get("duration_s") is None:
+            record["duration_s"] = duration_s
+        if not isinstance(record.get("companions"), list):
+            record["companions"] = []
+        record["companions"].append(companion)
+        _write_record(path, record)
+
+
 def upgrade(record: dict) -> dict:
     """`record` in the current schema. Schema 1's flat `decodes` list is folded into
-    schema 2's runs, preserving order; anything already current is returned unchanged.
+    schema 2's runs, preserving order, and schema 3's `companions` list is added empty;
+    anything already current is returned unchanged.
 
     In memory only -- `read_record` upgrades what it hands out so no reader ever sees a
     schema 1 record, and `_load_for_update` upgrades before every write so an entry
@@ -667,8 +804,10 @@ def upgrade(record: dict) -> dict:
         return record
     if "decodes" not in record:
         record.setdefault("runs", [])
+        record.setdefault("companions", [])
         record["schema"] = SCHEMA
         return record
+    record.setdefault("companions", [])
     decodes = record.pop("decodes")
     # Not `= []`: a record can legitimately hold both, if an instance still running
     # pre-schema-2 code appended to a record this one had already grouped. Its flat
@@ -711,6 +850,8 @@ def _load_for_update(data_dir: Path, stem: str) -> dict:
             value = upgrade(value)
             if not isinstance(value.get("runs"), list):
                 value["runs"] = []
+            if not isinstance(value.get("companions"), list):
+                value["companions"] = []
             return value
         _quarantine_corrupt(path)
     legacy = legacy_record(data_dir, stem)
@@ -719,6 +860,7 @@ def _load_for_update(data_dir: Path, stem: str) -> dict:
 
 def append_decode(
     data_dir: Path, stem: str, decode: dict, *, duration_s: float | None = None,
+    paste_engine: str | None = None,
 ) -> None:
     """Append one decode to `stem`'s record, creating the record if it does not exist.
 
@@ -735,13 +877,17 @@ def append_decode(
     loses results is worse than one that stops.
 
     `duration_s` fills the record-level field only when it is not already set: a decode
-    never changes the length of the recording it decoded.
+    never changes the length of the recording it decoded. `paste_engine` (see `store`)
+    is set when given and left alone otherwise, so a later sweep appending to this record
+    cannot erase what the live dictation recorded about itself.
     """
     path = record_path(data_dir, stem)
     with _record_lock(path):
         record = _load_for_update(data_dir, stem)
         if duration_s is not None and record.get("duration_s") is None:
             record["duration_s"] = duration_s
+        if paste_engine is not None:
+            record["paste_engine"] = paste_engine
         _fold_decode(record, decode)
         _write_record(path, record)
 
@@ -944,6 +1090,7 @@ def store(
     duration_s: float | None = None,
     asr_ms: float | None = None,
     asr_settings: dict | None = None,
+    paste_engine: str | None = None,
 ) -> None:
     """Persist one utterance as exactly two files: `<stem>.mp3` and `<stem>.json`.
 
@@ -957,6 +1104,14 @@ def store(
     does not have to reconstruct them from settings.json's current state and log
     timestamps the way BACKLOG item 18 had to. None when the caller does not know them,
     and it stays null rather than being guessed.
+
+    `paste_engine` names the engine whose text actually reached the caret (schema 3). It
+    matters only on a machine running more than one recogniser: with
+    `asr_engines: ["whisper", "gigaam-v3"]` and `paste_engine: "gigaam-v3"` the decode
+    written here is Whisper's and the pasted text is a companion's, and without this field
+    `entry_text` would confidently report the wrong one as "what this recording
+    transcribed to". None means "the primary decode" -- which is what every record written
+    before 2026-09-13 means too.
     """
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -965,8 +1120,42 @@ def store(
             data_dir, stem,
             make_decode(text, raw_text=raw_text, source="live", repeat=0,
                         asr_ms=asr_ms, settings=asr_settings),
-            duration_s=duration_s,
+            duration_s=duration_s, paste_engine=paste_engine,
         )
+    except Exception:
+        log.exception("archiving %s failed", stem)
+
+
+def store_audio(
+    data_dir: Path,
+    stem: str,
+    samples: np.ndarray,
+    sample_rate: int,
+    *,
+    duration_s: float | None = None,
+    paste_engine: str | None = None,
+) -> None:
+    """`store()`'s audio half, for a dictation Whisper had no part in.
+
+    A machine whose engine set does not include Whisper (`asr_engines: ["gigaam-v3"]`)
+    has no decode to write into `runs` -- that list is Whisper's by construction, see the
+    SCHEMA comment -- so the mp3 is archived here and the transcript arrives moments later
+    as a companion (`append_companion`, which creates or updates the same record under the
+    same lock). `entry_text` reads it back from there.
+
+    Never raises, exactly like `store()`: a failed archive must not lose the paste.
+    """
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        encode_mp3(data_dir / f"{stem}.mp3", samples, sample_rate)
+        path = record_path(data_dir, stem)
+        with _record_lock(path):
+            record = _load_for_update(data_dir, stem)
+            if duration_s is not None and record.get("duration_s") is None:
+                record["duration_s"] = duration_s
+            if paste_engine is not None:
+                record["paste_engine"] = paste_engine
+            _write_record(path, record)
     except Exception:
         log.exception("archiving %s failed", stem)
 
@@ -1015,6 +1204,68 @@ def _parse_timestamp(stem: str) -> datetime | None:
         return datetime.strptime(date_part + time_part, "%Y%m%d%H%M%S")
     except ValueError:
         return None
+
+
+# What a stem's files looked like at a moment in time: enough to tell "nothing has
+# changed here" from "this recording has a new decode in it" without opening anything.
+# A tuple per file rather than only the record's mtime, so a legacy sidecar (`.fixed.txt`,
+# `.rating.txt`) counts as a change too -- those are still read as a fallback, and a
+# signature that ignored them would leave `ptt fix` invisible to an open review window.
+Signature = tuple[tuple[str, int, int], ...]
+
+
+def scan_stems(data_dir: Path) -> dict[str, Signature]:
+    """Every archived recording in `data_dir` and a signature of its files, from **one**
+    `os.scandir` and no file reads at all.
+
+    This is the cheap half of `list_entries`: the stems, their order (the timestamp is in
+    the name) and whether anything about them has changed since the last look -- for
+    557 recordings, **1.2 ms against `list_entries`'s 223 ms**, because `list_entries`
+    parses all 9.8 MB of records to answer any question at all. Windows fills in
+    `DirEntry.stat()` from the directory listing itself, so the mtimes are free.
+
+    A stem is everything before the first dot (`ptt_x.raw.txt` belongs to `ptt_x`, which
+    `Path.stem` would answer as `ptt_x.raw`), and a stem with no `.mp3` is not a
+    recording -- the same condition `entry_for` applies, checked here without a `stat`
+    per candidate.
+
+    Never raises: a directory that is not there, or that vanishes mid-scan, is "no
+    recordings", the same answer `list_entries` gives for it.
+    """
+    files: dict[str, list[tuple[str, int, int]]] = {}
+    have_mp3: set[str] = set()
+    try:
+        entries = list(os.scandir(data_dir))
+    except OSError as exc:
+        log.info("could not scan %s (%s)", data_dir, exc)
+        return {}
+    for item in entries:
+        name = item.name
+        if not name.startswith("ptt_"):
+            continue
+        stem, _, suffix = name.partition(".")
+        try:
+            if not item.is_file():
+                continue
+            info = item.stat()
+        except OSError:
+            continue  # deleted between the listing and the stat
+        files.setdefault(stem, []).append((suffix, info.st_mtime_ns, info.st_size))
+        if suffix == "mp3":
+            have_mp3.add(stem)
+    return {stem: tuple(sorted(parts))
+            for stem, parts in files.items() if stem in have_mp3}
+
+
+def stems_newest_first(stems) -> list[str]:
+    """`stems` ordered the way `list_entries` orders its entries -- newest first, by the
+    timestamp embedded in the name, with an unparseable stem sorting last.
+
+    Ordering without reading anything is what lets the review window decide *which*
+    records to read first, and read the rest later.
+    """
+    return sorted(stems, key=lambda s: (_parse_timestamp(s) or datetime.min, s),
+                  reverse=True)
 
 
 def entry_for(data_dir: Path, stem: str) -> Entry | None:
@@ -1082,13 +1333,39 @@ def entry_record(entry: Entry) -> dict | None:
 
 
 def entry_text(entry: Entry) -> str:
-    """The archived transcript: the record's primary decode (see `primary_decode`), or
-    the legacy `<stem>.txt`, or "" when neither is readable. The one place anything is
-    allowed to ask "what did this recording transcribe to" -- `entry.txt` is not it any
-    more, because a recording archived after the two-file change has no `.txt` at all."""
-    decode = primary_decode(entry_record(entry))
+    """The archived transcript: the record's primary decode (see `primary_decode`), or a
+    companion's, or the legacy `<stem>.txt`, or "" when none is readable. The one place
+    anything is allowed to ask "what did this recording transcribe to" -- `entry.txt` is
+    not it any more, because a recording archived after the two-file change has no `.txt`
+    at all.
+
+    **The companion fallback is not a nicety, it is the only answer for one real
+    configuration.** `runs` holds Whisper decodes and nothing else (see the SCHEMA
+    comment), so a machine whose engine set does not include Whisper at all -- a
+    legitimate setting since 2026-09-13, `asr_engines: ["gigaam-v3"]` -- archives every
+    recording with an empty `runs` and one companion. Without this, the review table, the
+    verdict, the run-on flag and `ptt fix` would every one of them read that recording as
+    having transcribed to nothing. The *newest* companion wins for the same reason the
+    primary decode does: it is the one the paste came from.
+    """
+    record = entry_record(entry)
+    # What actually reached the caret, when the record says (see `store`). Only ever set
+    # on a machine running more than one engine, and only consulted when it names a
+    # companion: with Whisper pasting -- every record before 2026-09-13 and every
+    # single-engine machine since -- this falls straight through to the primary decode.
+    if isinstance(record, dict):
+        pasted = record.get("paste_engine")
+        if isinstance(pasted, str) and pasted:
+            companion = latest_companions(record).get(pasted)
+            if companion is not None and isinstance(companion.get("text"), str):
+                return companion["text"].strip()
+    decode = primary_decode(record)
     if decode is not None and isinstance(decode.get("text"), str):
         return decode["text"].strip()
+    for companion in reversed(iter_companions(record)):
+        text = companion.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
     return (_read_text_file(entry.txt) or "").strip()
 
 

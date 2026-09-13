@@ -462,6 +462,8 @@ TrackPopupMenu = _decl(user32, "TrackPopupMenu", w.BOOL, w.HMENU, w.UINT,
 advapi32 = WinDLL("advapi32", use_last_error=True)
 
 CreateMutexW = _decl(kernel32, "CreateMutexW", w.HANDLE, w.LPVOID, w.BOOL, w.LPCWSTR)
+OpenMutexW = _decl(kernel32, "OpenMutexW", w.HANDLE, w.DWORD, w.BOOL, w.LPCWSTR)
+SYNCHRONIZE = 0x00100000
 OpenProcess = _decl(kernel32, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
 CloseHandle = _decl(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
 GetCurrentProcessId = _decl(kernel32, "GetCurrentProcessId", w.DWORD)
@@ -499,6 +501,42 @@ class _SID_AND_ATTRIBUTES(Structure):
 
 class TOKEN_MANDATORY_LABEL(Structure):
     _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+
+def claim_mutex(name: str) -> bool:
+    """Claim the named mutex `name`, and say whether this process is the first to.
+
+    The handle is **leaked deliberately**: the object has to outlive this call and live
+    exactly as long as the process, which is the whole point -- Windows destroys it when
+    the last handle closes, so a process that dies (cleanly, killed, or crashed) stops
+    announcing itself with no cleanup code anywhere and nothing stale left behind. Same
+    mechanism and same reasoning as `app.claim_single_instance`.
+    """
+    CreateMutexW(None, True, name)
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
+
+
+def mutex_exists(name: str) -> bool:
+    """Whether some process is holding the named mutex `name`. Measured at **1.5 us**.
+
+    The point of asking this way: on this machine a TCP connect to a *closed* loopback
+    port does not fail fast -- the refusal arrives ~2.01 s later, whatever timeout is
+    asked for (measured across four ports and two timeouts; almost certainly a security
+    product on the Windows Filtering Platform). So "nothing is listening" -- the answer
+    the review-window plumbing needs before it can spawn one -- cost two seconds of
+    silence every time it was asked by connecting. A kernel object answers the same
+    question a million times faster and cannot be intercepted by anything on the network
+    path, because there is no network path.
+
+    **The handle is closed, and that is load-bearing rather than tidiness.** A handle
+    held here would keep the object alive after its owner exited, so this would keep
+    answering True forever and a review window could never be started again.
+    """
+    handle = OpenMutexW(SYNCHRONIZE, False, name)
+    if not handle:
+        return False
+    CloseHandle(handle)
+    return True
 
 
 def process_integrity_level(pid: int) -> int | None:

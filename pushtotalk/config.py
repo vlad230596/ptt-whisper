@@ -117,6 +117,111 @@ RAW_CAPTURE_DIR = str(Path(LOG_DIR) / "raw_captures")
 FAILED_CAPTURE_KEEP = 5
 FAILED_CAPTURE_DIR = str(Path(LOG_DIR) / "failed_captures")
 
+# Where another engine's transcripts of these same recordings can be dropped so the
+# review window's two panes can diff them against ours -- one `<source>.jsonl` per
+# engine, one line per recording. See pushtotalk/external.py for the format and for why
+# this is a folder beside the archive rather than extra decodes inside it. Under logs/
+# for the same two reasons RAW_CAPTURE_DIR is: `archive.list_entries()` globs DATA_DIR
+# for `ptt_*` stems and must not meet anything else, and logs/ is gitignored, which is
+# where transcripts of the owner's own voice belong. Nothing is written here by the app;
+# an absent directory simply means no external source, which is the normal state.
+EXTERNAL_DIR = str(Path(LOG_DIR) / "external")
+
+# ------------------------------- ENGINES ------------------------------------
+# Which recognisers a dictation is fed to, and which one's text is actually pasted.
+# See pushtotalk/engines.py for the vocabulary (engine / engine set / paste engine) and
+# GIGAAM.md for the 530-recording measurement that made a second engine worth having.
+#
+# The default is one engine and it is Whisper, deliberately: every machine already runs
+# that, the GigaAM weights are a separate 204 MB download that a fresh clone does not
+# have, and an engine set that named a model which is not installed would turn a missing
+# file into a failed dictation. Adding the second one is a per-machine choice, made in
+# the chooser's "Engines" tab or by hand in settings.json:
+#
+#     "asr_engines": ["whisper", "gigaam-v3"], "paste_engine": "whisper"
+#
+# The engines in the set run *concurrently* -- one on the app's worker thread, the rest
+# on threads of their own -- which is the whole reason this exists: measured on this
+# archive, a median 18.5 s dictation costs Whisper ~2.0 s on the GPU and GigaAM ~0.45 s
+# on the CPU, so the second engine finishes about 1.5 s before the one already being
+# waited for and costs nothing in wall-clock terms. Two engines on the *same* device
+# would not overlap and would simply add up; `engines.devices()` is what says so.
+ASR_ENGINES: tuple[str, ...] = ("whisper",)
+
+# Whose transcript reaches the caret. A field of its own rather than "the first engine in
+# the list", because running a second recogniser to look at its answer later is a much
+# smaller decision than handing it the caret, and one key that meant both would make the
+# small decision carry the big one. Must be a member of ASR_ENGINES; settings.py refuses
+# a combination where it is not, rather than silently pasting something else.
+PASTE_ENGINE = "whisper"
+
+# ------------------------------- GIGAAM -------------------------------------
+# GigaAM v3 (Sber), ONNX int8, CPU-only. Everything measured is in GIGAAM.md; the port
+# is pushtotalk/gigaam.py. Under models/ beside the Whisper weights and gitignored for
+# the same reason: 309 MB on disk that a clone must not carry.
+GIGAAM_DIR = str(_ROOT / "models" / "gigaam-v3")
+
+# The published release asset -- 204 MB archived. A pinned direct URL rather than the
+# GitHub releases API on purpose: the API is 60 requests/hour **per IP**, and this
+# machine's allowance is already spent by other traffic behind the same NAT (see
+# updater.py's "a new version means commits on origin/main" for the measurement that
+# found that out the hard way). A direct asset URL has no such limit. Verified 200 on
+# 2026-09-13; if the project ever retags, this 404s and the installer says so in words
+# rather than pretending the model is broken.
+GIGAAM_URL = ("https://github.com/moznoazachem/giga-pisar-cli/releases/download/"
+              "v1.0/gigaam-v3-onnx-int8.tar.gz")
+
+# Generous: 204 MB over a slow link. This is a once-per-machine, user-initiated
+# download with a progress bar in front of it, so the only thing the timeout has to do
+# is stop a dead connection hanging a worker thread forever.
+GIGAAM_DOWNLOAD_TIMEOUT_SEC = 600.0
+
+# onnxruntime's `intra_op_num_threads`. 0 means "decide from the machine" --
+# `min(8, cpu_count)`, which is the reference implementation's own formula and what the
+# whole benchmark ran on (8 of this machine's 24 cores). Worth lowering on a machine
+# with few cores: the decode happens while the low-level keyboard hook is still
+# installed, and Windows silently removes a hook whose callback overruns 300 ms. Nothing
+# has measured that contention yet -- GIGAAM.md lists it as an open question -- which is
+# why this is a setting and not a constant.
+GIGAAM_THREADS = 0
+
+# How long the GigaAM model stays in memory -- the same three values MODEL_POLICY takes
+# below, read by the same watchdog, but a setting of its own because the two models cost
+# completely different things and because reloading *this* one is not free the way
+# reloading Whisper's is.
+#
+# **"always" is the default, and unlike MODEL_POLICY's "cached" that is a correctness
+# call rather than a preference.** onnxruntime builds the encoder session inside a
+# pybind call that holds the GIL throughout: measured here, `gigaam.Engine.load()` holds
+# it in one **905 ms** block (834-1164 ms across optimisation levels, and all of it the
+# encoder -- the decoder and joint sessions are 3-5 ms each). The keyboard hook callback
+# is Python and cannot run without the GIL, so for that second Windows times it out --
+# LowLevelHooksTimeout, 300 ms, unset on this machine i.e. the default -- and hands the
+# keystroke to the focused window instead. Since the load starts at *key-down*
+# (app.py's `_begin_model_load`), what leaks through is the **auto-repeat** of the
+# dictation key, which the hook otherwise swallows: with KeyboardDelay=1 (~500 ms) and
+# KeyboardSpeed=31 (~32 ms apart), around twenty F1 key-downs land in whatever is being
+# dictated into. On this machine F1 is Help, and it opened -- reported from ordinary use
+# on 2026-09-14 as "two dictations out of three".
+#
+# Whisper does not do this: CTranslate2 releases the GIL (54 ms was the worst gap over a
+# 2.9 s load, measured the same way). That is the whole reason MODEL_POLICY can afford to
+# be lazy by default and this one cannot.
+#
+# So the default keeps the model resident and pays that second once, at startup, where
+# nobody is holding a key. "cached"/"per_dictation" still work and are still the right
+# answer for a machine that wants the ~500 MB back; what they cost is a burst of leaked
+# auto-repeats on the first dictation after each unload. The real fix -- a hook that does
+# not need the GIL at all -- is BACKLOG item 31.
+GIGAAM_POLICY = "always"
+
+# Idle minutes before GIGAAM_POLICY = "cached" drops the GigaAM model. Same meaning as
+# MODEL_IDLE_MIN and read by the same watchdog tick; a separate value because what it
+# trades is different -- ~500 MB of ordinary RAM against a reload that freezes the
+# keyboard hook for a second, rather than 3.1 GB of VRAM against 2.5 s of waiting. It has
+# no effect at all under the "always" default above.
+GIGAAM_IDLE_MIN = 60
+
 # ------------------------------- RECOGNITION --------------------------------
 # Default for this machine's config -- but "float16 always" is a fact about the
 # reference GPU (RTX 5080, Blackwell/sm_120), not about every GPU: cuBLAS 12.x has no
@@ -139,7 +244,13 @@ COMPUTE_TYPE = "float16"
 LANGUAGE = "ru"
 DEVICE = "cuda"  # explicit, so a CPU fallback fails loudly instead of silently
 
-# How long the model stays in VRAM. Added 2026-09-07 on the owner's ask: they want
+# How long the **Whisper** model stays in VRAM -- since 2026-09-14 this pair governs
+# that model alone, and every other engine in the set has a pair of its own (GIGAAM_POLICY
+# above). They were one setting for a day, which meant GigaAM inherited a policy chosen
+# for a 3.1 GB VRAM model on the strength of what *that* costs to reload; see
+# GIGAAM_POLICY for what reloading the other one costs instead.
+#
+# Added 2026-09-07 on the owner's ask: they want
 # PushToTalk in autostart on every machine, and on the machines where dictation is used
 # twice a day, holding ~3.1 GB of VRAM from login to logout is the reason it is not
 # there. Three values, and app.py reads this (and MODEL_IDLE_MIN below) fresh, so
@@ -355,6 +466,34 @@ REVIEW_IPC_TIMEOUT_SEC = 120.0  # connect + one full decode; generous, decoding 
 # process is wedged and spawning a fresh one is the better move.
 REVIEW_UI_PORT = 51874
 REVIEW_UI_TIMEOUT_SEC = 2.0
+# How long a *connection* to either of those ports may take, as opposed to how long the
+# answer may take. Split from the timeouts above because they are two different
+# questions and only one of them is slow: a live loopback listener accepts in **0-4 ms**
+# (measured), while a connect to a port nobody is listening on takes **~2.01 s** on this
+# machine before it is refused -- see `winapi.mutex_exists` for what is doing that. The
+# presence check is what stops that cost being paid at all; this bounds the one gap it
+# cannot close, the couple of seconds between a review process starting (mutex claimed)
+# and its command server being bound.
+REVIEW_CONNECT_TIMEOUT_SEC = 0.5
+# Claimed by the review process for its whole life, asked by anything that needs to know
+# whether one is running. In config.py rather than review.py because app.py is the main
+# asker and deliberately never imports review.py (see CLAUDE.md on the one-DPG-context
+# rule), exactly like the two ports above. "Local\" scopes it to this logon session,
+# the same convention app.py's own single-instance mutex uses.
+REVIEW_MUTEX_NAME = "Local\\PushToTalk.ReviewWindow"
+
+# How many recordings the review window reads before it builds its window; everything
+# older is read on a thread afterwards and appended to the table as it arrives (see
+# review.py's `_first_load`). Measured on 557 recordings: reading all of them is 223 ms
+# with a warm file cache and grows with an archive that only ever grows, for a table
+# whose first screenful is the only part anybody looks at when F2 opens it. 60 is about
+# three screenfuls at this window's size -- enough that the list looks complete while it
+# fills in, and ~25 ms to read. 0 means "read everything up front", the behaviour before
+# this existed.
+REVIEW_FIRST_PAGE = 60
+# How many records that thread reads between yields. Not pacing: `json.loads` holds the
+# GIL, so without a yield the window being filled in stutters while it is filled in.
+REVIEW_BACKFILL_BATCH = 25
 
 # ---------------------------------------------------------------------------
 # The experimental post-ASR cleanup layer (review window -> Cleanup tab).

@@ -42,6 +42,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import config as cfg
+from . import engines
 from . import recorder
 from . import settings
 from . import winapi as W
@@ -73,8 +74,20 @@ _ASR_RAW_KEEP = "asr_raw_capture_keep"
 _ASR_MODEL_POLICY = "asr_model_policy"
 _ASR_MODEL_IDLE_ROW = "asr_model_idle_row"
 _ASR_MODEL_IDLE = "asr_model_idle_min"
+_ASR_GIGAAM_POLICY = "asr_gigaam_policy"
+_ASR_GIGAAM_IDLE_ROW = "asr_gigaam_idle_row"
+_ASR_GIGAAM_IDLE = "asr_gigaam_idle_min"
 _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
+
+_ENG_PASTE = "engine_paste"
+_ENG_GIGAAM_DIR = "engine_gigaam_dir"
+_ENG_GIGAAM_THREADS = "engine_gigaam_threads"
+_ENG_GIGAAM_ROW = "engine_gigaam_row"
+_ENG_INSTALL = "engine_install_button"
+_ENG_INSTALL_STATUS = "engine_install_status"
+_ENG_SOURCES = "engine_sources"
+_ENG_HINT = "engine_hint"
 
 _HK_REC = "hotkey_rec_input"
 _HK_REVIEW = "hotkey_review_input"
@@ -114,14 +127,72 @@ _ASR_FIELDS = ("compute_type", "model_dir", "batch_mode", "batch_above_sec", "ba
 # at all, unlike the ASR fields above.
 _CAPTURE_FIELDS = ("raw_capture_keep",)
 
-# And a third group on the same tab, for the same reason again: model_policy/
-# model_idle_min say *when* the model is in VRAM, not how it decodes, so they are
-# settings.set_model_override()'s (see settings.py's `_MODEL_KEYS`) rather than
-# set_asr_override()'s. Always live-apply, like the capture field and unlike
-# compute_type/model_dir: app.py re-reads both on every dictation and on every
-# idle-watchdog tick, so the only thing a restart decides is whether "always" got to
-# preload -- which is what the hint below says rather than "restart to apply".
-_MODEL_FIELDS = ("model_policy", "model_idle_min")
+# And a third group on the same tab, for the same reason again: these say *when* a model
+# is in memory, not how it decodes, so they are settings.set_model_override()'s (see
+# settings.py's `_MODEL_KEYS`) rather than set_asr_override()'s. Always live-apply, like
+# the capture field and unlike compute_type/model_dir: app.py re-reads all four on every
+# dictation and on every idle-watchdog tick, so the only thing a restart decides is
+# whether "always" got to preload -- which is what the hint below says rather than
+# "restart to apply".
+#
+# One pair per engine since 2026-09-14. They stay on this tab rather than moving to
+# "Engines" beside `gigaam_model_dir` because the question is this block's ("when is a
+# model in memory") and not that tab's ("which recognisers run") -- and because a second
+# settings.set_model_override() caller over there would split one group across two Save
+# buttons. What the block's own heading has to carry instead is which numbers belong to
+# which model, since the two answers are genuinely different.
+_MODEL_FIELDS = ("model_policy", "model_idle_min", "gigaam_policy", "gigaam_idle_min")
+
+# And an eighth group, on its own tab this time (2026-09-13): which recognisers run at
+# all. Saved through settings.set_engine_override() -- see settings.py's `_ENGINE_KEYS`
+# for why it is not folded into the ASR ones. It gets a tab rather than a block on the
+# "Model" tab because the question is a level above: "Model" configures how *Whisper*
+# decodes, and on a machine that does not run Whisper none of it applies.
+_ENGINE_FIELDS = ("asr_engines", "paste_engine", "gigaam_model_dir", "gigaam_threads")
+
+# Which of the four reach a running instance and when. The split is different in kind
+# from the ASR tab's: nothing here needs a restart in the sense `compute_type` does.
+# `asr_engines`/`paste_engine` are read fresh by `App._engine_plan()` on every key-down;
+# the two `gigaam_*` keys are read by `gigaam.Engine.load()`, so they take effect at the
+# next *load* of that model -- which is the next dictation under
+# `gigaam_policy = "cached"`/`"per_dictation"`, and a restart under `"always"`, where a
+# companion once loaded is never dropped. That is `gigaam_policy`, not `model_policy`:
+# the two engines have had a lifetime each since 2026-09-14, and the shipped default for
+# this one is `"always"`, so a restart is the usual answer here.
+_ENGINE_LIVE_FIELDS = frozenset({"asr_engines", "paste_engine"})
+_ENGINE_RELOAD_FIELDS = frozenset({"gigaam_model_dir", "gigaam_threads"})
+
+
+def _engine_run_tag(name: str) -> str:
+    """The checkbox tag for one engine. Derived rather than declared, because the engine
+    list belongs to engines.py and duplicating it here is exactly how the two drift."""
+    return f"engine_run_{name}"
+
+
+def _engine_save_hint(changed: set[str]) -> str:
+    """What to tell the user after "Save engines", given which keys actually changed --
+    `_asr_save_hint`'s counterpart, with this tab's own two tiers (see
+    `_ENGINE_LIVE_FIELDS`). Pure, so it is testable without a context."""
+    if not changed:
+        return "Nothing changed."
+    parts = []
+    live = sorted(changed & _ENGINE_LIVE_FIELDS)
+    reload_ = sorted(changed & _ENGINE_RELOAD_FIELDS)
+    if live:
+        parts.append(f"{', '.join(live)}: applies to the next dictation")
+    if reload_:
+        parts.append(f"{', '.join(reload_)}: applies the next time that model is loaded")
+    return "; ".join(parts)
+
+
+def _install_status_text(directory: str, gaps: list[str], size_mb: float) -> str:
+    """The line under the install button. Pure, like every other text helper here.
+
+    Names the directory in both states: "installed" without a path is not an answer when
+    the path is a setting, and neither is "missing"."""
+    if not gaps:
+        return f"installed: {directory} ({size_mb:.0f} MB)"
+    return f"not installed at {directory}: {', '.join(gaps)}"
 
 
 def is_open() -> bool:
@@ -268,6 +339,18 @@ class _Chooser:
         self._model_snapshot: dict[str, tuple] = {}
         # Same idea, for the two hotkeys -- see _refresh_hotkey_snapshot / _apply_hotkey_values.
         self._hotkey_snapshot: dict[str, tuple] = {}
+        # And for the four engine settings -- see _refresh_engine_snapshot /
+        # _apply_engine_values.
+        self._engine_snapshot: dict[str, tuple] = {}
+        # The GigaAM download, which runs on a thread of its own because it takes ~95 s.
+        # These three are the whole of what crosses that boundary: the worker writes
+        # `_install_progress` and `_install_result`, the render thread reads them in
+        # `_tick_install`, and nothing else is shared. `_install_result` is written last
+        # and is the one field whose ordering matters -- the same contract review.py's
+        # `_Run.done` has.
+        self._install_running = False
+        self._install_progress = ""
+        self._install_result: tuple[bool, str] | None = None
         # Filled in by run(), *after* the process is DPI aware: GetDpiForSystem reports
         # 96 to a process that is not, which would size the window for a 100 % display
         # on a 125 % one.
@@ -290,6 +373,7 @@ class _Chooser:
         try:
             self._build()
             while dpg.is_dearpygui_running() and not _close_requested.is_set():
+                self._tick_install()
                 self._tick()
                 dpg.render_dearpygui_frame()
         finally:
@@ -350,6 +434,8 @@ class _Chooser:
                 dpg.add_spacer(height=6)
                 dpg.add_text("", tag=_FOOTER, color=(150, 150, 150),
                              wrap=int(780 * self._scale))
+            with dpg.tab(label="Engines"):
+                self._build_engines_section()
             with dpg.tab(label="Model"):
                 self._build_asr_section()
             with dpg.tab(label="Hotkeys"):
@@ -552,6 +638,213 @@ class _Chooser:
     def _footer(self, message: str) -> None:
         self._dpg.set_value(_FOOTER, message)
 
+    # ------------------------------------------------------------------ engines
+    def _refresh_engine_snapshot(self) -> None:
+        """(value, source) for each of the four engine settings. No dpg calls, like
+        every other `_refresh_*_snapshot` here."""
+        self._engine_snapshot = {
+            "asr_engines": settings.effective_engines(),
+            "paste_engine": settings.effective_paste_engine(),
+            "gigaam_model_dir": settings.effective_gigaam_model_dir(),
+            "gigaam_threads": settings.effective_gigaam_threads(),
+        }
+
+    def _build_engines_section(self) -> None:
+        dpg = self._dpg
+        self._refresh_engine_snapshot()
+        running = self._engine_snapshot["asr_engines"][0]
+        dpg.add_spacer(height=10)
+        dpg.add_text("Recognisers")
+        dpg.add_text(
+            "Everything ticked runs on every dictation, at the same time -- one on the "
+            "app's worker thread and the rest on threads of their own. \"Pasted\" is the "
+            "one whose text actually reaches the caret; every other one's transcript is "
+            "written into the recording's record and shown in the review window's panes, "
+            "and nothing else. Two engines on the same device do not overlap, they add "
+            "up. See GIGAAM.md for what each is measured to be good and bad at.",
+            color=(150, 150, 150), wrap=int(780 * self._scale),
+        )
+        for name in engines.NAMES:
+            spec = engines.SPECS[name]
+            with dpg.group(horizontal=True):
+                dpg.add_checkbox(tag=_engine_run_tag(name), default_value=name in running,
+                                 callback=self._on_engine_ticked)
+                dpg.add_text(f"{name}  ({spec.device})")
+            dpg.add_text(spec.blurb, indent=int(28 * self._scale), color=(150, 150, 150),
+                         wrap=int(740 * self._scale))
+        with dpg.group(horizontal=True):
+            dpg.add_text("pasted", indent=int(4 * self._scale))
+            dpg.add_combo(list(running), tag=_ENG_PASTE,
+                          default_value=self._engine_snapshot["paste_engine"][0],
+                          width=int(160 * self._scale))
+        dpg.add_spacer(height=6)
+        with dpg.group(tag=_ENG_GIGAAM_ROW):
+            dpg.add_text("GigaAM v3 (204 MB download, 310 MB on disk)")
+            with dpg.group(horizontal=True):
+                dpg.add_text("gigaam_model_dir", indent=int(4 * self._scale))
+                dpg.add_input_text(
+                    tag=_ENG_GIGAAM_DIR,
+                    default_value=self._engine_snapshot["gigaam_model_dir"][0],
+                    width=int(420 * self._scale))
+            with dpg.group(horizontal=True):
+                dpg.add_text("gigaam_threads  ", indent=int(4 * self._scale))
+                dpg.add_input_int(
+                    tag=_ENG_GIGAAM_THREADS,
+                    default_value=int(self._engine_snapshot["gigaam_threads"][0]),
+                    width=int(100 * self._scale), min_value=0, min_clamped=True)
+                dpg.add_text("0 = min(8, cpu count)", color=(150, 150, 150))
+            with dpg.group(horizontal=True):
+                dpg.add_button(label="Install the GigaAM model", tag=_ENG_INSTALL,
+                               width=int(200 * self._scale),
+                               callback=self._on_install_gigaam_clicked)
+                dpg.add_text("", tag=_ENG_INSTALL_STATUS, color=(150, 150, 150))
+        dpg.add_spacer(height=6)
+        dpg.add_text("", tag=_ENG_SOURCES, color=(150, 150, 150),
+                     wrap=int(780 * self._scale))
+        dpg.add_button(label="Save engines", callback=self._on_engines_save_clicked)
+        dpg.add_text("", tag=_ENG_HINT, color=(150, 150, 150),
+                     wrap=int(780 * self._scale))
+        self._show_engine_sources()
+        self._refresh_install_status()
+
+    def _ticked_engines(self) -> list[str]:
+        return [name for name in engines.NAMES
+                if self._dpg.get_value(_engine_run_tag(name))]
+
+    def _on_engine_ticked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Keep the "pasted" combo offering exactly the engines that are ticked.
+
+        The alternative -- let it offer all of them and refuse the impossible combination
+        on save -- puts the explanation after the click. `settings.set_engine_override`
+        still refuses it, because a caller need not come through this window, but nobody
+        using this window should be able to build the refusal in the first place.
+        """
+        dpg = self._dpg
+        ticked = self._ticked_engines()
+        dpg.configure_item(_ENG_PASTE, items=ticked)
+        if dpg.get_value(_ENG_PASTE) not in ticked:
+            dpg.set_value(_ENG_PASTE, ticked[0] if ticked else "")
+        self._refresh_install_status()
+
+    def _refresh_install_status(self) -> None:
+        """The line under the install button, and whether that button is worth pressing.
+
+        Reads the *field*, not the saved setting: somebody typing a new directory wants
+        to know whether a model is at that path before deciding to download one into it.
+        """
+        from . import gigaam
+
+        dpg = self._dpg
+        if self._install_running:
+            return
+        directory = Path(dpg.get_value(_ENG_GIGAAM_DIR) or "")
+        gaps = gigaam.missing(directory)
+        dpg.set_value(_ENG_INSTALL_STATUS,
+                      _install_status_text(str(directory), gaps, gigaam.size_mb(directory)))
+        dpg.configure_item(_ENG_INSTALL, enabled=bool(gaps))
+
+    def _on_install_gigaam_clicked(self, sender=None, app_data=None,
+                                   user_data=None) -> None:
+        """Download the model on a thread, and let `_tick_install` show what it is doing.
+
+        A thread because the download is ~95 s here: doing it on the render thread would
+        freeze the window for a minute and a half, which is indistinguishable from a hang.
+        The thread touches no Dear PyGui at all -- it writes two plain attributes and the
+        per-frame tick reads them -- which is the same rule `review.py`'s Run worker
+        follows, for the same reason.
+        """
+        from . import gigaam
+
+        if self._install_running:
+            return
+        directory = Path(self._dpg.get_value(_ENG_GIGAAM_DIR) or "")
+        self._install_running = True
+        self._install_progress = "starting ..."
+        self._install_result = None
+        self._dpg.configure_item(_ENG_INSTALL, enabled=False)
+
+        def work() -> None:
+            def progress(done: int, total: int) -> None:
+                if total:
+                    self._install_progress = (f"downloading {done / 2**20:.0f} of "
+                                              f"{total / 2**20:.0f} MB")
+                else:
+                    self._install_progress = f"downloading {done / 2**20:.0f} MB"
+
+            try:
+                ok, message = gigaam.fetch(directory, progress=progress)
+            except Exception as exc:  # noqa: BLE001 -- fetch promises not to; hold it to it
+                ok, message = False, f"{type(exc).__name__}: {exc}"
+            self._install_result = (ok, message)
+
+        threading.Thread(target=work, name="gigaam-install", daemon=True).start()
+
+    def _tick_install(self) -> None:
+        """Once per rendered frame. The only thing that writes the install status while a
+        download is running -- see `_on_install_gigaam_clicked` for why the worker does
+        not."""
+        if not self._install_running:
+            return
+        result = self._install_result
+        if result is None:
+            self._dpg.set_value(_ENG_INSTALL_STATUS, self._install_progress)
+            return
+        self._install_running = False
+        ok, message = result
+        self._dpg.set_value(_ENG_INSTALL_STATUS,
+                            message if ok else f"install failed -- {message}")
+        self._refresh_install_status()
+
+    def _show_engine_sources(self) -> None:
+        self._dpg.set_value(
+            _ENG_SOURCES,
+            "sources: " + ", ".join(f"{key}={source}"
+                                    for key, (_value, source)
+                                    in self._engine_snapshot.items()),
+        )
+
+    def _apply_engine_values(self, asr_engines: list[str], paste_engine: str,
+                             gigaam_model_dir: str, gigaam_threads: int) -> str:
+        """Diff the four engine fields against the snapshot, save what changed, and
+        return the hint. Plain values in, string out -- testable without a context, the
+        same shape as `_apply_asr_values`."""
+        current = {
+            "asr_engines": asr_engines,
+            "paste_engine": paste_engine,
+            "gigaam_model_dir": gigaam_model_dir,
+            "gigaam_threads": gigaam_threads,
+        }
+        changed = {key for key in _ENGINE_FIELDS
+                   if current[key] != self._engine_snapshot[key][0]}
+        if not changed:
+            return "Nothing changed."
+        # Both halves of the pair are sent whenever either changed: they are validated
+        # against each other (see settings.set_engine_override), and sending one of a
+        # consistent pair would be checked against the file's *old* other half.
+        payload = {key: current[key] for key in changed}
+        if "asr_engines" in payload or "paste_engine" in payload:
+            payload["asr_engines"] = current["asr_engines"]
+            payload["paste_engine"] = current["paste_engine"]
+        try:
+            settings.set_engine_override(**payload)
+        except ValueError as exc:
+            return f"Could not save: {exc}"
+        self._refresh_engine_snapshot()
+        return _engine_save_hint(changed)
+
+    def _on_engines_save_clicked(self, sender=None, app_data=None,
+                                 user_data=None) -> None:
+        dpg = self._dpg
+        hint = self._apply_engine_values(
+            self._ticked_engines(),
+            dpg.get_value(_ENG_PASTE),
+            dpg.get_value(_ENG_GIGAAM_DIR),
+            dpg.get_value(_ENG_GIGAAM_THREADS),
+        )
+        dpg.set_value(_ENG_HINT, hint)
+        self._show_engine_sources()
+        self._refresh_install_status()
+
     # ------------------------------------------------------------------ ASR settings
     def _refresh_asr_snapshot(self) -> None:
         """(value, source) for each of the seven ASR settings, right now. No dpg calls,
@@ -581,6 +874,8 @@ class _Chooser:
         self._model_snapshot = {
             "model_policy": settings.effective_model_policy(),
             "model_idle_min": settings.effective_model_idle_min(),
+            "gigaam_policy": settings.effective_gigaam_policy(),
+            "gigaam_idle_min": settings.effective_gigaam_idle_min(),
         }
 
     def _build_asr_section(self) -> None:
@@ -656,12 +951,17 @@ class _Chooser:
         dpg.add_spacer(height=6)
         dpg.add_text("Model lifetime")
         dpg.add_text(
-            "How long the model stays in VRAM. \"always\" loads it at startup and keeps "
-            "it (~3.1 GB here); \"cached\" loads it on the first dictation and drops it "
-            "after the idle minutes below; \"per_dictation\" loads it for each dictation "
-            "and drops it as soon as the text is pasted. A load costs about 2.5 s on this "
-            "machine, an unload 0.04 s -- see CLAUDE.md's \"The model does not have to "
-            "stay in VRAM\". Both apply to the next dictation, no restart.",
+            "How long each model stays in memory. \"always\" loads it at startup and "
+            "keeps it; \"cached\" loads it on the first dictation and drops it after the "
+            "idle minutes beside it; \"per_dictation\" loads it for each dictation and "
+            "drops it as soon as the text is pasted. All of them apply to the next "
+            "dictation, no restart. One pair per engine, because the two cost different "
+            "things: Whisper is ~3.1 GB of VRAM and about 2.5 s to reload, GigaAM ~500 MB "
+            "of RAM and a reload that freezes the keyboard for ~0.9 s -- past the 300 ms "
+            "Windows allows a hotkey hook, so a GigaAM load during a dictation leaks that "
+            "key's auto-repeat into whatever you are dictating into. That is why its "
+            "default is \"always\": the freeze is paid at startup, with no key held. See "
+            "config.py's GIGAAM_POLICY.",
             color=(150, 150, 150), wrap=int(780 * self._scale),
         )
         with dpg.group(horizontal=True):
@@ -688,6 +988,24 @@ class _Chooser:
         dpg.configure_item(
             _ASR_MODEL_IDLE_ROW,
             show=_model_idle_visible(self._model_snapshot["model_policy"][0]),
+        )
+        # The second engine's own pair, laid out identically -- two rows that read the
+        # same way are what makes "one policy each" legible at a glance.
+        with dpg.group(horizontal=True):
+            dpg.add_text("gigaam_policy ", indent=int(4 * self._scale))
+            dpg.add_combo(list(settings.VALID_MODEL_POLICIES), tag=_ASR_GIGAAM_POLICY,
+                          default_value=self._model_snapshot["gigaam_policy"][0],
+                          width=int(160 * self._scale),
+                          callback=self._on_gigaam_policy_changed)
+            with dpg.group(horizontal=True, tag=_ASR_GIGAAM_IDLE_ROW):
+                dpg.add_text("gigaam_idle_min", indent=int(4 * self._scale))
+                dpg.add_input_int(
+                    tag=_ASR_GIGAAM_IDLE,
+                    default_value=max(1, int(self._model_snapshot["gigaam_idle_min"][0])),
+                    width=int(100 * self._scale), min_value=1, min_clamped=True)
+        dpg.configure_item(
+            _ASR_GIGAAM_IDLE_ROW,
+            show=_model_idle_visible(self._model_snapshot["gigaam_policy"][0]),
         )
         dpg.add_text("", tag=_ASR_SOURCES, color=(150, 150, 150),
                      wrap=int(780 * self._scale))
@@ -751,16 +1069,22 @@ class _Chooser:
         self._refresh_capture_snapshot()
         return f"{', '.join(sorted(changed))}: applies to the next dictation"
 
-    def _apply_model_values(self, model_policy: str, model_idle_min: int) -> str:
-        """`_apply_asr_values`'s mirror for the model-lifetime pair: diff against the
+    def _apply_model_values(self, model_policy: str, model_idle_min: int,
+                            gigaam_policy: str, gigaam_idle_min: int) -> str:
+        """`_apply_asr_values`'s mirror for the model-lifetime fields: diff against the
         last-known snapshot, save through settings.set_model_override() (not
         set_asr_override() -- see _MODEL_FIELDS), return this third of the Save button's
-        hint. Always "applies to the next dictation": app.py re-reads both on every
+        hint. Always "applies to the next dictation": app.py re-reads all four on every
         dictation and every idle-watchdog tick, so there is no restart tier here -- with
         the one honest exception that switching *to* "always" cannot retroactively make
-        this run preload, which costs the first dictation a 2.5 s load and nothing more.
+        this run preload, which costs the first dictation one load and nothing more.
+
+        Both engines' pairs go in one call, and only what actually changed is written:
+        saving a Whisper policy must not also stamp GigaAM's current value into
+        settings.json as though somebody had chosen it.
         """
-        current = {"model_policy": model_policy, "model_idle_min": model_idle_min}
+        current = {"model_policy": model_policy, "model_idle_min": model_idle_min,
+                   "gigaam_policy": gigaam_policy, "gigaam_idle_min": gigaam_idle_min}
         changed = {key for key in _MODEL_FIELDS
                    if current[key] != self._model_snapshot[key][0]}
         if not changed:
@@ -777,6 +1101,13 @@ class _Chooser:
         only "cached" has idle minutes to wait, so the row appears and disappears with
         it -- see `_model_idle_visible`."""
         self._dpg.configure_item(_ASR_MODEL_IDLE_ROW, show=_model_idle_visible(app_data))
+
+    def _on_gigaam_policy_changed(self, sender=None, app_data=None,
+                                  user_data=None) -> None:
+        """The same, for the second engine's row. Two callbacks rather than one with a
+        `user_data` tag: the pair is tiny and a shared one would only hide which row it
+        was talking about."""
+        self._dpg.configure_item(_ASR_GIGAAM_IDLE_ROW, show=_model_idle_visible(app_data))
 
     def _on_asr_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """One Save button for the whole "Model" tab -- the ASR fields go through
@@ -796,7 +1127,8 @@ class _Chooser:
         )
         capture_hint = self._apply_capture_values(dpg.get_value(_ASR_RAW_KEEP))
         model_hint = self._apply_model_values(
-            dpg.get_value(_ASR_MODEL_POLICY), dpg.get_value(_ASR_MODEL_IDLE))
+            dpg.get_value(_ASR_MODEL_POLICY), dpg.get_value(_ASR_MODEL_IDLE),
+            dpg.get_value(_ASR_GIGAAM_POLICY), dpg.get_value(_ASR_GIGAAM_IDLE))
         dpg.set_value(_ASR_HINT,
                       _combine_save_hints(asr_hint, capture_hint, model_hint))
         self._show_asr_sources()

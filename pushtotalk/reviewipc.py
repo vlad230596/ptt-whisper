@@ -11,9 +11,13 @@ see app.py's `_handle_review_apply` and CLAUDE.md's "F2 arms the last paste".
 
 **app -> review, the command channel** (`serve_commands`/`send_command`): F2 and the tray
 item say "show yourself" to a review process that is already built and merely hidden,
-which is what makes the window appear instantly instead of costing a fresh process. A
-refused connection is also how `app.py` learns there is no review process yet and one has
-to be spawned -- so "nothing is listening" is a normal answer here too, not an error. The
+which is what makes the window appear instantly instead of costing a fresh process.
+"Nothing is listening" is a normal answer here too, not an error -- but it is no longer
+how `app.py` learns there is no review process yet. It asks a named mutex instead
+(`winapi.mutex_exists`), because on the owner's machine a connect to a closed loopback
+port is not refused for ~2.01 s, and that answer was being waited for twice on every cold
+open. Everything here still degrades to None on a refusal; it just is not the question
+any more. The
 two servers live in different processes and so have different ports (config.py's
 REVIEW_IPC_PORT and REVIEW_UI_PORT).
 
@@ -60,6 +64,8 @@ import threading
 from typing import Any, Callable
 
 import numpy as np
+
+from . import config as cfg
 
 log = logging.getLogger(__name__)
 
@@ -216,7 +222,11 @@ def _handle_apply(conn: socket.socket, header: dict,
 # decision to the review process, which is the only one that can see whether its window is
 # in front right now -- F2 is a toggle, and asking over the wire "are you visible?" and
 # then deciding here would be two round trips and a race.
-COMMANDS = ("show", "hide", "toggle", "cleanup")
+# "archived" is the one the app sends without anybody asking for a window: a dictation
+# has just been written to dataset/, and a review process that is up should fold it in
+# rather than find out at its next show. It carries the stem and changes nothing about
+# whether the window is visible -- see review.py's `_on_archived`.
+COMMANDS = ("show", "hide", "toggle", "cleanup", "archived")
 
 # (command, payload dict) -> a JSON-serialisable response dict. review.py's implementation
 # only ever queues the command for its render thread and answers immediately: nothing the
@@ -284,14 +294,29 @@ def send_command(command: str, *, host: str, port: int, timeout: float,
     if command not in COMMANDS:
         raise ValueError(f"unknown command {command!r}")
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
+        with _connect(host, port, timeout) as sock:
             _send(sock, {"command": command, **payload})
             response = _recv_header(sock)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         log.info("review-ui: no review window listening (%s)", exc)
         return None
     return response
+
+
+def _connect(host: str, port: int, timeout: float) -> socket.socket:
+    """Connect, then hand the socket over with `timeout` for the exchange itself.
+
+    Two timeouts rather than one, because they bound two unrelated things. Accepting a
+    loopback connection takes 0-4 ms whoever is listening, so waiting a decode's 120 s
+    for one is only ever waiting to find out that nobody is; the *answer* is what may
+    legitimately take that long. Splitting them costs one line and turns "PushToTalk is
+    not running" from a two-second stall into half a second -- and the callers that care
+    about it most do not even get here any more, because they ask
+    `winapi.mutex_exists` first.
+    """
+    sock = socket.create_connection((host, port), timeout=cfg.REVIEW_CONNECT_TIMEOUT_SEC)
+    sock.settimeout(timeout)
+    return sock
 
 
 # ------------------------------------------------------------------ client (review.py)
@@ -308,8 +333,7 @@ def send_apply(text: str, *, host: str, port: int, timeout: float) -> dict | Non
     skew.
     """
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
+        with _connect(host, port, timeout) as sock:
             _send(sock, {"op": OP_APPLY, "text": text})
             response = _recv_header(sock)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -329,8 +353,7 @@ def try_transcribe(
     worth surfacing on its own.
     """
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
-            sock.settimeout(timeout)
+        with _connect(host, port, timeout) as sock:
             header = {"op": OP_DECODE, "overrides": overrides, "n_samples": len(audio)}
             _send(sock, header, np.asarray(audio, dtype="<f4").tobytes())
             response = _recv_header(sock)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from pushtotalk import config as cfg
-from pushtotalk import micui, recorder, settings
+from pushtotalk import engines, micui, recorder, settings
 
 
 @pytest.fixture(autouse=True)
@@ -349,6 +349,8 @@ def test_on_asr_save_clicked_reads_the_widgets_and_saves(chooser, settings_file)
         micui._ASR_RAW_KEEP: chooser._capture_snapshot["raw_capture_keep"][0],
         micui._ASR_MODEL_POLICY: chooser._model_snapshot["model_policy"][0],
         micui._ASR_MODEL_IDLE: chooser._model_snapshot["model_idle_min"][0],
+        micui._ASR_GIGAAM_POLICY: chooser._model_snapshot["gigaam_policy"][0],
+        micui._ASR_GIGAAM_IDLE: chooser._model_snapshot["gigaam_idle_min"][0],
     })
     chooser._on_asr_save_clicked()
     assert "restart PushToTalk to apply" in chooser._dpg.values[micui._ASR_HINT]
@@ -373,6 +375,8 @@ def test_on_asr_save_clicked_also_saves_raw_capture_keep(chooser, settings_file)
         micui._ASR_RAW_KEEP: 10,
         micui._ASR_MODEL_POLICY: chooser._model_snapshot["model_policy"][0],
         micui._ASR_MODEL_IDLE: chooser._model_snapshot["model_idle_min"][0],
+        micui._ASR_GIGAAM_POLICY: chooser._model_snapshot["gigaam_policy"][0],
+        micui._ASR_GIGAAM_IDLE: chooser._model_snapshot["gigaam_idle_min"][0],
     })
     chooser._on_asr_save_clicked()
     hint = chooser._dpg.values[micui._ASR_HINT]
@@ -414,7 +418,8 @@ def test_on_model_policy_changed_hides_and_shows_the_idle_row(chooser) -> None:
 
 def test_applying_model_values_saves_and_says_it_is_live(chooser, settings_file) -> None:
     chooser._refresh_model_snapshot()
-    hint = chooser._apply_model_values("per_dictation", cfg.MODEL_IDLE_MIN)
+    hint = chooser._apply_model_values("per_dictation", cfg.MODEL_IDLE_MIN,
+                                       cfg.GIGAAM_POLICY, cfg.GIGAAM_IDLE_MIN)
     assert hint == "model_policy: applies to the next dictation"
     assert settings.effective_model_policy() == ("per_dictation",
                                                  settings.SETTINGS_SOURCE)
@@ -422,7 +427,8 @@ def test_applying_model_values_saves_and_says_it_is_live(chooser, settings_file)
 
 def test_applying_unchanged_model_values_saves_nothing(chooser, settings_file) -> None:
     chooser._refresh_model_snapshot()
-    hint = chooser._apply_model_values(cfg.MODEL_POLICY, cfg.MODEL_IDLE_MIN)
+    hint = chooser._apply_model_values(cfg.MODEL_POLICY, cfg.MODEL_IDLE_MIN,
+                                       cfg.GIGAAM_POLICY, cfg.GIGAAM_IDLE_MIN)
     assert hint == "Nothing changed."
     assert not settings_file.exists()
 
@@ -431,8 +437,9 @@ def test_saving_updates_the_model_snapshot_so_a_second_save_is_a_no_op(
     chooser, settings_file,
 ) -> None:
     chooser._refresh_model_snapshot()
-    chooser._apply_model_values("always", 30)
-    assert chooser._apply_model_values("always", 30) == "Nothing changed."
+    chooser._apply_model_values("always", 30, cfg.GIGAAM_POLICY, cfg.GIGAAM_IDLE_MIN)
+    assert chooser._apply_model_values(
+        "always", 30, cfg.GIGAAM_POLICY, cfg.GIGAAM_IDLE_MIN) == "Nothing changed."
 
 
 def test_an_invalid_idle_min_is_reported_in_the_hint_rather_than_raised(
@@ -441,7 +448,8 @@ def test_an_invalid_idle_min_is_reported_in_the_hint_rather_than_raised(
     """Same as the ASR tab: a bad value typed into a field is a line under the button,
     not a traceback out of a Dear PyGui callback."""
     chooser._refresh_model_snapshot()
-    hint = chooser._apply_model_values(cfg.MODEL_POLICY, 0)
+    hint = chooser._apply_model_values(cfg.MODEL_POLICY, 0,
+                                       cfg.GIGAAM_POLICY, cfg.GIGAAM_IDLE_MIN)
     assert hint.startswith("Could not save:")
     assert not settings_file.exists()
 
@@ -455,6 +463,30 @@ def test_a_fractional_idle_min_still_opens_on_a_saveable_number(
     settings.set_model_override(model_idle_min=0.5)
     dpg = _run_build(chooser, monkeypatch)
     assert dpg.values[micui._ASR_MODEL_IDLE] == 1
+
+
+def test_on_gigaam_policy_changed_hides_and_shows_its_own_idle_row(chooser) -> None:
+    """The second engine's row behaves exactly like the first's, and moves independently
+    of it -- two pairs that read the same way is the whole point of the layout."""
+    chooser._dpg = _FakeDpg()
+    chooser._on_gigaam_policy_changed(app_data="always")
+    assert chooser._dpg.configured[micui._ASR_GIGAAM_IDLE_ROW] == {"show": False}
+    chooser._on_gigaam_policy_changed(app_data="cached")
+    assert chooser._dpg.configured[micui._ASR_GIGAAM_IDLE_ROW] == {"show": True}
+    assert micui._ASR_MODEL_IDLE_ROW not in chooser._dpg.configured
+
+
+def test_applying_gigaam_values_saves_only_what_changed(chooser, settings_file) -> None:
+    """Saving one engine's policy must not also stamp the other's current value into
+    settings.json as though somebody had chosen it."""
+    chooser._refresh_model_snapshot()
+    hint = chooser._apply_model_values(cfg.MODEL_POLICY, cfg.MODEL_IDLE_MIN,
+                                       "cached", 45)
+    assert hint == "gigaam_idle_min, gigaam_policy: applies to the next dictation"
+    assert settings.effective_gigaam_policy() == ("cached", settings.SETTINGS_SOURCE)
+    assert settings.effective_gigaam_idle_min() == (45, settings.SETTINGS_SOURCE)
+    assert settings.effective_model_policy() == (cfg.MODEL_POLICY,
+                                                 settings.CONFIG_SOURCE)
 
 
 def test_the_model_fields_are_not_asr_fields() -> None:
@@ -481,6 +513,8 @@ def test_on_asr_save_clicked_also_saves_the_model_policy(chooser, settings_file)
         micui._ASR_RAW_KEEP: chooser._capture_snapshot["raw_capture_keep"][0],
         micui._ASR_MODEL_POLICY: "per_dictation",
         micui._ASR_MODEL_IDLE: 5,
+        micui._ASR_GIGAAM_POLICY: chooser._model_snapshot["gigaam_policy"][0],
+        micui._ASR_GIGAAM_IDLE: chooser._model_snapshot["gigaam_idle_min"][0],
     })
     chooser._on_asr_save_clicked()
     assert settings.effective_model_policy() == ("per_dictation",
@@ -695,6 +729,8 @@ def test_model_widgets_live_under_the_model_tab(chooser, monkeypatch) -> None:
                micui._ASR_AUDIO_SOURCE, micui._ASR_RAW_KEEP,
                micui._ASR_MODEL_POLICY, micui._ASR_MODEL_IDLE_ROW,
                micui._ASR_MODEL_IDLE,
+               micui._ASR_GIGAAM_POLICY, micui._ASR_GIGAAM_IDLE_ROW,
+               micui._ASR_GIGAAM_IDLE,
                micui._ASR_SOURCES, micui._ASR_HINT):
         assert dpg.tag_tab[tag] == "Model"
 
@@ -743,9 +779,9 @@ def test_the_idle_row_starts_hidden_for_the_other_policies(
     assert dpg.item_config[micui._ASR_MODEL_IDLE_ROW] == {"show": False}
 
 
-def test_build_creates_exactly_three_tabs_in_order(chooser, monkeypatch) -> None:
+def test_build_creates_exactly_four_tabs_in_order(chooser, monkeypatch) -> None:
     dpg = _run_build(chooser, monkeypatch)
-    assert dpg.tabs == ["Microphone", "Model", "Hotkeys"]
+    assert dpg.tabs == ["Microphone", "Engines", "Model", "Hotkeys"]
 
 
 def test_hotkey_widgets_live_under_the_hotkeys_tab(chooser, monkeypatch) -> None:
@@ -832,3 +868,36 @@ def test_on_hotkeys_save_clicked_reads_the_widgets_and_saves(chooser, settings_f
     chooser._on_hotkeys_save_clicked()
     assert chooser._dpg.values[micui._HK_HINT] == "Saved -- restart PushToTalk to apply."
     assert settings.effective_hotkey_review() == ("Ctrl+Alt+K", settings.SETTINGS_SOURCE)
+
+
+# ------------------------------------------------------------------ the Engines tab
+# Pure helpers only, like every other text/visibility helper here: this suite never
+# creates a Dear PyGui context.
+
+def test_the_engine_save_hint_separates_the_two_tiers() -> None:
+    """Nothing on this tab needs a restart the way compute_type does, but the two halves
+    reach a running instance at different moments: the set is read on every key-down,
+    the gigaam pair at the next load of that model."""
+    assert micui._engine_save_hint(set()) == "Nothing changed."
+    assert micui._engine_save_hint({"asr_engines"}) == (
+        "asr_engines: applies to the next dictation")
+    assert micui._engine_save_hint({"gigaam_threads"}) == (
+        "gigaam_threads: applies the next time that model is loaded")
+    both = micui._engine_save_hint({"paste_engine", "gigaam_model_dir"})
+    assert "paste_engine: applies to the next dictation" in both
+    assert "gigaam_model_dir: applies the next time that model is loaded" in both
+
+
+def test_the_install_status_names_the_directory_in_both_states() -> None:
+    """"installed" without a path is not an answer when the path is itself a setting."""
+    assert micui._install_status_text(r"C:\m", [], 310.4) == r"installed: C:\m (310 MB)"
+    missing = micui._install_status_text(r"C:\m", ["a.onnx", "b.yaml"], 0.0)
+    assert missing == r"not installed at C:\m: a.onnx, b.yaml"
+
+
+def test_each_engine_gets_its_own_checkbox_tag() -> None:
+    """Derived from the name rather than declared, so the tab cannot drift from
+    engines.NAMES the way a second hand-written list would."""
+    tags = {micui._engine_run_tag(name) for name in engines.NAMES}
+    assert len(tags) == len(engines.NAMES)
+    assert micui._engine_run_tag("whisper") == "engine_run_whisper"

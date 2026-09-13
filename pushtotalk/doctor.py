@@ -92,6 +92,12 @@ def check_packages(report: Report) -> None:
         ("av", "PyAV (mp3 archiving and resampling)"),
         ("sounddevice", "sounddevice (capture)"),
         ("numpy", "numpy"),
+        # GigaAM's three, which are dependencies of this project whether or not that
+        # engine is in the set: onnxruntime and pyyaml arrive transitively with
+        # faster-whisper and ctranslate2 anyway, and relying on a transitive dependency
+        # is how a package disappears in somebody else's release.
+        ("onnxruntime", "onnxruntime (GigaAM)"),
+        ("sentencepiece", "sentencepiece (GigaAM tokenizer)"),
         ("winrt.windows.media.control", "winrt (pausing media over SMTC)"),
     ):
         try:
@@ -131,28 +137,71 @@ def check_gpu(report: Report) -> None:
 
 # ------------------------------------------------------------------ 4. model
 def check_model(report: Report) -> None:
-    from . import settings
+    from . import engines, settings
 
-    model_dir, source = settings.effective_model_dir()
-    directory = Path(model_dir)
-    gaps = model.missing(directory)
-    if gaps:
-        report.fail(f"model incomplete: {', '.join(gaps)} (from {source}) -- run "
-                    f"`ptt setup` or `ptt setup --model-only`")
-        return
-    report.ok(f"{directory} (from {source}) ({model.size_gb(directory):.2f} GB)")
-    check_model_policy(report)
+    running, engines_source = settings.effective_engines()
+    paste_engine, _paste_source = settings.effective_paste_engine()
+    check_engine_set(report, running, paste_engine, engines_source)
+    if engines.WHISPER in running:
+        model_dir, source = settings.effective_model_dir()
+        directory = Path(model_dir)
+        gaps = model.missing(directory)
+        if gaps:
+            report.fail(f"model incomplete: {', '.join(gaps)} (from {source}) -- run "
+                        f"`ptt setup` or `ptt setup --model-only`")
+            # The lifetimes are still worth reporting on a machine whose Whisper weights
+            # are incomplete: the other engine in the set may be the one doing the work.
+            check_model_policy(report, running)
+            return
+        report.ok(f"{directory} (from {source}) ({model.size_gb(directory):.2f} GB)")
+    check_model_policy(report, running)
 
 
-def check_model_policy(report: Report) -> None:
-    """How long the model stays in VRAM on this machine -- see MODEL_POLICY in config.py.
+def check_engine_set(report: Report, running: list[str], paste_engine: str,
+                     source: str) -> None:
+    """Which recognisers this machine runs, and whether each one's model is installed.
+
+    A missing model for an engine that is *in the set* is a failure, not a warning: the
+    set is what every dictation is fed to, so a model that is not there is a dictation
+    that is about to go wrong. An engine that is merely *available* and not configured is
+    not mentioned at all -- `doctor` decides whether something is wrong, and not having
+    asked for GigaAM is not.
+    """
+    from . import engines, gigaam, settings
+
+    labels = ", ".join(
+        f"{name}{' (pasted)' if name == paste_engine else ''}" for name in running)
+    report.ok(f"engines: {labels} (from {source})")
+    shared = {device: names for device, names in engines.devices(running).items()
+              if len(names) > 1}
+    for device, names in shared.items():
+        report.warn(f"{' and '.join(names)} both run on the {device}: they will not "
+                    f"overlap, they will add up")
+    if engines.GIGAAM in running:
+        directory = Path(settings.effective_gigaam_model_dir()[0])
+        gaps = gigaam.missing(directory)
+        if gaps:
+            report.fail(f"the GigaAM model is incomplete: {', '.join(gaps)} -- run "
+                        f"`ptt setup` or install it from the chooser's Engines tab")
+        else:
+            report.ok(f"{directory} ({gigaam.size_mb(directory):.0f} MB)")
+
+
+def check_model_policy(report: Report, running: list[str] | None = None) -> None:
+    """How long each engine's model stays in memory -- see MODEL_POLICY and GIGAAM_POLICY
+    in config.py.
 
     Reported in the *model files* step rather than next to the load in the inference step
     below, for two reasons: it is answerable without a GPU (so `ptt setup
     --skip-inference` still shows it), and what a load costs on this machine is already
     the line the inference step prints.
 
-    Whether a *running* PushToTalk is holding the model at this moment is deliberately
+    One line per engine in the set since 2026-09-14, and only for engines in the set: a
+    policy for a recogniser this machine does not run is not a fact about this machine.
+    `running` defaults to the configured set so that a caller with one already in hand --
+    `check_model`, which has just used it -- does not read settings.json twice.
+
+    Whether a *running* PushToTalk is holding a model at this moment is deliberately
     not reported. `doctor` is a separate process; the running instance publishes only its
     build, in the tray window's text (see `service.instance_build`), and inventing an IPC
     to ask would be a new surface for one line of output. The policy is the half that can
@@ -160,23 +209,43 @@ def check_model_policy(report: Report) -> None:
     """
     from . import settings
 
-    policy, source = settings.effective_model_policy()
-    if policy == "cached":
-        idle_min, idle_source = settings.effective_model_idle_min()
-        detail = f", loaded on demand and dropped after {idle_min:g} idle minute(s) " \
-                 f"(from {idle_source})"
-    elif policy == "always":
-        detail = ", loaded at startup and kept there"
-    else:
-        detail = ", loaded for each dictation and dropped after the paste"
-    report.ok(f"model_policy={policy!r} (from {source}){detail}")
+    if running is None:
+        running, _source = settings.effective_engines()
+    for name in running:
+        try:
+            policy, source, idle_min, idle_source = \
+                settings.effective_engine_lifetime(name)
+        except KeyError:
+            # The engine registry and the settings table have drifted apart, which is a
+            # bug in this build rather than a misconfigured machine -- but doctor's job
+            # is to say what it found, so it says it.
+            report.warn(f"{name} has no model-lifetime setting in this build")
+            continue
+        if policy == "cached":
+            detail = f", loaded on demand and dropped after {idle_min:g} idle " \
+                     f"minute(s) (from {idle_source})"
+        elif policy == "always":
+            detail = ", loaded at startup and kept there"
+        else:
+            detail = ", loaded for each dictation and dropped after the paste"
+        report.ok(f"{name}: {policy!r} (from {source}){detail}")
 
 
 # ------------------------------------------------------------------ 5. inference
 def check_inference(report: Report) -> None:
     """Load the model and decode. Slow, and the check that actually proves the install."""
+    from . import engines, settings
+
     if report.failures:
         report.warn("skipped -- fix the failures above first")
+        return
+    running, _source = settings.effective_engines()
+    if engines.WHISPER not in running:
+        # Not a failure and not a gap in the check: there is no Whisper model to prove
+        # on a machine that does not run one. The engine set is already reported above,
+        # and `check_engine_set` has already failed the run if the engine it *does* use
+        # has no model.
+        report.ok(f"skipped -- the engine set is {', '.join(running)}, no whisper in it")
         return
     from .asr import Engine
 

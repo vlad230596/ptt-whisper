@@ -212,17 +212,17 @@ def test_the_policy_step_reports_the_default_and_its_idle_minutes(
     machine cannot quietly be holding 3.1 GB of VRAM (or paying 2.5 s a dictation)
     without saying so."""
     report = doctor.Report()
-    doctor.check_model_policy(report)
+    doctor.check_model_policy(report, ["whisper"])
     assert report.failures == [] and report.warnings == []
     line = report.findings[-1][1]
-    assert "model_policy='cached'" in line
+    assert "whisper: 'cached'" in line
     assert f"{cfg.MODEL_IDLE_MIN:g} idle minute" in line
 
 
 def test_the_policy_step_says_when_the_model_is_kept(scratch_settings) -> None:
     settings.set_model_override(model_policy="always")
     report = doctor.Report()
-    doctor.check_model_policy(report)
+    doctor.check_model_policy(report, ["whisper"])
     assert "kept there" in report.findings[-1][1]
     assert "idle minute" not in report.findings[-1][1]
 
@@ -230,8 +230,28 @@ def test_the_policy_step_says_when_the_model_is_kept(scratch_settings) -> None:
 def test_the_policy_step_says_when_it_reloads_every_time(scratch_settings) -> None:
     settings.set_model_override(model_policy="per_dictation")
     report = doctor.Report()
-    doctor.check_model_policy(report)
+    doctor.check_model_policy(report, ["whisper"])
     assert "each dictation" in report.findings[-1][1]
+
+
+def test_the_policy_step_reports_one_line_per_engine(scratch_settings) -> None:
+    """One pair per engine since 2026-09-14, so one line each -- and GigaAM's default is
+    "always" where Whisper's is "cached" (config.py's GIGAAM_POLICY)."""
+    report = doctor.Report()
+    doctor.check_model_policy(report, ["whisper", "gigaam-v3"])
+    lines = [line for _ok, line in report.findings]
+    assert any("whisper: 'cached'" in line for line in lines)
+    assert any("gigaam-v3: 'always'" in line for line in lines)
+
+
+def test_the_policy_step_says_nothing_about_an_engine_not_in_the_set(
+    scratch_settings,
+) -> None:
+    """A policy for a recogniser this machine does not run is not a fact about this
+    machine."""
+    report = doctor.Report()
+    doctor.check_model_policy(report, ["gigaam-v3"])
+    assert not any("whisper" in line for _ok, line in report.findings)
 
 
 # ------------------------------------------------------------------ model_dir override

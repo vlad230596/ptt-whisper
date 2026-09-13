@@ -360,3 +360,82 @@ def test_a_decode_says_which_op_it_is(audio) -> None:
         thread.join(timeout=5.0)
         listener.close()
     assert headers[0]["op"] == reviewipc.OP_DECODE
+
+
+# ------------------------------------------------------------------ the presence mutex
+# Why any of this exists: on this machine a TCP connect to a loopback port nobody is
+# listening on is not refused for ~2.01 s, whatever timeout is asked for. "Is a review
+# process running" was asked that way, twice per cold open, and was 4 of the 4.7 seconds
+# measured between pressing F2 and seeing a window.
+def test_a_claimed_mutex_is_visible_and_an_unclaimed_one_is_not() -> None:
+    from pushtotalk import winapi as W
+
+    name = "Local\\PushToTalk.Test.Claimed"
+    assert W.mutex_exists(name) is False
+    assert W.claim_mutex(name) is True
+    assert W.mutex_exists(name) is True
+
+
+def test_asking_does_not_keep_the_object_alive_after_its_owner_exits() -> None:
+    """The handle `mutex_exists` opens has to be closed, and this is what goes wrong if
+    it is not: the kernel destroys a named object when the *last* handle closes, so a
+    prober that kept one would make the object outlive its owner and answer True for the
+    rest of this process's life -- and a review window could then never be started
+    again."""
+    import subprocess
+    import sys
+
+    from pushtotalk import winapi as W
+
+    name = "Local\\PushToTalk.Test.Outlives"
+    child = subprocess.run(
+        [sys.executable, "-c",
+         "from pushtotalk import winapi as W;"
+         f"print(W.claim_mutex({name!r}))"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert child.stdout.strip() == "True", child.stderr
+    # Asked while the child was alive it would have been True; the child is gone now.
+    assert W.mutex_exists(name) is False
+
+
+def test_the_connect_timeout_is_separate_from_the_exchange_timeout() -> None:
+    """Two timeouts, because they bound two unrelated things -- accepting a loopback
+    connection takes 0-4 ms whoever is listening, while a decode's answer may take two
+    minutes. One value for both meant "PushToTalk is not running" cost the decode's
+    timeout to discover."""
+    from pushtotalk import config as cfg
+
+    assert cfg.REVIEW_CONNECT_TIMEOUT_SEC < cfg.REVIEW_UI_TIMEOUT_SEC
+    assert cfg.REVIEW_CONNECT_TIMEOUT_SEC < cfg.REVIEW_IPC_TIMEOUT_SEC
+    # Generous against the measured 0-4 ms, and well under the ~2.01 s this machine takes
+    # to refuse a connection to a closed port -- which is the whole point of the split.
+    assert 0.1 <= cfg.REVIEW_CONNECT_TIMEOUT_SEC <= 1.0
+
+
+def test_connect_uses_the_short_timeout_and_then_the_long_one(monkeypatch) -> None:
+    import socket
+
+    from pushtotalk import config as cfg
+    from pushtotalk import reviewipc
+
+    class _Sock:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+    made = {}
+    sock = _Sock()
+
+    def create_connection(address, timeout=None):
+        made["timeout"] = timeout
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    returned = reviewipc._connect("127.0.0.1", 1234, 120.0)
+
+    assert returned is sock
+    assert made["timeout"] == cfg.REVIEW_CONNECT_TIMEOUT_SEC
+    assert sock.timeouts == [120.0]

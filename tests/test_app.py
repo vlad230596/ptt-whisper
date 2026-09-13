@@ -21,6 +21,38 @@ from pushtotalk.app import App, format_elapsed, level_fraction
 from pushtotalk.hotkeys import HookListener
 
 
+@pytest.fixture(autouse=True)
+def no_real_child_processes(monkeypatch):
+    """Nothing in this file may launch a real process unless it says so.
+
+    Written after one did. A change to `App._reach_review`'s ordering made two tests that
+    mocked only `send_command` fall through to the real `_spawn_review()`, which opened an
+    actual review window on the owner's screen mid-test-run -- exactly what CLAUDE.md's
+    "ask before taking the screen" rule exists to prevent, and silent, because a spawn
+    that succeeds looks like a test that passed.
+
+    A test that means to exercise a spawn overrides this with its own `monkeypatch.setattr`
+    in the usual way; anything else gets a loud failure instead of a window.
+    """
+    real = app_module.subprocess.Popen
+
+    def guarded(*args, **kwargs):
+        # Narrow on purpose: `version.describe()` shells out to git on nearly every test
+        # through this same attribute, and blocking that would be a guard nobody could
+        # live with. What must never happen is starting *this program* -- a windowed
+        # interpreter, or `-m pushtotalk` in any form.
+        spec = repr(args[0] if args else kwargs.get("args"))
+        if "pushtotalk" in spec or "pythonw" in spec:
+            raise AssertionError(
+                f"this test tried to start a real PushToTalk process: {spec}. Mock "
+                "subprocess.Popen, or stub whatever decides to spawn (see "
+                "_no_review_process / _review_process_running)."
+            )
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(app_module.subprocess, "Popen", guarded)
+
+
 @pytest.fixture
 def app() -> App:
     # App.__init__ only builds objects; nothing opens a device or a window until run().
@@ -156,7 +188,18 @@ def test_the_app_picks_up_a_hotkey_override_at_construction(tmp_path, monkeypatc
 # path here is a loopback command to a process that is already up -- not a spawn. A
 # refused connection is what tells this App there is no review process yet.
 def _no_review_process(monkeypatch, module) -> None:
+    """No review process anywhere: the mutex is unclaimed and nothing answers the port.
+
+    Both halves, because they are asked in that order -- `_reach_review` only reaches the
+    socket once the mutex says somebody is there (see winapi.mutex_exists for why the
+    mutex is asked first)."""
+    monkeypatch.setattr(module.W, "mutex_exists", lambda name: False)
     monkeypatch.setattr(module.reviewipc, "send_command", lambda *a, **kw: None)
+
+
+def _review_process_running(monkeypatch, module) -> None:
+    """A review process holds the mutex -- whether this App spawned it or a console did."""
+    monkeypatch.setattr(module.W, "mutex_exists", lambda name: True)
 
 
 def test_review_is_spawned_as_a_separate_console_free_process_when_none_answers(
@@ -220,6 +263,7 @@ def test_a_running_review_window_is_messaged_rather_than_respawned(
         sent.append((command, kwargs))
         return {"ok": True}
 
+    _review_process_running(monkeypatch, app_module)
     monkeypatch.setattr(app_module.reviewipc, "send_command", send_command)
     popen = MagicMock()
     monkeypatch.setattr(app_module.subprocess, "Popen", popen)
@@ -231,12 +275,109 @@ def test_a_running_review_window_is_messaged_rather_than_respawned(
     assert sent[0][1]["port"] == cfg.REVIEW_UI_PORT
 
 
+# ------------------------------------------------------ telling the review window
+# A dictation that has just been archived is pushed to a review process that is up, so a
+# window somebody has open lists it seconds after it was spoken rather than at its next
+# show. See App._notify_review, and review.py's `_on_archived` for what it does with it.
+def _sent_commands(monkeypatch, app_module) -> list:
+    sent = []
+
+    def send_command(command, **kwargs):
+        sent.append((command, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(app_module.reviewipc, "send_command", send_command)
+    return sent
+
+
+def test_a_new_dictation_is_pushed_to_a_review_process_that_is_up(
+    app: App, monkeypatch,
+) -> None:
+    import pushtotalk.app as app_module
+
+    sent = _sent_commands(monkeypatch, app_module)
+    _review_process_running(monkeypatch, app_module)
+
+    app._notify_review("ptt_20260913_120000_1")
+    for thread in threading.enumerate():
+        if thread.name == "review-notify":
+            thread.join(timeout=5)
+
+    assert sent == [("archived", {"host": cfg.REVIEW_IPC_HOST,
+                                  "port": cfg.REVIEW_UI_PORT,
+                                  "timeout": cfg.REVIEW_UI_TIMEOUT_SEC,
+                                  "stem": "ptt_20260913_120000_1"})]
+
+
+def test_nothing_is_pushed_when_no_review_window_has_ever_answered(
+    app: App, monkeypatch,
+) -> None:
+    """A machine that has not opened the review window this run must not open a socket
+    per dictation to rediscover that, and must never have a process started for it by
+    dictating -- nobody asked for a window."""
+    import pushtotalk.app as app_module
+
+    sent = _sent_commands(monkeypatch, app_module)
+    _no_review_process(monkeypatch, app_module)
+    popen = MagicMock()
+    monkeypatch.setattr(app_module.subprocess, "Popen", popen)
+    app._review_proc = None
+
+    app._notify_review("ptt_20260913_120000_1")
+
+    assert sent == []
+    popen.assert_not_called()
+
+
+def test_a_review_window_this_app_did_not_spawn_is_told_too(
+    app: App, monkeypatch,
+) -> None:
+    """A `ptt review` started from a console is a process this App has no handle to --
+    `_review_proc` is None for it. The mutex is what closes that blind spot: it is the
+    process itself that claims it, so who started it does not matter."""
+    import pushtotalk.app as app_module
+
+    sent = _sent_commands(monkeypatch, app_module)
+    _review_process_running(monkeypatch, app_module)
+    app._review_proc = None
+
+    app._notify_review("ptt_20260913_120000_1")
+    for thread in threading.enumerate():
+        if thread.name == "review-notify":
+            thread.join(timeout=5)
+
+    assert [command for command, _kwargs in sent] == ["archived"]
+
+
+def test_the_push_never_blocks_the_worker_thread(app: App, monkeypatch) -> None:
+    """It runs on a thread of its own, and that is the load-bearing part: `send_command`
+    blocks for up to REVIEW_UI_TIMEOUT_SEC, and this is the thread the next dictation
+    queues behind. A wedged review process must cost the dictation nothing."""
+    import pushtotalk.app as app_module
+
+    released = threading.Event()
+    entered = threading.Event()
+
+    def send_command(command, **kwargs):
+        entered.set()
+        released.wait(5)
+        return {"ok": True}
+
+    monkeypatch.setattr(app_module.reviewipc, "send_command", send_command)
+    _review_process_running(monkeypatch, app_module)
+
+    app._notify_review("ptt_20260913_120000_1")  # must return with the call still in it
+    assert entered.wait(5)
+    released.set()
+
+
 def test_f2_sends_toggle_while_the_tray_item_sends_show(app: App, monkeypatch) -> None:
     """Only the review process can see whether its window is in front, so F2's
     show-or-hide decision is made there, not here."""
     import pushtotalk.app as app_module
 
     sent = []
+    _review_process_running(monkeypatch, app_module)
     monkeypatch.setattr(app_module.reviewipc, "send_command",
                         lambda command, **kw: sent.append(command) or {"ok": True})
 
@@ -253,7 +394,8 @@ def test_a_spawned_but_not_yet_listening_process_is_not_duplicated(
     would leave two processes and one reachable window."""
     import pushtotalk.app as app_module
 
-    _no_review_process(monkeypatch, app_module)
+    _review_process_running(monkeypatch, app_module)   # it holds the mutex already
+    monkeypatch.setattr(app_module.reviewipc, "send_command", lambda *a, **kw: None)
     proc = MagicMock()
     proc.poll.return_value = None  # alive
     app._review_proc = proc
@@ -1086,7 +1228,8 @@ def test_a_dictation_in_progress_is_never_idle(lazy_app: App, state) -> None:
 
 
 def test_unloading_drops_the_model_and_clears_ready(lazy_app: App) -> None:
-    settings.set_model_override(model_policy="cached")
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = time.monotonic() - 86400
     lazy_app._model_ready.set()
     lazy_app._unload_model()
     assert lazy_app._engine.unloads == 1
@@ -1098,9 +1241,37 @@ def test_a_policy_changed_to_always_wins_over_a_queued_unload(lazy_app: App) -> 
     """Minutes pass between the watchdog tick that queued the unload and the worker
     reaching it, and an "always" that arrived in settings.json meanwhile has to win."""
     settings.set_model_override(model_policy="always")
+    lazy_app._model_used = time.monotonic() - 86400
     lazy_app._unload_model()
     assert lazy_app._engine.unloads == 0
     assert lazy_app._engine.ready is True
+
+
+def test_a_model_used_since_the_tick_survives_the_queued_unload(lazy_app: App) -> None:
+    """The worker re-asks the whole idle question, not just the policy. The old version
+    only re-read the policy, so an unload queued a moment before a key-down landed
+    *between* key-down and key-up -- the worker is idle there, the recorder is not -- and
+    dropped a model that key-up then reloaded."""
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = time.monotonic() - 86400
+    lazy_app._touch_model()  # a dictation, between the tick and the worker
+    lazy_app._unload_model()
+    assert lazy_app._engine.unloads == 0
+
+
+@pytest.mark.parametrize("state", ["_recording", "_busy"])
+def test_a_queued_unload_is_dropped_if_a_dictation_started(lazy_app: App, state) -> None:
+    """The half the clock cannot see: a key-down that finds Whisper already loaded never
+    touches its idle clock, so only `_recording`/`_busy` can say that the model is about
+    to be needed."""
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = time.monotonic() - 86400
+    if state == "_recording":
+        lazy_app._recording = True
+    else:
+        lazy_app._busy.set()
+    lazy_app._unload_model()
+    assert lazy_app._engine.unloads == 0
 
 
 def test_unloading_an_already_unloaded_model_does_nothing(lazy_app: App) -> None:
@@ -1113,7 +1284,8 @@ def test_the_worker_thread_is_what_performs_the_unload(lazy_app: App) -> None:
     """The safety property: the watchdog only *queues* `_ACTION_UNLOAD_MODEL`, and the
     worker -- the one thread that ever calls Engine.transcribe() -- is what runs it, so
     an unload cannot land in the middle of a decode."""
-    settings.set_model_override(model_policy="cached")
+    settings.set_model_override(model_policy="cached", model_idle_min=15)
+    lazy_app._model_used = time.monotonic() - 86400
     threading.Thread(target=lazy_app._worker, name="worker", daemon=True).start()
     lazy_app._actions.put_nowait(app_module._ACTION_UNLOAD_MODEL)
     deadline = time.monotonic() + 5.0
@@ -2660,6 +2832,7 @@ def test_the_verification_copy_timeout_matches_the_selection_length(
 def test_f2_sends_the_armed_target_along_with_the_toggle(app: App, monkeypatch) -> None:
     """The payload rides the existing show/toggle command -- no third port."""
     sent = []
+    _review_process_running(monkeypatch, app_module)
     monkeypatch.setattr(app_module.reviewipc, "send_command",
                         lambda command, **kw: sent.append((command, kw)) or {"ok": True})
     _pasted(app, "текст", hwnd=4242, stem="ptt_9")
@@ -2676,6 +2849,7 @@ def test_the_tray_item_sends_no_armed_key_at_all(app: App, monkeypatch) -> None:
     """Clicking the tray means the taskbar has the foreground, so there is nothing to
     arm -- and saying nothing leaves whatever the review window already knew intact."""
     sent = []
+    _review_process_running(monkeypatch, app_module)
     monkeypatch.setattr(app_module.reviewipc, "send_command",
                         lambda command, **kw: sent.append((command, kw)) or {"ok": True})
 

@@ -116,6 +116,8 @@ about you, your machine or your dictations -- and which `"update_check": false` 
 |---|---|---|
 | ASR | faster-whisper (CTranslate2), model in VRAM for as long as `model_policy` says | 1.2.1 / ct2 4.8.1 |
 | Model | faster-whisper-large-v3, float16, local copy | 2.88 GB |
+| ASR (second, optional) | GigaAM v3 (Sber), ONNX int8 on the CPU — runs beside Whisper, see [GIGAAM.md](GIGAAM.md) | onnxruntime 1.28 |
+| Model (second) | `v3_e2e_rnnt`, local copy, no VRAM | 310 MB |
 | CUDA | cuBLAS + cuDNN from pip — no CUDA toolkit installed | cu12 ≥ 12.8 / cudnn ≥ 9.7 |
 | Audio in | sounddevice (PortAudio, WASAPI first) | 0.5.5 |
 | Audio out | PyAV for mp3 and resampling — no `ffmpeg.exe` anywhere | 18.0.0 |
@@ -197,6 +199,17 @@ microphone](#choosing-the-microphone).
   autostart; `ptt doctor` checks every step a fresh machine can fail.
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
   dictating into elevated windows without a UAC prompt at every login.
+- **More than one recogniser at a time, if you want it.** The engine set is a
+  per-machine setting (chooser -> "Engines", or `asr_engines` in `settings.json`), and
+  everything in it decodes every dictation *at the same time* -- Whisper on the GPU,
+  GigaAM v3 on the CPU. A second field, `paste_engine`, says whose text actually reaches
+  the caret; every other engine's transcript is written into the recording's record and
+  shown in the review window's panes, and touches nothing else. The two fail in different
+  places -- Whisper keeps latin terms and digits, GigaAM keeps its punctuation and is
+  ~4x faster -- which is the whole reason to run both; [GIGAAM.md](GIGAAM.md) has the
+  530-recording measurement. Measured cost of adding the companion to an ordinary
+  dictation: **+0.08 to +0.15 s**, because it finishes well before the engine already
+  being waited for. Off by default: the default set is Whisper alone.
 - **Every utterance archived** as an `.mp3` + one `.json`, which is the raw material for
   extending the vocabulary from your own misses. The JSON records every decode ever run
   against that recording, grouped by the settings that produced it, so repeating a decode
@@ -213,7 +226,7 @@ microphone](#choosing-the-microphone).
   click — most references are a decode that came out right under other settings, not
   something typed. `ptt fix` is the console equivalent for the ten seconds right after a
   bad paste.
-- **1379 tests**, including ones that build a real window and inject real keystrokes and
+- **1621 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
@@ -233,6 +246,7 @@ ptt update --apply           # ...and pull it, uv sync, restart  (refuses on a d
 ptt mic                      # choose the microphone, with a live level meter
 ptt mic --reset              # forget the choice, go back to config.py's default (if any)
 ptt devices                  # list microphones (+ media sessions) and resolve the chosen one
+ptt engines                  # list the recognisers and the set this machine runs
 ptt review                   # browse dataset/, replay, re-decode under new settings, diff the results
 ptt fix                      # mark the most recent dictation correct, or open it to correct
 ptt fix --ok                 # mark it correct as-is, no editor
@@ -398,7 +412,8 @@ was chosen; read them before changing a number.
 > the rest belong in a settings file that can be edited without touching the source;
 > `config.py` holding them is a stage this project has not moved past yet. `settings.json`
 > already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
-> `batch_size`/`model_policy`/`model_idle_min` under the chooser's "Model" tab, `HOTWORDS`
+> `batch_size` and each engine's `*_policy`/`*_idle_min` under the chooser's "Model" tab,
+> `HOTWORDS`
 > (by hand — the review window's
 > hotwords box is a per-decode experiment now and deliberately does not save; see
 > [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive)), and the
@@ -450,8 +465,9 @@ immediately, same as the microphone. The window says which applies after you sav
 Developed against an RTX 5080, where `float16` is mandatory (see [Built
 on](#built-on)) — a machine with a different GPU is exactly what this section is for.
 
-The same tab also has a **"Model lifetime"** block, which is about *when* the model is in
-VRAM rather than how it decodes. `model_policy` is one of three:
+The same tab also has a **"Model lifetime"** block, which is about *when* a model is in
+memory rather than how it decodes. There is **one policy per engine** — `model_policy` for
+Whisper, `gigaam_policy` for GigaAM — and each is one of three:
 
 | | what it does | what it costs |
 |---|---|---|
@@ -459,19 +475,29 @@ VRAM rather than how it decodes. `model_policy` is one of three:
 | `cached` | loads it on the first dictation, drops it after `model_idle_min` idle minutes | ~2.5 s on the first dictation of a session, and again after every idle stretch |
 | `per_dictation` | loads it for each dictation, drops it as soon as the text is pasted | ~2.5 s on *every* dictation |
 
-The default is **`cached`, at 60 minutes** — the reason the app can now go in autostart on
-a machine where dictation is used twice a day without holding 3 GB of VRAM in between.
+Whisper's default is **`cached`, at 60 minutes** — the reason the app can go in autostart
+on a machine where dictation is used twice a day without holding 3 GB of VRAM in between.
 Those numbers are measured on an RTX 5080 (`float16`, `large-v3`, warm file cache): a load
 is 2.4–2.7 s, an unload is 0.04 s and gives 3104 of 3239 MiB straight back, and a
 reloaded model decodes the same audio to byte-identical text. The hour is a
-preference, not a measurement, and `config.py` says so; the `model_idle_min` field is
-hidden for the two policies that never wait. Both apply to the next dictation with no
-restart — the only thing a restart decides is whether `always` got to preload.
+preference, not a measurement, and `config.py` says so; the idle-minutes field is
+hidden for the two policies that never wait. All of them apply to the next dictation with
+no restart — the only thing a restart decides is whether `always` got to preload.
 
-`ptt devices` and `ptt doctor` print the policy in force and where it came from, next to
-`compute_type` and `batch_mode`. Neither can say whether a *running* instance is holding
-the model at that moment: they are separate processes, and the running one publishes only
-its build.
+**GigaAM's default is `always`, and that one is not a taste.** Its model costs ~500 MB of
+ordinary RAM rather than VRAM, so keeping it is cheap — but loading it is not: building the
+encoder session holds Python's global lock for about 0.9 s, which is three times longer
+than Windows lets a hotkey hook take to answer. A load that happens *during* a dictation
+therefore leaves the dictation key unhandled for that second, and the key's own
+auto-repeat reaches whatever window you are dictating into — with the default F1, that is
+the application's Help. `always` pays the second once, at startup, before the hotkey is
+live. Switching it to `cached` or `per_dictation` gets the RAM back at that cost on the
+first dictation after each unload.
+
+`ptt devices`, `ptt engines` and `ptt doctor` print each engine's policy and where it came
+from, under the engine it belongs to. None of them can say whether a *running* instance is
+holding a model at that moment: they are separate processes, and the running one publishes
+only its build.
 
 A third tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
 or hide the review window (F2, see [Reviewing and correcting the
@@ -494,6 +520,12 @@ window says so on every successful save.
 hides the window. Closing it — the X, Escape, or the **Hide** button — hides it too: the
 process stays alive, so the next F2 takes about a tenth of a second instead of the couple
 of seconds building it costs, and it ends when PushToTalk does.
+
+The window reads the newest sixty recordings before it opens and the rest on a thread
+behind it, so the list is usable immediately and fills in underneath itself; after that it
+only re-reads a recording whose files have actually changed, which is what makes a second
+F2 cost milliseconds. A dictation finished while the window is open is pushed to it and
+appears without being asked for. **Rescan** re-reads everything unconditionally.
 
 The top half is the archive: search the dictations by their text, select one to see
 everything recorded about it, and replay its audio. Rate the selected recording right
@@ -705,7 +737,7 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 1379 tests, ~46 s
+uv run pytest                        # 1621 tests, ~46 s
 uv run pytest -m "not integration"   # skip the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
@@ -737,17 +769,20 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | File | Responsibility |
 | --- | --- |
 | `config.py` | Every tunable, with the measurements behind it |
-| `settings.py` | The one file the app writes: microphone + per-machine ASR settings, over `config.py` |
+| `settings.py` | The one file the app writes: microphone, engine set + per-machine ASR settings, over `config.py` |
 | `app.py` | Orchestration and the thread model |
 | `hotkeys.py` | Low-level keyboard hook, chord parsing, the message loop |
 | `recorder.py` | Microphone capture, rate negotiation, resampling, the level meter |
 | `micui.py` | The microphone chooser window (Dear PyGui, on its own thread) |
-| `asr.py` | The model: load, unload, decode |
+| `engines.py` | Which recognisers exist, what each competes for, and the factory |
+| `asr.py` | The Whisper engine: load, unload, decode |
+| `gigaam.py` | The GigaAM v3 engine (Sber, ONNX int8, CPU) and its installer |
 | `text.py` | Segment joining and the hallucination filter |
 | `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C, and re-selecting the last paste (Shift+Left x N, verified by a Ctrl+C) |
 | `media.py` | Pausing and resuming players over SMTC |
-| `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, verdicts, ratings, timing) |
+| `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, companions, verdicts, ratings, timing) |
 | `presets.py` | Named ASR override sets, shared by `ptt review` and `tools/sweep.py` |
+| `external.py` | Another engine's transcripts of the same recordings, as review-window panes |
 | `textdiff.py` | Word-level diff of two transcripts, for the review window's split view |
 | `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode, split-screen diff, correct, apply back into the window you dictated into |
 | `reviewipc.py` | The loopback channel between app and window: borrow the loaded model, apply a repaired text, show/hide |
@@ -760,7 +795,7 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `service.py` | Start/stop/status of the background instance, autostart entries |
 | `setup.py` | First-run install: model, icons, PATH, autostart |
 | `doctor.py` | Every check a fresh machine can fail, in the order the app hits them |
-| `model.py` | Where the model lives, whether it is complete, fetching it |
+| `model.py` | Where the Whisper model lives, whether it is complete, fetching it |
 
 ## Two things that will bite if you forget them
 

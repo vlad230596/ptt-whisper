@@ -144,6 +144,7 @@ import sounddevice as sd
 from . import archive
 from . import asr
 from . import config as cfg
+from . import external
 from . import llmclean
 from . import paste
 from . import presets
@@ -169,6 +170,13 @@ _close_requested = threading.Event()
 _MAIN = "review_main"
 _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
+# The recordings table itself, inside that host. Tagged so the backfill can append rows
+# to it without rebuilding it -- see `_add_table_row`.
+_TABLE = "review_table"
+# Drawing the recordings table is logged only when it takes at least this long. It is
+# rebuilt on every search keystroke, where a line per keystroke would be noise; the open,
+# where hundreds of rows are drawn at once, is what the log is for.
+_SLOW_TABLE_MS = 20.0
 _SELECTED_LABEL = "review_selected_label"
 _RATING_LABEL = "review_rating_label"
 # The one-line answer to "is what I am typing what is on file?" -- see reference_status.
@@ -650,27 +658,43 @@ def decode_index_at(decodes: list[dict], at: str | None) -> int | None:
     return next((i for i, d in enumerate(decodes) if d.get("at") == at), None)
 
 
-def pane_options(decodes: list[dict]) -> list[str]:
+def pane_options(decodes: list[dict], externals: list[str] | None = None) -> list[str]:
     """Everything either pane can be pointed at, newest decode last.
 
     `MY_TEXT` and `REFERENCE` come first because they are the fixed entries: their labels
     do not move when a Run appends a decode, so the combo does not reshuffle underneath a
-    selection that is still valid.
+    selection that is still valid. `externals` (see `external.labels_for`) sit with them
+    for the same reason -- one per engine benchmarked over this archive, fixed for the
+    recording and unaffected by anything a Run does.
     """
-    return [MY_TEXT, REFERENCE,
+    return [MY_TEXT, REFERENCE, *(externals or []),
             *(decode_label(i, d) for i, d in enumerate(decodes))]
 
 
-def default_panes(decodes: list[dict]) -> tuple[str, str]:
-    """Left on the live decode, right on the newest attempt -- "what came out when I
-    dictated it" against "what I last tried", on screen without a click. With nothing
-    decoded at all both fall back to the editable box, which is still something to type
-    into rather than an empty window."""
+def default_panes(decodes: list[dict], externals: list[str] | None = None, *,
+                  has_reference: bool = False) -> tuple[str, str]:
+    """What the two panes show on a fresh selection: our best answer against the one
+    worth comparing it to.
+
+    Left is **the reference when one is saved**, and the live decode otherwise -- "the
+    best transcription we have, or the only one there is". Right is the first external
+    source that has this recording, and the newest attempt when there is none. So with a
+    benchmarked engine on disk, paging through the archive is a straight comparison with
+    no clicks; with none, this is the original behaviour exactly (live decode against the
+    newest attempt -- "what came out when I dictated it" against "what I last tried"),
+    which is also what the repair loop wants: keep the reference on the left, keep trying
+    on the right.
+
+    With nothing decoded at all both fall back to the editable box, which is still
+    something to type into rather than an empty window.
+    """
+    externals = externals or []
     if not decodes:
-        return MY_TEXT, MY_TEXT
-    options = pane_options(decodes)
+        return (MY_TEXT, externals[0]) if externals else (MY_TEXT, MY_TEXT)
+    options = pane_options(decodes, externals)
     live = next((i for i, d in enumerate(decodes) if d.get("source") == "live"), 0)
-    return decode_label(live, decodes[live]), options[-1]
+    left = REFERENCE if has_reference else decode_label(live, decodes[live])
+    return left, externals[0] if externals else options[-1]
 
 
 def progress_overlay(phase: str, elapsed: float, fraction: float | None) -> str:
@@ -879,11 +903,107 @@ def overrides_from_fields(values: dict) -> dict:
     return overrides
 
 
-def _load_rows(data_dir: Path) -> list[tuple[archive.Entry, str]]:
-    """Every archived recording with its transcript. The transcript comes from
-    `archive.entry_text`, not from `entry.txt`: a recording archived after the two-file
-    change has no `.txt` at all, and a migrated one may have both."""
-    return [(entry, archive.entry_text(entry)) for entry in archive.list_entries(data_dir)]
+def _load_rows_for(data_dir: Path, stems) -> list[tuple[archive.Entry, str]]:
+    """Named recordings with their transcripts, in the order the stems are given.
+
+    The transcript comes from `archive.entry_text`, not from `entry.txt`: a recording
+    archived after the two-file change has no `.txt` at all, and a migrated one may have
+    both. This replaced a `_load_rows(data_dir)` that read the whole archive in one go --
+    nothing asks for all of it at once any more, which is the point of `_first_load`.
+
+    A stem that no longer reads as a recording is skipped rather than raising, for the
+    reason `archive.list_entries` skips one: this directory is read while another process
+    writes to it, and a half-written archive must not make the window unusable.
+    """
+    rows = []
+    for stem in stems:
+        entry = archive.entry_for(data_dir, stem)
+        if entry is not None:
+            rows.append((entry, archive.entry_text(entry)))
+    return rows
+
+
+class _Stopwatch:
+    """Phase timings for one operation, reported as a single log line.
+
+    Opening this window is a chain of half a dozen steps -- the interpreter, the imports,
+    the archive scan, Dear PyGui's context and font atlas, the first frame -- and "it
+    takes a while to open" is not something anybody can act on without knowing which of
+    them it is. One line per phase would bury that; one line carrying every phase sits
+    next to the same line from the last time the window opened and can be compared with
+    it.
+    """
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+        self._last = self._start
+        self._parts: list[str] = []
+
+    def mark(self, name: str) -> float:
+        """Close off a phase and name it. Returns its own duration in milliseconds."""
+        now = time.perf_counter()
+        ms = (now - self._last) * 1000
+        self._last = now
+        self._parts.append(f"{name} {ms:.0f}ms")
+        return ms
+
+    @property
+    def total_ms(self) -> float:
+        return (time.perf_counter() - self._start) * 1000
+
+    def line(self) -> str:
+        return ", ".join(self._parts) or "no phases"
+
+
+def _process_age_ms() -> float | None:
+    """How long ago this process was created, or None if Windows will not say.
+
+    Every phase measured inside this process starts *after* the interpreter, uv's
+    trampoline and 0.42 s of imports -- which together are most of what somebody who
+    pressed F2 is actually waiting for on the open that has to spawn a process. Asking
+    Windows is the only way to see them from in here; it is the same call `ptt status`
+    uses to age a running instance.
+    """
+    started = W.process_start_time(os.getpid())
+    if started is None:
+        return None
+    return (time.time() - started) * 1000
+
+
+@dataclass
+class _Backfill:
+    """The rest of the archive, read on a worker thread after the window is already up.
+
+    The newest `cfg.REVIEW_FIRST_PAGE` recordings are read before the window is built --
+    they are what F2 is for, and they cost a few milliseconds -- and everything older
+    arrives here. Same division of labour as `_Run`: the worker only ever appends, the
+    render thread only ever takes, `done` is written last, and nothing here touches Dear
+    PyGui.
+
+    The rows arrive strictly older than everything already on screen, because the stems
+    were ordered (by the timestamp in the name, no file read) before the thread started.
+    That is what lets a batch be *appended* to the table instead of repopulating it, so
+    the existing rows keep their numbers, their tags, the selection and the scroll
+    position while the archive fills in underneath them.
+    """
+
+    stems: list[str]
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    rows: list[tuple] = field(default_factory=list)
+    loaded: int = 0
+    done: bool = False
+    cancelled: bool = False
+    started: float = field(default_factory=time.perf_counter)
+
+    def put(self, row: tuple) -> None:
+        with self.lock:
+            self.rows.append(row)
+            self.loaded += 1
+
+    def take(self) -> list[tuple]:
+        with self.lock:
+            rows, self.rows = self.rows, []
+        return rows
 
 
 @dataclass
@@ -992,6 +1112,13 @@ def open_window() -> bool:
     try:
         if _hand_over_to_running_window():
             return False
+        # From here on this process *is* the review window, and says so to anything that
+        # asks (app.py's F2, a second `ptt review`) for as long as it lives -- see
+        # winapi.claim_mutex for why the handle is never closed. Claimed here rather than
+        # after `_build()` deliberately: the interesting couple of seconds are the ones
+        # before the window exists, and a process that announced itself only once it was
+        # ready would be invisible during exactly the stretch somebody is waiting through.
+        W.claim_mutex(cfg.REVIEW_MUTEX_NAME)
         _close_requested.clear()
         _Review().run()
     finally:
@@ -1000,28 +1127,70 @@ def open_window() -> bool:
 
 
 def _hand_over_to_running_window() -> bool:
-    """True if another review process answered and was raised, so this one has nothing
-    to do.
+    """True if another review process is already there, so this one has nothing to do --
+    raising that window if it can be reached.
 
     Now that the window outlives being closed, a second `ptt review` would leave two
     processes fighting over one command port and one window title, with the hidden one
-    unreachable. Asking first costs one refused loopback connection in the normal case
-    (nobody there), which is why this is a probe rather than a lock file.
+    unreachable. So the question is asked first.
+
+    **It is asked of a kernel object, not of the port, and that is where the seconds
+    went.** "Nobody there" is the common answer here -- it is what every first open of a
+    session gets -- and on this machine a connect to a port nobody is listening on is not
+    refused for ~2.01 s (see `winapi.mutex_exists`). This function ran inside the freshly
+    spawned process, so that wait sat between the click and the window on every cold
+    open, invisible in the logs because it happened before anything was set up to write
+    one. The mutex answers the same question in 1.5 us.
+
+    A mutex that exists with nothing answering the port is a process that is still
+    starting up (it claims the mutex before it binds), or one that is wedged. Neither is
+    fixed by building a second window, so both hand over.
     """
+    if not W.mutex_exists(cfg.REVIEW_MUTEX_NAME):
+        return False
     response = reviewipc.send_command(
         "show", host=cfg.REVIEW_IPC_HOST, port=cfg.REVIEW_UI_PORT,
         timeout=cfg.REVIEW_UI_TIMEOUT_SEC)
     if response is None:
-        return False
-    log.info("a review window is already running; raised it instead of opening a second")
+        log.info("another review process is running but did not answer -- it is probably "
+                 "still starting up; not opening a second window")
+    else:
+        log.info("a review window is already running; raised it instead of opening a "
+                 "second")
     return True
 
 
 class _Review:
     def __init__(self) -> None:
         self._data_dir = Path(cfg.DATA_DIR)
+        # Another engine's transcripts of these same recordings, as a pane each -- see
+        # external.py. Re-read by `_reload`, so Rescan picks up a file dropped in while
+        # the window was open, which matters because this window is never closed.
+        self._external_dir = Path(cfg.EXTERNAL_DIR)
+        self._external: dict[str, dict[str, external.Entry]] = {}
+        # `_external` plus the selected recording's own live companion transcripts --
+        # rebuilt per selection by `_load_decodes`, because a companion belongs to one
+        # record while the benchmark files cover the whole archive. Everything that reads
+        # a pane goes through this, never through `_external` directly, so a live
+        # companion and a benchmarked one of the same engine are both reachable (see
+        # `external.overlay`).
+        self._sources: dict[str, dict[str, external.Entry]] = {}
         self._rows: list[tuple[archive.Entry, str]] = []
         self._visible: list[tuple[archive.Entry, str]] = []
+        # What the last directory scan saw (stem -> archive.Signature), and the loaded
+        # rows keyed the same way. Between them they are how this window decides what to
+        # re-read: a show used to call `list_entries` again -- 223 ms parsing 9.8 MB of
+        # records to discover that nothing had changed -- and now costs one `os.scandir`
+        # (measured 1.2 ms over 557 recordings) plus a read of whatever actually moved.
+        # A dict because the unit of change is one recording.
+        self._signature: dict[str, tuple] = {}
+        self._by_stem: dict[str, tuple[archive.Entry, str]] = {}
+        # The tail of the archive, still being read -- see _Backfill.
+        self._backfill: _Backfill | None = None
+        self._backfill_thread: threading.Thread | None = None
+        # Set when something (a dictation pushed over from app.py) has to be folded in at
+        # a moment when the table cannot be touched. `_poll_rows` does it when it can.
+        self._rows_stale = False
         self._query = ""
         self._selected: archive.Entry | None = None
         # Its row in `_visible`, so a saved rating can repaint that row's own cell.
@@ -1106,19 +1275,48 @@ class _Review:
     def run(self) -> None:
         import dearpygui.dearpygui as dpg  # lazy: nothing may touch dpg before this
 
+        watch = _Stopwatch()
+        # Everything before this line -- uv's trampoline, the interpreter and 0.42 s of
+        # imports on this machine (sounddevice 0.16 s, numpy 0.07 s, av 0.04 s) -- is
+        # invisible from in here except by asking Windows when the process was created.
+        # On the open that has to spawn a process it is most of the wait, so it belongs
+        # on the same line as the phases it dwarfs.
+        startup_ms = _process_age_ms()
         W.set_dpi_aware()
         self._scale = W.system_dpi() / 96.0
         self._dpg = dpg
         dpg.create_context()
+        watch.mark("dpg context")
         try:
-            self._reload()
+            self._first_load()
+            watch.mark("index")
             self._build()
+            watch.mark("build")
             self._start_command_server()
+            first_frame = True
             while dpg.is_dearpygui_running() and not _close_requested.is_set():
                 self._drain_commands()
+                self._poll_rows()
+                self._poll_backfill()
                 self._poll_run()
                 self._poll_llm()
                 dpg.render_dearpygui_frame()
+                if first_frame:
+                    # The one measurement somebody waiting for this window would
+                    # recognise: everything from the process being created to the first
+                    # painted frame, split by phase. The font atlas and the GL context
+                    # are built inside `show_viewport`/this frame rather than by
+                    # `setup_dearpygui`, so they land in "build" and "first frame" --
+                    # which is exactly why the split is logged rather than a total.
+                    first_frame = False
+                    watch.mark("first frame")
+                    age = _process_age_ms()
+                    since = (f"{age:.0f} ms after this process was created"
+                             if age is not None else f"in {watch.total_ms:.0f} ms")
+                    before = ("" if startup_ms is None
+                              else f"interpreter + imports {startup_ms:.0f}ms, ")
+                    log.info("review window ready %s -- %s%s",
+                             since, before, watch.line())
                 if self._hidden:
                     # Nothing to animate and nobody looking: back off from vsync to a
                     # tick that still answers a show command promptly. Hidden frames cost
@@ -1126,6 +1324,8 @@ class _Review:
                     # about not spinning, not about a measured saving.
                     time.sleep(cfg.REVIEW_HIDDEN_TICK_MS / 1000)
         finally:
+            if self._backfill is not None:
+                self._backfill.cancelled = True
             if self._ui_server is not None:
                 self._ui_server.close()
             self._llm_stop_pending = False
@@ -1240,6 +1440,8 @@ class _Review:
                 text = (archive.entry_text(self._selected) if self._selected is not None
                         else self._llm_source)
                 self.set_cleanup_source(text)
+            elif command == "archived":
+                self._on_archived(payload)
             elif command == "toggle":
                 if self._is_in_front():
                     # A toggle that hides deliberately ignores the payload: this window
@@ -1321,18 +1523,39 @@ class _Review:
         if self._run is not None and not self._run.done:
             log.info("review window shown mid-decode; keeping the current selection")
             return
+        watch = _Stopwatch()
         self._query = ""
         self._dpg.set_value(_SEARCH, "")
-        self._reload()
-        self._populate_table()
-        if self._visible:
-            self._select(0)  # archive.list_entries is newest first
+        refreshed = self._refresh_rows()
+        watch.mark("refresh")
+        # Repainted when the rows moved, and when clearing the search box above has just
+        # widened what is visible. Neither: the table on screen is already the right one,
+        # and rebuilding hundreds of rows to redraw them identically is the cost this
+        # window was paying on every single F2.
+        if refreshed or len(self._visible) != len(self._rows):
+            self._apply_filter()
+            self._populate_table()
+        watch.mark("table")
+        self._select_newest()
         # And put every scroll back to the top. This window is hidden and reused rather
         # than rebuilt, so Dear PyGui still has last time's scroll offsets -- which meant
         # F2 opened onto the middle of the settings panel with the recordings table
         # scrolled past its own first row, the one row F2 exists to reach. Selecting the
         # newest recording is not visible if the viewport is not looking at it.
         self._scroll_to_top()
+        watch.mark("select")
+        log.info("review: shown in %.0f ms -- %s", watch.total_ms, watch.line())
+
+    def _select_newest(self) -> None:
+        """Select the newest recording, if the filtered list has one.
+
+        One method rather than the same two lines in `_build` and `_show_newest`, because
+        the two have to agree: the index is newest first (`archive.stems_newest_first`),
+        and a window that selected nothing on one of those paths is the bug this exists
+        to stop coming back.
+        """
+        if self._visible:
+            self._select(0)
 
     def _scroll_to_top(self) -> None:
         for tag in (_MAIN, _TABLE_HOST, _RUNS_HOST):
@@ -1389,16 +1612,36 @@ class _Review:
 
         with dpg.handler_registry():
             dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_hide_clicked)
+            # Up/Down page through the recordings table, so a comparison made across
+            # hundreds of rows does not mean reaching for the mouse on every one. Both go
+            # through `_step_selection`, which is where the guards live: the same two keys
+            # move the caret inside every text box in this window.
+            dpg.add_key_press_handler(dpg.mvKey_Up, callback=self._on_prev_recording)
+            dpg.add_key_press_handler(dpg.mvKey_Down, callback=self._on_next_recording)
 
         dpg.set_primary_window(_MAIN, True)
         dpg.show_viewport()
         self._install_close_hook()
         self._set_fields(default_field_values())
         self._populate_table()
+        # The newest recording, selected here as well as on every show.
+        #
+        # **A freshly spawned window never gets a "show".** `App._reach_review` sends the
+        # command *first* and spawns only when nothing answers, so the process it starts
+        # is not listening yet and the payload is not re-sent (see BACKLOG item 27). The
+        # build was therefore the one path that selected nothing, and the very first
+        # review window of every run came up with no row lit and both comparison panes
+        # empty -- reported as "открылось пустое окно ... как будто бы никакая не
+        # выбрана". It was invisible for as long as the window took seconds to appear;
+        # making the open fast is what put it in front of somebody.
+        #
+        # Safe before the first frame: `_populate_table` above has already created the
+        # row tags, and the panes' width lookup has a documented fallback for exactly
+        # this moment (see `_DIFF_PX_PER_CHAR`).
+        self._select_newest()
         # So the Apply line reads "nothing armed -- press F2 ..." from the first frame
-        # rather than sitting empty next to two greyed buttons with no explanation. The
-        # build never selects a row (only a show command does, see _show_newest), so
-        # nothing else would have refreshed it yet.
+        # rather than sitting empty next to two greyed buttons with no explanation.
+        # After `_select`, which repaints the panes it talks about.
         self._refresh_apply()
 
     def _build_recordings_tab(self) -> None:
@@ -1589,17 +1832,206 @@ class _Review:
                            hint="empty = derived from hotwords")
 
     # ------------------------------------------------------------------ data
+    # ------------------------------------------------------------------ the row index
+    # Three ways in, and which one a caller wants is the whole of this section:
+    #
+    #   _first_load()   once, before the window is built: the newest page synchronously,
+    #                   the rest on a thread.
+    #   _refresh_rows() everything afterwards -- a show, a rating, a decode, a dictation
+    #                   pushed over by app.py: one scandir, then a read of what moved.
+    #   _reload()       read every record again, now. The Rescan button, and the tests.
+    def _first_load(self) -> None:
+        """Read enough of the archive to build the window, and start a thread for the
+        rest.
+
+        Measured on this machine's own 557 recordings: `archive.list_entries` parses all
+        9.8 MB of records in 223 ms with a warm file cache -- more from a cold one, and
+        it grows with the archive, which only ever grows -- for a table whose first
+        screenful is the only part anybody looks at when the window opens. F2 exists to
+        reach the dictation that just happened. So the newest `cfg.REVIEW_FIRST_PAGE` are
+        read here, where somebody is waiting for them, and everything older arrives under
+        a window that is already usable (`_poll_backfill`).
+        """
+        watch = _Stopwatch()
+        self._signature = archive.scan_stems(self._data_dir)
+        watch.mark("scan")
+        stems = archive.stems_newest_first(self._signature)
+        watch.mark("order")
+        page = stems[:cfg.REVIEW_FIRST_PAGE] if cfg.REVIEW_FIRST_PAGE > 0 else stems
+        self._by_stem = {}
+        self._add_loaded(_load_rows_for(self._data_dir, page))
+        watch.mark(f"{len(page)} records")
+        self._external = external.load(self._external_dir)
+        watch.mark("external")
+        log.info("review: %d recordings in %s, %d read up front -- %s",
+                 len(stems), self._data_dir, len(page), watch.line())
+        self._start_backfill(stems[len(page):])
+
     def _reload(self) -> None:
-        self._rows = _load_rows(self._data_dir)
-        self._apply_filter()
+        """Re-read every record, synchronously. The Rescan button's own meaning, and the
+        escape hatch if a signature ever fails to notice something."""
+        self._signature = {}
+        self._by_stem = {}
+        self._refresh_rows(force=True)
+
+    def _refresh_rows(self, *, force: bool = False) -> bool:
+        """Fold in whatever has changed on disk since the last look. True if `_rows`
+        moved at all, which is the caller's cue to repaint the table.
+
+        The cheap path is the point: one `os.scandir` answers "has anything changed" for
+        the whole archive, and only the records that actually moved are opened. A show
+        that finds nothing new costs about a millisecond instead of a fifth of a second,
+        which is what makes F2 on an already-built window feel like showing a window.
+
+        `force` re-reads every record instead of only the changed ones. A signature is a
+        file's size and mtime, so the one thing it cannot see is a rewrite that changed
+        neither -- hence the button.
+        """
+        watch = _Stopwatch()
+        seen = archive.scan_stems(self._data_dir)
+        known = self._signature
+        self._signature = seen
+        # `force` only widens what counts as *changed* -- what has gone is always asked of
+        # the real previous scan, or a forced rescan (whose `previous` is empty by
+        # construction) would be the one path that could not notice a deletion.
+        previous = {} if force else known
+        # Cheap (4 ms for one source over this archive) and unconditional: a benchmark
+        # file dropped into logs/external while this window was open is picked up by the
+        # next show, which is what Rescan promised when this window never closed.
+        self._external = external.load(self._external_dir)
+        added = [stem for stem in seen if stem not in previous]
+        changed = [stem for stem in seen if stem in previous and seen[stem] != previous[stem]]
+        gone = [stem for stem in known if stem not in seen]
+        if not (added or changed or gone):
+            return False
+        for stem in gone:
+            self._by_stem.pop(stem, None)
+        self._add_loaded(_load_rows_for(self._data_dir, added + changed))
+        log.info("review: %d new, %d changed, %d gone -- %d rows in %.0f ms",
+                 len(added), len(changed), len(gone), len(self._rows), watch.total_ms)
+        return True
+
+    def _add_loaded(self, rows: list[tuple], *, append: bool = False) -> int:
+        """Put loaded rows into the index. Returns how many of them are *visible* under
+        the current search query, which is how many rows were drawn.
+
+        `append` is the backfill's promise that these are older than everything already
+        there -- so the rows on screen keep their numbers, their tags and the selection,
+        and the new ones go on the end. Everything else rebuilds the order, because a
+        record that changed may be anywhere and a new dictation belongs at the top.
+        """
+        for row in rows:
+            self._by_stem[row[0].stem] = row
+        if not append:
+            order = archive.stems_newest_first(self._by_stem)
+            self._rows = [self._by_stem[stem] for stem in order]
+            self._apply_filter()
+            return len(self._visible)
+        before = len(self._visible)
+        self._rows.extend(rows)
+        self._visible.extend(filter_rows(rows, self._query))
+        return len(self._visible) - before
 
     def _apply_filter(self) -> None:
         self._visible = filter_rows(self._rows, self._query)
 
-    def _reload_keeping_selection(self) -> None:
+    # ------------------------------------------------------------------ the backfill
+    def _start_backfill(self, stems: list[str]) -> None:
+        if not stems:
+            return
+        self._backfill = _Backfill(stems=list(stems))
+        self._backfill_thread = threading.Thread(
+            target=self._backfill_worker, args=(self._backfill,),
+            name="review-backfill", daemon=True)
+        self._backfill_thread.start()
+
+    def _backfill_worker(self, backfill: _Backfill) -> None:
+        """The tail of the archive, one record at a time, on a thread of its own.
+
+        It reads files and appends to `backfill`; the only thing it touches on `self` is
+        `_data_dir`, which is set once in `__init__` and never reassigned. Never raises
+        out of the thread: a backfill that dies costs the older half of the table until
+        the next Rescan, and must not take the window with it.
+
+        The `sleep(0)` every batch is a yield, not pacing -- `json.loads` holds the GIL,
+        and five hundred records read back to back would make the window it is filling in
+        stutter while doing it.
+        """
+        try:
+            for number, stem in enumerate(backfill.stems, start=1):
+                if backfill.cancelled:
+                    return
+                entry = archive.entry_for(self._data_dir, stem)
+                if entry is not None:
+                    backfill.put((entry, archive.entry_text(entry)))
+                if number % cfg.REVIEW_BACKFILL_BATCH == 0:
+                    time.sleep(0)
+        except Exception:  # noqa: BLE001 -- logged; the window keeps what it has
+            log.exception("reading the rest of the archive failed")
+        finally:
+            backfill.done = True
+
+    def _poll_backfill(self) -> None:
+        """Put whatever the backfill has read on screen. Render thread, once per frame,
+        and a no-op with nothing in flight.
+
+        A row whose stem is already loaded is dropped rather than appended: a refresh may
+        have read that record while it was in the queue, and that copy is the newer one.
+        """
+        backfill = self._backfill
+        if backfill is None:
+            return
+        rows = [row for row in backfill.take() if row[0].stem not in self._by_stem]
+        if rows:
+            drawn = self._add_loaded(rows, append=True)
+            if drawn:
+                if self._dpg.does_item_exist(_TABLE):
+                    for index in range(len(self._visible) - drawn, len(self._visible)):
+                        entry, text = self._visible[index]
+                        self._add_table_row(index, entry, text)
+                else:
+                    # There was no table to append to -- the window came up on an empty
+                    # archive, or on a search that matched none of the first page.
+                    self._populate_table()
+        if backfill.done:
+            self._backfill = None
+            self._backfill_thread = None
+            log.info("review: the rest of the archive is in -- %d recordings in %.0f ms",
+                     backfill.loaded, (time.perf_counter() - backfill.started) * 1000)
+
+    def _poll_rows(self) -> None:
+        """Fold in a change that arrived when the table could not be touched.
+
+        Render thread, once per frame. The one thing that defers is a decode in flight,
+        for the reason `_show_newest` refuses there: renumbering the rows underneath a
+        Run pulls the selection, the panes and the editable text out from under it.
+        """
+        if not self._rows_stale:
+            return
+        if self._run is not None and not self._run.done:
+            return
+        self._rows_stale = False
+        self._reload_keeping_selection()
+
+    def _on_archived(self, payload: dict) -> None:
+        """app.py has just archived a dictation -- see `App._notify_review`.
+
+        The push is what makes a review window that is *open* show a dictation seconds
+        after it was spoken instead of whenever it is next shown. A hidden one would have
+        found it at the next show regardless, since every show rescans; either way the
+        work is the same incremental refresh, so nothing here has to trust the message
+        beyond "look again now".
+        """
+        stem = payload.get("stem") if isinstance(payload, dict) else None
+        log.info("review: told that %s was archived", stem or "a dictation")
+        self._rows_stale = True
+        self._poll_rows()
+
+    def _reload_keeping_selection(self, *, force: bool = False) -> None:
         stem = self._selected.stem if self._selected is not None else None
+        if not self._refresh_rows(force=force):
+            return  # nothing moved, so the table on screen is already right
         self._selected_index = None  # rows are about to be renumbered
-        self._reload()
         self._populate_table()
         if stem is None:
             return
@@ -1615,6 +2047,7 @@ class _Review:
         Flag is more than fits in one hand-formatted label string. The first column's
         selectable spans the whole row (`span_columns=True`, same as the device table),
         so clicking anywhere in a row still selects it."""
+        watch = _Stopwatch()
         dpg = self._dpg
         dpg.delete_item(_TABLE_HOST, children_only=True)
         if not self._visible:
@@ -1622,7 +2055,8 @@ class _Review:
                        else f"No recordings in {self._data_dir}.")
             dpg.add_text(message, parent=_TABLE_HOST, color=(150, 150, 150))
             return
-        with dpg.table(parent=_TABLE_HOST, header_row=True, row_background=True,
+        with dpg.table(tag=_TABLE, parent=_TABLE_HOST, header_row=True,
+                       row_background=True,
                        policy=dpg.mvTable_SizingStretchProp, resizable=True):
             dpg.add_table_column(label="Date", width_fixed=True,
                                  init_width_or_weight=int(150 * self._scale))
@@ -1642,28 +2076,43 @@ class _Review:
             dpg.add_table_column(label="Flag", width_fixed=True,
                                  init_width_or_weight=int(55 * self._scale))
             for index, (entry, text) in enumerate(self._visible):
-                with dpg.table_row():
-                    dpg.add_selectable(
-                        label=stamp_text(entry), tag=self._row_tag(index),
-                        span_columns=True, callback=self._on_row_clicked,
-                        user_data=index,
-                    )
-                    dpg.add_text(preview_text(text))
-                    # Tagged for the same reason the Rating cell below it is: making a
-                    # decode the reference changes this recording's verdict, and
-                    # repopulating a table of hundreds of rows to show it would reset the
-                    # selection and whatever is in "My text".
-                    dpg.add_text(archive.verdict(entry),
-                                 tag=self._verdict_cell_tag(index))
-                    # Tagged so a rating saved from the buttons above can update this one
-                    # cell, rather than repopulating a table of hundreds of rows (which
-                    # would also reset the selection and the editable text).
-                    dpg.add_text(rating_text(entry), tag=self._rating_cell_tag(index))
-                    dpg.add_text(str(len(archive.iter_decodes(archive.entry_record(entry)))))
-                    dpg.add_text(str(len(text)))
-                    dpg.add_text(duration_text(entry))
-                    dpg.add_text(asr_text(entry))
-                    dpg.add_text(flag_text(entry, text))
+                self._add_table_row(index, entry, text)
+        # Quiet unless it is worth knowing: this runs on every search keystroke, and
+        # what the log is for here is the open, where hundreds of rows are drawn at once.
+        drawing = watch.total_ms
+        if drawing >= _SLOW_TABLE_MS:
+            log.info("review: drew %d rows in %.0f ms", len(self._visible), drawing)
+
+    def _add_table_row(self, index: int, entry: archive.Entry, text: str) -> None:
+        """One row of the recordings table.
+
+        Split out of `_populate_table` so the backfill can *append* rows to the table
+        that is already on screen rather than rebuilding it -- see `_poll_backfill`.
+        `parent` is explicit for that reason; inside `_populate_table`'s own `with`
+        block it names the table that was just opened, which is the same thing.
+        """
+        dpg = self._dpg
+        with dpg.table_row(parent=_TABLE):
+            dpg.add_selectable(
+                label=stamp_text(entry), tag=self._row_tag(index),
+                span_columns=True, callback=self._on_row_clicked,
+                user_data=index,
+            )
+            dpg.add_text(preview_text(text))
+            # Tagged for the same reason the Rating cell below it is: making a
+            # decode the reference changes this recording's verdict, and
+            # repopulating a table of hundreds of rows to show it would reset the
+            # selection and whatever is in "My text".
+            dpg.add_text(archive.verdict(entry), tag=self._verdict_cell_tag(index))
+            # Tagged so a rating saved from the buttons above can update this one
+            # cell, rather than repopulating a table of hundreds of rows (which
+            # would also reset the selection and the editable text).
+            dpg.add_text(rating_text(entry), tag=self._rating_cell_tag(index))
+            dpg.add_text(str(len(archive.iter_decodes(archive.entry_record(entry)))))
+            dpg.add_text(str(len(text)))
+            dpg.add_text(duration_text(entry))
+            dpg.add_text(asr_text(entry))
+            dpg.add_text(flag_text(entry, text))
 
     @staticmethod
     def _row_tag(index: int) -> str:
@@ -1719,6 +2168,84 @@ class _Review:
         self._refresh_raw_capture_option()
         # After `_reference`: `_populate_runs` marks the Ref column from it.
         self._load_decodes(reset_panes=True)
+
+    # Every text box in this window. An arrow key inside one of them is a caret move, and
+    # "which widget has the keyboard right now" is the only thing that can tell that apart
+    # from an arrow key meant for the recordings table. The settings panel's own fields
+    # (FIELD_TAGS) are added to this at the point of use rather than listed twice.
+    _TEXT_INPUTS = (_SEARCH, _L_MINE, _R_MINE, _C_SOURCE, _C_PROMPT, _C_FLAG_PROMPT)
+
+    def _typing(self) -> bool:
+        """Whether a text box currently has the keyboard.
+
+        "Cannot tell" answers False on purpose: that is the fake dpg in the tests and any
+        build without `is_item_focused`, and a paging key that never works is a worse
+        failure than one that occasionally moves the selection while typing -- the
+        selection is one keystroke to put back, and nothing is written by moving it.
+        """
+        dpg = self._dpg
+        focused = getattr(dpg, "is_item_focused", None)
+        if focused is None:
+            return False
+        for tag in (*self._TEXT_INPUTS, *FIELD_TAGS.values()):
+            try:
+                if dpg.does_item_exist(tag) and focused(tag):
+                    return True
+            except Exception:  # noqa: BLE001 -- an item that cannot answer is not focused
+                continue
+        return False
+
+    def _step_selection(self, delta: int) -> None:
+        """Move the recordings selection `delta` rows down the filtered list.
+
+        Refused while a Run is in flight, for the reason `_show_newest` refuses there:
+        re-selecting pulls the settings, the panes and the editable text out from under a
+        decode that is still writing to them. Refused on the Cleanup tab, which has its
+        own screen and no recordings list on it, and while a text box has the keyboard.
+        """
+        if self._dpg is None or not self._visible:
+            return
+        if self._llm_tab_active or self._typing():
+            return
+        if self._run is not None and not self._run.done:
+            self._dpg.set_value(
+                _STATUS, "a decode is running -- the selection is left where it is")
+            return
+        current = self._selected_index
+        index = (0 if current is None
+                 else max(0, min(len(self._visible) - 1, current + delta)))
+        if index == current:
+            return
+        self._select(index)
+        self._scroll_row_into_view(index)
+
+    def _scroll_row_into_view(self, index: int) -> None:
+        """Scroll the recordings table the least amount that puts row `index` on screen.
+
+        Dear PyGui has no "scroll this item into view", so the row's position is worked
+        out from the container: content height is `y_scroll_max + visible height`, and the
+        rows are uniform, so one row is that over the row count plus the header. That is a
+        derived height rather than a measured one -- good to a pixel or two, which is all
+        this needs, since the only thing riding on it is whether a row that was already
+        visible stays put (it does: both branches are skipped) and a row that was not
+        comes just inside the edge.
+        """
+        dpg = self._dpg
+        rows = len(self._visible)
+        try:
+            visible = dpg.get_item_rect_size(_TABLE_HOST)[1]
+            limit = dpg.get_y_scroll_max(_TABLE_HOST)
+            current = dpg.get_y_scroll(_TABLE_HOST)
+        except Exception:  # noqa: BLE001 -- no layout yet, or the fake dpg in tests
+            return
+        if not rows or visible <= 0 or limit <= 0:
+            return
+        row_height = (limit + visible) / (rows + 1)  # + the header row
+        top = row_height * (index + 1)
+        if top < current:
+            dpg.set_y_scroll(_TABLE_HOST, max(0.0, top))
+        elif top + row_height > current + visible:
+            dpg.set_y_scroll(_TABLE_HOST, min(limit, top + row_height - visible))
 
     def _set_reference_status(self) -> None:
         """Repaint the one line that says whether "My text" is what is saved. Called from
@@ -1819,6 +2346,7 @@ class _Review:
         """
         if self._selected is None:
             self._decodes = []
+            self._sources = self._external
         else:
             # `legacy_record` for an entry that has never been migrated: it rebuilds the
             # one live decode from the sidecars, read-only, so an un-migrated recording
@@ -1827,9 +2355,14 @@ class _Review:
             record = (archive.read_record(self._data_dir, self._selected.stem)
                       or archive.legacy_record(self._data_dir, self._selected.stem))
             self._decodes = in_time_order(archive.iter_decodes(record))
-        options = pane_options(self._decodes)
+            self._sources = external.overlay(
+                self._external, self._selected.stem,
+                archive.latest_companions(record))
+        externals = self._external_labels()
+        options = pane_options(self._decodes, externals)
         if reset_panes:
-            self._left, self._right = default_panes(self._decodes)
+            self._left, self._right = default_panes(
+                self._decodes, externals, has_reference=bool(self._reference))
         else:
             # In time order a new decode really is appended, so an existing label keeps
             # naming the decode it named -- which is not true of the storage order this
@@ -1971,6 +2504,12 @@ class _Review:
                 return index
         return None
 
+    def _stem(self) -> str | None:
+        return self._selected.stem if self._selected is not None else None
+
+    def _external_labels(self) -> list[str]:
+        return external.labels_for(self._sources, self._stem())
+
     def _pane_text(self, label: str) -> str:
         """Whatever the pane pointed at `label` is showing, as plain text."""
         if label == MY_TEXT:
@@ -1979,6 +2518,9 @@ class _Review:
             if self._selected is None:
                 return ""
             return (archive.entry_correction(self._selected) or "").strip()
+        entry = external.lookup(self._sources, label, self._stem())
+        if entry is not None:
+            return entry.text.strip()
         index = self._decode_index(label)
         return "" if index is None else (self._decodes[index].get("text") or "").strip()
 
@@ -2039,6 +2581,34 @@ class _Review:
             blocked = apply_blocked_reason(self._apply_target, text, target_alive=alive)
             dpg.configure_item(tag, enabled=blocked is None)
 
+    def _pane_ms(self, label: str) -> float | None:
+        """How long the thing this pane shows took to decode, when that is on file.
+
+        A decode carries its own `asr_ms`; an external source carries whatever its file
+        recorded. The two fixed entries carry nothing -- a reference is something a
+        person decided on, not a decode with a duration.
+        """
+        entry = external.lookup(self._sources, label, self._stem())
+        if entry is not None:
+            return entry.ms
+        index = self._decode_index(label)
+        if index is None:
+            return None
+        value = self._decodes[index].get("asr_ms")
+        return value if isinstance(value, (int, float)) else None
+
+    def _timing_note(self, left: str, right: str) -> str:
+        """`   5.68s -> 1.56s` when either side has a time, otherwise nothing.
+
+        Speed is half of what a comparison against another engine is for, and the
+        recordings table's ASR column only ever shows this recording's *live* decode --
+        which is not necessarily either of the two things on screen.
+        """
+        a, b = self._pane_ms(left), self._pane_ms(right)
+        if a is None and b is None:
+            return ""
+        return f"      {ms_text(a)} -> {ms_text(b)}"
+
     def _render_summary(self) -> None:
         left, right = self._left, self._right
         if left == right:
@@ -2046,7 +2616,9 @@ class _Review:
             return
         pieces = textdiff.word_diff(self._pane_text(left), self._pane_text(right))
         self._dpg.set_value(
-            _DIFF_SUMMARY, f"{left}   ->   {right}      {textdiff.summary(pieces)}")
+            _DIFF_SUMMARY,
+            f"{left}   ->   {right}      {textdiff.summary(pieces)}"
+            f"{self._timing_note(left, right)}")
 
     def _render_pane(self, side: str) -> None:
         """Repaint one half of the split.
@@ -2130,7 +2702,9 @@ class _Review:
         self._populate_table()
 
     def _on_rescan_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        self._reload_keeping_selection()
+        # force: the button exists to re-read the archive, not to ask whether it needs
+        # re-reading -- everything else in this window takes the cheap incremental path.
+        self._reload_keeping_selection(force=True)
 
     def _on_hide_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """The Hide button and Escape. Queued rather than done here for the same reason
@@ -2156,6 +2730,12 @@ class _Review:
             if self._dpg.does_item_exist(tag):
                 self._dpg.set_value(tag, rating_text(self._selected))
         self._status(f"Rating saved: {user_data}")
+
+    def _on_prev_recording(self, sender=None, app_data=None, user_data=None) -> None:
+        self._step_selection(-1)
+
+    def _on_next_recording(self, sender=None, app_data=None, user_data=None) -> None:
+        self._step_selection(1)
 
     def _on_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._select(int(user_data))

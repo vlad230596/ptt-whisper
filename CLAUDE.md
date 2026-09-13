@@ -15,7 +15,13 @@ User-facing documentation is [README.md](README.md); ideas not yet done are in
 over the transcript -- rewriting it, and since 2026-09-08 flagging what looks mis-heard in
 it -- is [LOCAL_LLM.md](LOCAL_LLM.md). Both of those live behind the review window's
 experimental Cleanup tab and nowhere near the dictation path; nothing there edits a
-dictation by itself. This file is the working context: what must not be
+dictation by itself. Everything measured about **a second ASR engine** over this same
+archive -- Sber's GigaAM v3, benchmarked 2026-09-11 -- is [GIGAAM.md](GIGAAM.md). **That
+one is no longer only a bench**: since 2026-09-13 it is a real engine (`gigaam.py`) that
+can run beside Whisper on every dictation, and `settings.json` says which recognisers run
+and whose text is pasted -- see *"Two recognisers at once"* below. It is off by default
+and the default engine set is Whisper alone, so a machine that does nothing dictates
+exactly as it did. This file is the working context: what must not be
 broken, and why each decision is what it is.
 
 **Before running anything that takes the screen or the keyboard — the `integration`
@@ -51,6 +57,8 @@ below under *History*.
 |---|---|---|
 | ASR | faster-whisper (CTranslate2), model in VRAM for as long as `MODEL_POLICY` says | 1.2.1 / ct2 4.8.1 |
 | Model | faster-whisper-large-v3, float16, local copy | 2.88 GB |
+| ASR (second, opt-in) | GigaAM v3 (Sber), ONNX int8, CPU only -- `gigaam.py`, runs beside Whisper | onnxruntime 1.28.0 |
+| Model (second) | `v3_e2e_rnnt` ONNX int8, local copy, no VRAM | 310 MB |
 | CUDA | cuBLAS + cuDNN from pip, no toolkit installed | cu12 ≥12.8 / cudnn ≥9.7 |
 | Audio in | sounddevice (PortAudio, WASAPI first) | 0.5.5 |
 | Audio out | PyAV for mp3 and resampling — no `ffmpeg.exe` anywhere | 18.0.0 |
@@ -73,19 +81,20 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1514 unit + integration tests, pytest  (all green)
+├─ tests\             1648 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
-├─ models\            faster-whisper-large-v3, fetched by `ptt setup`
-├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 2)
+├─ models\            faster-whisper-large-v3 + gigaam-v3, fetched by `ptt setup`
+├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 3)
 ├─ logs\              pushtotalk.log (rotating) + review.log (the review process's own) + update.log + update_state.json
+│  ├─ external\       another engine's transcripts of these recordings, one .jsonl each
 │  ├─ raw_captures\   the exact float32 capture of the last RAW_CAPTURE_KEEP dictations
 │  └─ failed_captures\ the same, for dictations that could not be transcribed -- `ptt recover`
 ├─ assets\            generated .ico files (idle, recording, update-badged)
 ├─ ptt.cmd            CLI wrapper; StartPushToTalk.cmd (background), Dev.cmd (console)
 ├─ .gitattributes     one line: export-subst on pushtotalk/_build_stamp.txt (see version.py)
-├─ settings.json      written by the app: mic + ASR + model lifetime + the two hotkey overrides + the update check (absent until any is set)
+├─ settings.json      written by the app: mic + engine set + ASR + model lifetime + the two hotkey overrides + the update check (absent until any is set)
 └─ pyproject.toml     + uv.lock, .python-version
 ```
 
@@ -165,6 +174,12 @@ about was per *utterance* and included mapping the DLLs; a reload inside a live 
 does not. See the next decision.
 
 ### The model does not have to stay in VRAM (2026-09-07)
+**Everything below is about the Whisper model specifically. Since 2026-09-14 the policy is
+per engine** -- `MODEL_POLICY`/`MODEL_IDLE_MIN` govern this one and `GIGAAM_POLICY`/
+`GIGAAM_IDLE_MIN` the other, read through the same watchdog by
+`settings.effective_engine_lifetime()`; see "One model-lifetime policy per engine" below
+for why a single policy could not be right for both.
+
 The owner's ask, and the reason it is not a micro-optimisation: *"я хочу, чтобы
 приложение всегда было в автозапуске, но на некоторых компьютерах я его специально не
 добавлял, потому что не хочу, чтобы у меня была загруженная модель постоянно"*. The
@@ -698,18 +713,24 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only file outside `config.py` the app writes to — nineteen keys now
+### `settings.json` is the only file outside `config.py` the app writes to — twenty-five keys now
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
 settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
-overriding `MIC`) and now holds nineteen: `mic`, eight ASR keys (`compute_type`,
+overriding `MIC`) and now holds twenty-five: `mic`, **four engine keys** (`asr_engines`,
+`paste_engine`, `gigaam_model_dir`, `gigaam_threads` — which recognisers a dictation is
+fed to, which one's text is pasted, and where the second one's weights live;
+`_ENGINE_KEYS`, added 2026-09-13, see "Two recognisers at once" below), eight ASR keys (`compute_type`,
 `model_dir`, `batch_mode`, `batch_above_sec`, `batch_size`, `hotwords`, `speech_pad_ms`,
 `audio_source`, for the reasons under "float16 is mandatory on this GPU..." above, "The
 review window ... and `HOTWORDS` had to become live first" below, and "audio_source /
 raw_capture_keep" below), one key in a small group of its own (`raw_capture_keep` — not an
-ASR decoding option, see that same decision), **two model-lifetime keys** (`model_policy`,
-`model_idle_min` — when the model is in VRAM at all rather than how it decodes, see "The
-model does not have to stay in VRAM" above), two hotkey keys (`hotkey_rec`,
+ASR decoding option, see that same decision), **four model-lifetime keys — one pair per
+engine** (`model_policy`/`model_idle_min` for Whisper, `gigaam_policy`/`gigaam_idle_min`
+for GigaAM — when a model is in memory at all rather than how it decodes, see "The model
+does not have to stay in VRAM" above and "One model-lifetime policy per engine" below for
+why the second pair defaults to `"always"` where the first defaults to `"cached"`), two
+hotkey keys (`hotkey_rec`,
 `hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision below), three for
 the experimental cleanup layer (`llm_model`, `llm_models_dir`, `llamacpp_dir` — see the
 Cleanup tab decision below; these were part of the count before but were never enumerated
@@ -731,6 +752,8 @@ keeps that from being confusing is that **the source is always reported**: every
 `effective_model_dir`, `effective_batch_mode`, `effective_batch_above_sec`,
 `effective_batch_size`, `effective_hotwords`, `effective_speech_pad_ms`,
 `effective_audio_source`, `effective_raw_capture_keep`, `effective_model_policy`,
+`effective_gigaam_policy`, `effective_gigaam_idle_min` (and
+`effective_engine_lifetime`, which is the pair-per-engine lookup over the last four),
 `effective_model_idle_min`, `effective_hotkey_rec`, `effective_hotkey_review`,
 `effective_llm_model`, `effective_llm_models_dir`, `effective_llamacpp_dir`,
 `effective_update_check`, `effective_update_check_hours`) returns the
@@ -809,7 +832,8 @@ restart/live the way the ASR tab's is.
 
 The chooser window itself is a `dpg.tab_bar()` with three tabs — "Microphone" (the
 device table, level meter, and its buttons/footer, unchanged), "Model" (the ASR section,
-the capture field, and since 2026-09-07 a "Model lifetime" block: a `model_policy` combo
+the capture field, and since 2026-09-07 a "Model lifetime" block -- one policy combo
+and one idle-minutes input *per engine* since 2026-09-14: a `model_policy` combo
 and a `model_idle_min` input, hidden for the two policies that never wait —
 `micui._model_idle_visible`, the same call `_batch_above_visible` makes for
 `batch_above_sec`; saved by the same one Save button through a *third* settings.py call,
@@ -1431,7 +1455,7 @@ pane at it, `-> mine`, `Save as Reference`) for a case that deserves one click.
 вообще внедрить новое понятие референс"*; the honest answer is that the record already
 *is* that -- `correction`, written only by `archive.confirm_correct` /
 `archive.write_correction`, read by `archive.verdict`, shared with `ptt fix`. So this is
-UI affordances over the existing field, not schema 3. The one thing the field genuinely
+UI affordances over the existing field, not a schema bump. The one thing the field genuinely
 cannot answer is *which decode* a reference came from, which is why several rows can be
 marked at once (below) and why that gap is now written down as BACKLOG item 28 rather than
 patched over.
@@ -2989,6 +3013,618 @@ test that was checked to fail without it -- the three-Run sequence that folds ba
 an earlier arm, asserting both that the table is chronological and that the right pane
 and the status name the decode just produced.
 
+### Another engine's transcripts are a pane, not decodes; arrow keys page the table (2026-09-11)
+The owner's ask, after benchmarking Sber's GigaAM v3 over the whole archive: *"я бы сейчас
+хотел вручную в Diff Mode сравнить нашу лучшую транскрипцию, либо Reference, либо
+единственную, которая есть, с результатом этой модельки ... для этого мне надо, чтобы по
+стрелочке на клавиатуре у меня пролистывались диктовки."* Two halves, and they are
+separate mechanisms.
+
+**The foreign transcripts do not go into the archive, and that is the load-bearing
+decision.** Folding them in as decodes would have cost nothing in UI code -- the panes,
+the runs table, the Ref column and the diff would all have worked untouched. It is
+refused because a record's `settings` block is `asr.Engine.effective_options()`, a
+*Whisper* decode's options, of which another engine has none: a decode claiming to be one
+would mislead every reader of the record (`varying_keys`, the Settings column,
+`tools/sweep.py`'s `already_done`), and `VALID_SOURCES` would have to grow a member that
+means "not one of ours". The asymmetry that settles it is that writing into hundreds of
+the owner's records is not undoable, while deleting a file is.
+
+So `external.py`: one `<source>.jsonl` per engine in `cfg.EXTERNAL_DIR`
+(`logs/external/`), one line per recording, `stem` + `text` and an optional decode time.
+What that first engine turned out to be good and bad at is [GIGAAM.md](GIGAAM.md).
+`logs/` for both of RAW_CAPTURE_DIR's reasons -- `archive.list_entries()` globs
+`DATA_DIR` for `ptt_*` and must not meet anything else, and logs/ is gitignored, which is
+where transcripts of the owner's voice belong.
+
+**The time is read from `ms`, `infer_ms` *or* `asr_ms`.** Three spellings of one number,
+so a benchmark file drops in exactly as its own run wrote it and anything exported from
+this project's own records reads too. A conversion step whose only job is renaming a key
+is a step that gets skipped.
+
+**Nothing raises**, the same house rule as every other read-a-preference path here: a
+missing directory, an unreadable file, a malformed line or a line for a recording that is
+not in `dataset/` all mean "this source has nothing for that recording". A file with
+nothing usable in it contributes **no source at all**, rather than a label that resolves
+to an empty pane -- a pane that is blank for no stateable reason is worse than no pane.
+
+**The label is bracketed (`[gigaam-v3]`) because the combo holds three kinds of entry.**
+A decode's label always starts with `#` (which already has its own collision test) and
+the two fixed entries are fixed strings, so brackets are what keep a source named
+`My text (editable)` from being a third thing with the same name.
+
+**`default_panes` changed, and only when there is something new to show.** Left is the
+**reference when one is saved** and the live decode otherwise -- the owner's own "лучшую
+транскрипцию, либо Reference, либо единственную, которая есть" -- and right is the first
+external source that has this recording. With no sidecar on disk, both halves are exactly
+the previous behaviour (live decode against the newest attempt), which has a test of its
+own. The panes reset on every selection, so without this the feature would mean setting
+two combos per recording, i.e. not a feature.
+
+**The summary line carries both decode times** (`5.68s -> 1.56s`, `ms_text`'s em dash
+where there is none). Speed is half of what a comparison against another engine is for,
+and the recordings table's ASR column only ever shows that recording's *live* decode --
+which is not necessarily either of the two things on screen.
+
+**Up/Down page the table, and the guards are the feature.** `_step_selection` refuses
+while a Run is in flight (the reason `_show_newest` refuses: re-selecting pulls the
+settings, the panes and the editable text out from under a decode still writing to them),
+on the Cleanup tab, and while any text box has the keyboard -- `_typing()` asks
+`is_item_focused` of every input including the settings panel's, because Up/Down inside
+one of them is a caret move and nothing else can tell the two apart. "Cannot tell"
+answers False deliberately: a paging key that never works is a worse failure than one
+that occasionally moves a selection, which is one keystroke to put back and writes
+nothing. With nothing selected yet, the first arrow selects the newest recording rather
+than doing nothing.
+
+**Scrolling the row into view is derived arithmetic, not a measurement.** Dear PyGui has
+no "scroll this item into view", so `_scroll_row_into_view` works the row's position out
+of the container: content height is `y_scroll_max + visible height`, rows are uniform, so
+one row is that over the row count plus the header. Good to a pixel or two, which is all
+this needs -- a row already on screen moves the scroll not at all (both branches are
+skipped), and one that is not comes just inside the edge.
+
+**What is not verified, and it is the whole on-screen half.** The tests cover every guard
+and every pane resolution through the fake dpg, which by this file's rule never creates a
+context. Not covered, because it needs a window on the owner's screen: that
+`add_key_press_handler` on `mvKey_Up`/`mvKey_Down` fires once per press rather than per
+frame (and what holding the key down costs, since each step re-reads one record and
+rebuilds the runs table), that `is_item_focused` answers True for a focused multiline
+input in dearpygui 2.3.1, and that the derived row height actually keeps the row on
+screen. A review window from before this change also has to be ended before any of it can
+be seen -- `open_window()` hands over to whatever is already listening on the command
+port, so the running process keeps serving the old code until PushToTalk restarts.
+
+### Two recognisers at once: the engine set, the paste engine, and companions (2026-09-13)
+
+The owner's ask, and the first scenario in it: *"Давай создавать архитектуру под
+мультимодель. То есть у нас сейчас есть Виспер, есть Сберовская. И сразу давай
+закладывать модели-компаньоны ... первый сценарий будет одновременно запуск на cpu
+Сберовского и на gpu Виспру."* The section above -- *"Another engine's transcripts are a
+pane, not decodes"* -- was the read-only half of this, two days earlier: GigaAM's answers
+arrived as a benchmark file and the app knew nothing about them. This is the other half.
+
+**The vocabulary, because three words could each mean all of it** (`engines.py`):
+
+* an **engine** is one recogniser -- a name in `engines.NAMES`, an object with
+  `ready`/`load`/`unload`/`transcribe`/`effective_options`, and a `Spec` saying what it
+  costs;
+* the **engine set** (`asr_engines`) is every engine a dictation is fed to, and they run
+  **concurrently** -- that is the entire point;
+* the **paste engine** (`paste_engine`) is the one whose transcript reaches the caret.
+  Every other engine in the set is a **companion**: its transcript is written into the
+  recording's record and shown in the review window's panes, and it touches nothing else.
+
+**The paste engine is a field of its own, on the owner's explicit call** (*"это
+настраивается, то есть отдельное поле настройки: что уходит в вставку"*) rather than "the
+first engine in the list". Running a second recogniser to look at its answer later is a
+much smaller decision than handing it the caret, and one key meaning both would make the
+small decision carry the big one. The default set is **Whisper alone** -- a fresh clone
+has no GigaAM weights, and a default naming a model that is not installed would turn a
+missing file into a failed dictation.
+
+**The headline claim, measured rather than argued** -- on the machine this session ran
+on, a 24-core desktop with an **RTX 4060 Ti**, which is not the RTX 5080 most of the
+numbers elsewhere in this file were taken on. One `App`, both
+models resident, three archived recordings, three rounds, alternating the set:
+
+| recording | whisper only | + gigaam-v3 | delta |
+|---|---|---|---|
+| 25.8 s | 3.01 s | 3.10 s | **+0.08 s** |
+| 62.5 s | 5.88 s | 6.03 s | **+0.15 s** |
+| 94.1 s | 26.2-35.0 s | 32.3-36.1 s | *see below* |
+
+The companion is free because it finishes first: on that 62.5 s recording Whisper took
+5.7 s on the GPU and GigaAM 1.8 s on the CPU, started at the same moment. The ~0.1 s that
+*is* paid is CPU contention with Whisper's own CPU-side work (VAD, the mp3 round trip),
+not waiting. **The third row is not a measurement of this feature** and must not be quoted
+as one: that recording hits the temperature-fallback degeneration bug (its log shows
+`temperature=1.0` and a run of `≫` segments -- see *Known limitations*), and its
+whisper-only time varied by **9 seconds** across three identical runs. A delta measured
+against a number that moves that much says nothing.
+
+**The threading is the one already here, extended by the smallest thing that works.**
+Whisper stays on the **worker thread** -- every `Engine.transcribe()` in this process is
+serialised there, against every other dictation and against the review window's borrowed
+decodes, so there is exactly one thread making CUDA calls on the resident model. Each
+companion gets a thread of its own (`app._CompanionRun`), started in `_transcribe`
+**before** the Whisper decode, which is what makes them overlap rather than add up. A
+companion never touches the GPU, which is what makes that safe.
+
+`engines.Spec.device` exists to say when that stops being true: two engines on one device
+serialise on it and buy nothing. Nothing refuses that combination -- comparing two GPU
+models is a legitimate thing to want -- but `settings.set_engine_override` warns,
+`ptt doctor` warns, and `ptt engines` prints the device beside each name. It is
+unreachable with the two engines this build ships, one `cuda` and one `cpu`, and the test
+for it repoints the registry rather than pretending otherwise.
+
+**A companion archives itself, and the hand-off is where the race is.** The companion
+usually finishes *before* `archive.store()` has created the record, and whether there will
+be a record at all is not known until the primary decode comes back -- a take that turns
+out silent is archived nowhere. So the worker tells the run which it was once it knows:
+`keep(stem)` or `discard()`. Whichever of the two threads arrives second does the append,
+under the run's own lock, so neither waits for the other. `archive.append_companion` is
+safe from there: it takes the same cross-process record lock `append_decode` does.
+
+**Nothing a companion does can cost a dictation.** A companion that raises records the
+reason as its `error` and is otherwise invisible -- the paste, the primary transcript and
+the record are exactly what they would have been with no companion configured. A companion
+that cannot even be *constructed* (an engine name from a newer build's settings.json) is
+logged and skipped. The single exception is a companion that is also the paste engine,
+where `_transcribe` waits for it and reports its failure like any other decode failure.
+The mirror case matters as much and is new: **a Whisper failure is only this dictation's
+failure when Whisper is the paste engine**, so with a companion in that role a dead CUDA
+context costs the comparison and not the words.
+
+**Schema 3: `companions`, a flat list beside `runs`.** The owner's choice of the three
+offered. Purely additive -- no existing field changed meaning, and no existing reader of
+`runs` had to learn anything -- which is the whole reason it is not `runs` gaining an
+`engine` field. Two arguments decided it:
+
+* **A run's `settings` block *is* `asr.Engine.effective_options()`.** Another engine's
+  options are a different set of keys entirely, so a run claiming to be one would mislead
+  `varying_keys`, the review window's "Settings that differ here" column and
+  `tools/sweep.py`'s `already_done`. Each would have needed an engine filter, and each
+  forgetting one would be a quiet wrong answer rather than a loud one.
+* **The grouping `runs` exists for buys a companion nothing.** It is there so that eight
+  repeats of one preset do not write the same fourteen-key dict eight times -- and GigaAM
+  has *no decoding parameters at all*. A flat list is the honest shape for something with
+  nothing to group by.
+
+This does **not** overturn the decision above it. A transcript *benchmarked* from outside
+stays a file in `logs/external/`, because backfilling hundreds of the owner's records is
+not undoable. A companion is different in kind: this app produced it, for this dictation,
+at the moment the record was created.
+
+**One field beyond the list, and it closes a real inconsistency: `paste_engine` on the
+record.** With `asr_engines: ["whisper", "gigaam-v3"]` and `paste_engine: "gigaam-v3"` the
+decode in `runs` is Whisper's and the text that reached the caret is a companion's.
+Without this field `archive.entry_text` would confidently name the wrong one, and the
+review table, the verdict, the run-on flag and `ptt fix` all read through it. `entry_text`
+now asks three questions in order: what pasted, then the primary decode, then the newest
+companion -- and the third is not a nicety either, it is the only answer on a machine
+whose engine set has no Whisper in it, where `runs` is empty by construction
+(`archive.store_audio` archives the mp3 and the transcript arrives as the companion).
+None means "the primary decode", which is what every record written before this means too.
+
+**Four settings keys in a group of their own** (`settings._ENGINE_KEYS`: `asr_engines`,
+`paste_engine`, `gigaam_model_dir`, `gigaam_threads`), on the same argument every group in
+that file rests on -- a save call and a hint line should answer one question. Not folded
+into `_ASR_KEYS` even though `gigaam_model_dir` rhymes with `model_dir`: every key there is
+an argument to *faster-whisper's* `transcribe()` or to the `WhisperModel` constructor, and
+none of these four is. `asr_engines` is the only **list** in the file, which is why it
+needs an accessor of its own; a list is the honest shape, since order is meaningful (the
+first engine is the one the worker thread runs) and a comma-separated string would have
+invented a parser for something JSON already has.
+
+Two rules are specific to this group:
+
+* **An unknown engine name is dropped, not fatal.** The likeliest way to meet one is a
+  settings.json written by a newer build; losing one engine there is a far better outcome
+  than losing the key and falling back to a config.py default this machine may not want.
+  If dropping leaves nothing, config.py wins -- an empty set would be a dictation decoded
+  by nothing.
+* **The pair has to stay consistent, and that is checked on both sides.** On the read
+  side a `paste_engine` outside the set degrades to the set's first member and says so;
+  on the write side `set_engine_override` refuses the combination outright, and checks
+  whichever half was *not* passed against what is already on file. The file is allowed to
+  be briefly inconsistent -- both keys can be hand-edited one at a time -- but the app must
+  never resolve that silently.
+
+**Restart tiers, and this group adds no new one.** `asr_engines`/`paste_engine` are read
+fresh by `App._engine_plan()` on every key-down and every dictation, so a change reaches
+the next dictation. `gigaam_model_dir`/`gigaam_threads` are read by `gigaam.Engine.load()`,
+so they take effect at the next *load* of that model -- the next dictation under
+`"cached"`/`"per_dictation"`, a restart under `"always"`, where a companion once loaded is
+never dropped. The chooser's hint says exactly that rather than "restart to apply". (Since
+2026-09-14 the policy in question is `gigaam_policy`, that engine's own, and its default is
+`"always"` -- so a restart is the usual answer here rather than the exception.)
+
+**The key-down load covers the whole set**, for the same arithmetic that put Whisper's
+there: a GigaAM load is 1.09-1.11 s against a dictation that is usually longer. Whisper is
+skipped outright when it is not in the set -- a machine configured for
+`asr_engines: ["gigaam-v3"]` must not pull 3 GB into VRAM for a model nothing will ask.
+A companion's load failure is deliberately *quiet* (one log line, no banner), unlike
+Whisper's: Whisper's key-down load owns the transcript and its failure means there will not
+be one, whereas the decode thread meets the same failure a moment later and records it where
+it belongs.
+
+**The idle watchdog had to stop asking Whisper.** `_model_is_idle` read `self._engine.ready`,
+which on a GigaAM-only machine is False forever, so nothing would ever be unloaded;
+`_any_engine_ready()` spans the set, and `_unload_model` drops the companions too --
+a lifetime policy says when a model is in memory *at all*, and ~500 MB of RAM on a machine
+that dictates twice a day is the same complaint the policy was built for, only smaller.
+An unload landing mid-decode on a companion thread is safe rather than lucky: `unload()`
+only drops references, and `gigaam.Engine` passes its sessions and tokenizer *down* into
+the decode rather than reading them off `self`, precisely so a decode already holding its
+own keeps working to the end.
+
+**The review window shows a companion as a pane, through the machinery `external.py`
+already had.** `external.overlay` builds a per-selection view of the file sources plus this
+record's own companions -- and it does not let one shadow the other. The collision is real:
+`logs/external/gigaam-v3.jsonl` is the benchmark of the very engine that now also runs
+beside every dictation, and on a recording covered by both there are two different answers
+from one name, decoded from different bytes by different onnxruntime builds. The live one
+becomes `[gigaam-v3 (live)]` and both are reachable. A companion with no usable text
+contributes no source at all, the same rule a file with no usable line gets: an entry that
+resolves to a blank pane is worse than no entry, because the pane cannot say why it is
+blank.
+
+**One new dependency, and it is `sentencepiece`.** `onnxruntime` and `pyyaml` were already
+in the tree (faster-whisper and ctranslate2 pull them), but all three are now declared
+explicitly: relying on a transitive dependency is how a package disappears in somebody
+else's release. `pushtotalk.engines` itself imports **nothing** at run time beyond the
+standard library -- `settings.py` imports it for `NAMES` and `cli.py` imports `settings`
+for every command including `ptt stop`, so a module-level `import numpy` there would put
+~150 ms of import in front of commands that never decode anything. There is a subprocess
+test for that.
+
+**What was verified for real.** The whole path was driven through the real `App` with a
+real 62.5 s archived recording, a scratch `DATA_DIR`/`SETTINGS_FILE` and `paste.deliver`
+stubbed, in all four configurations: both engines with Whisper pasting (record holds
+Whisper's decode *and* a 524-character GigaAM companion, 1.78 s against Whisper's 5.72 s);
+both with GigaAM pasting (`paste_engine` on the record, `entry_text` returns the
+companion's text and not the decode's); GigaAM alone (`runs` empty, mp3 archived,
+`app._engine.loads == 0` -- no VRAM touched at all); and Whisper alone, which behaves
+exactly as it did before any of this. `ptt engines`, `ptt devices`, `ptt doctor` and
+`setup._step_engines` were each run. **Not verified:** anything on screen. The chooser's
+new "Engines" tab and its install button have tests for their pure helpers only -- this
+suite never creates a Dear PyGui context -- and nothing here was driven through a real
+window, because that needs the owner's machine and their go-ahead.
+
+### The review window reads a page, backfills the rest, and is told when to look again (2026-09-13)
+
+Reported from ordinary use -- the review window takes too long to open -- with a
+hypothesis attached: *"у меня есть предположение, мы просто с диска грузим кучу файлов"*,
+and a prescription, lazy loading plus a push from the app when a new dictation lands.
+The hypothesis was right about *where* the cost is and wrong about which open it ruins,
+which is the interesting part and is why the instrumentation shipped alongside the fix
+rather than instead of it.
+
+**Measured first, on this machine's own 561 recordings.** `archive.list_entries` parses
+all 9.8 MB of records to answer any question at all: **223 ms warm**, and it is called
+by `_reload`, which ran on the **first open and on every single show**. Against that,
+`os.scandir` over the same directory with each entry's mtime is **1.2 ms** -- Windows
+fills `DirEntry.stat()` in from the directory listing, so the mtimes are free -- and
+building the table's 561 rows of nine widgets is 37 ms.
+
+**That is the whole of the per-show cost, and it is a twentieth of the first open.** The
+first version of this section said the rest was the process and its imports, on
+arithmetic assembled from pieces measured separately with no window on screen. The owner
+said plainly that they wait about five seconds for every first open, which did not fit
+-- and they were right and the arithmetic was wrong. What the first real measurement
+found is the section below: 4 of those 4.7 seconds were two loopback connections to a
+port nobody was listening on. Nothing in *this* section is what made a cold open slow.
+Do not quote the lazy load as a fix for it.
+
+**The instrumentation is the part that outlives this change**, and it is one line per
+operation rather than one per phase (`_Stopwatch`), because the question is always which
+phase of the several, and a line that has to be assembled out of six others cannot be
+compared with the same line from last time. Real lines, from the run that settled it:
+
+    review window ready 2696 ms after this process was created -- interpreter + imports
+      2459ms, dpg context 0ms, index 62ms, build 160ms, first frame 14ms
+    review: 569 recordings in D:\...\dataset, 60 read up front -- scan 2ms, order 6ms,
+      60 records 49ms, external 4ms
+    review: the rest of the archive is in -- 509 recordings in 422 ms
+
+`_process_age_ms` is `GetProcessTimes` on our own pid -- the same call `ptt status` uses
+to age a running instance -- because everything before `run()` is otherwise invisible
+from inside the process it happened to, and on the open that has to spawn one it is most
+of the wait. The table's own draw is logged only past `_SLOW_TABLE_MS` (20 ms): it is
+rebuilt on every search keystroke, and a line per keystroke is noise.
+
+**The index is now two-stage, and the split is where F2's own meaning is.** The newest
+`REVIEW_FIRST_PAGE` (60) recordings are read before the window is built -- 17 ms -- and
+everything older is read on a thread and **appended** to the table as it arrives. F2
+exists to reach the dictation that just happened, so the first screenful is both the
+cheapest thing to read and the only part anybody looks at while the window comes up.
+Measured end to end on the real archive: `_first_load` **30 ms against 223 ms**, and the
+remaining 501 records land 196 ms later under a window that is already usable. Setting
+`REVIEW_FIRST_PAGE = 0` restores the old read-everything-first behaviour.
+
+**Appended, not repopulated, and that is load-bearing rather than an optimisation.** The
+stems are ordered before the thread starts -- the timestamp is in the name, so ordering
+costs no file read at all (`archive.stems_newest_first`) -- which means every row the
+backfill delivers is strictly older than everything already drawn. So the rows on screen
+keep their numbers, their tags, the selection and the scroll position while the archive
+fills in underneath them. A rebuild would take all four away, repeatedly, while somebody
+was reading.
+
+**And then the archive is not read again unless something moved.** `archive.scan_stems`
+is one `os.scandir` returning a signature per stem -- every file belonging to it, with
+its size and mtime -- and `_refresh_rows` diffs that against the last one and opens only
+the records that actually changed. A show that finds nothing new costs **5.5 ms against
+206 ms**, and does not redraw a single row. Two details are deliberate:
+
+* **The signature is every file of the stem, not the record's mtime.** `.fixed.txt` and
+  `.rating.txt` are still read as a fallback for migrated recordings, so a signature that
+  watched only the record would leave a `ptt fix` invisible to an open window.
+* **`force` widens what counts as *changed* and nothing else.** The Rescan button re-reads
+  every record -- a signature is a size and an mtime, so a rewrite that changed neither is
+  the one thing it cannot see -- but what has *gone* is always asked of the real previous
+  scan. Computing it from the forced-empty "previous" made the one path that exists to be
+  thorough the only one that could not notice a deletion. Found by re-reading the diff,
+  not by the tests, and there is a test now.
+
+**The push is a fifth command on the existing channel, and it says "look again", not
+"show yourself".** `reviewipc.COMMANDS` gains `"archived"`; `App._notify_review` sends it
+with the stem after the paste, and `review._on_archived` does the same cheap incremental
+refresh a show would. What it actually buys is the window that is *open* on another
+screen while dictating: it lists the dictation seconds after it was spoken instead of at
+the next show. A hidden window would have found it anyway, which is why nothing on either
+side has to trust the message beyond "look again now" -- there is no state that can drift
+if a push is lost.
+
+Three things about it are refusals rather than features:
+
+* **It never spawns a review process.** Nobody asked for a window, and a machine that has
+  not opened one this run must not have one started for it by dictating.
+* **It stays silent until a review process has been seen at all** (`App._review_seen`, set
+  when one answers a show), rather than opening a socket per dictation to rediscover that
+  there is nothing there.
+* **It is on a thread of its own.** `send_command` blocks for up to
+  `REVIEW_UI_TIMEOUT_SEC`, and the caller is the worker thread -- the one the next
+  dictation queues behind and the one `_finish_recording` has to get back to in order to
+  unload the model under `per_dictation`. A wedged review process must cost the dictation
+  nothing at all.
+
+And on the review side, a push that arrives **during a decode** is deferred rather than
+applied (`_rows_stale`, folded in by `_poll_rows` on a later frame): renumbering the rows
+under a Run pulls the selection, the panes and the editable text out from under it, which
+is exactly why a *show* refuses there too.
+
+**What was verified.** The index measurements were taken against the real 561-recording
+archive by driving the real `_Review` directly with no Dear PyGui context, and the whole
+path was then run for real on the owner's machine with their go-ahead: a cold `ptt start`
+with no review process anywhere, an F2, and both logs captured. That run is what produced
+the lines above, and what disproved this section's own first explanation. Still not
+verified on screen: that the backfill's rows land correctly in a table somebody is
+looking at (the log says 509 arrived in 422 ms; nobody watched them arrive).
+
+### One model-lifetime policy per engine, and why GigaAM's default is "always" (2026-09-14)
+
+Reported from ordinary use: F1 had started opening **Help** while dictating -- *"наверное,
+в двух случаях из трёх"* -- and the dictation itself still worked. The decision above --
+*"The model loads on key-down, not on key-up"* -- is what made it reachable, and the
+decision above that -- *"Two recognisers at once"* -- is what made it happen.
+
+**The mechanism, measured before anything was built.** The hook callback is Python, so
+Windows cannot deliver a key event to it until it gets the GIL; a thread holding the GIL
+past `LowLevelHooksTimeout` (300 ms, unset on this machine i.e. the default) makes the
+system give up and hand the keystroke to the focused window. A probe thread measuring the
+largest gap between its own iterations, against each thing `_start_recording` sets going:
+
+| | wall | worst GIL gap |
+|---|---|---|
+| `gigaam.Engine.load()` on a thread | 1.21 s | **905 ms** (+ a 138 ms block) |
+| `asr.Engine.load()` (CTranslate2) on a thread | 2.91 s | 54 ms |
+| `gigaam.Engine.transcribe()` on a thread | 0.09 s | 0.3 ms |
+| `recorder.start()` / `media.pause()` | 0.02 s | 0.2 / 1.5 ms |
+
+**All of it is one session, the encoder, inside pybind**, and there is no knob: 834 ms at
+`ORT_ENABLE_ALL`, 1164 ms at `ORT_DISABLE_ALL`, 637 ms reloading a graph already optimised
+and written out with `optimized_model_filepath`. The decoder and joint sessions are 3-5 ms
+each. CTranslate2 releases the GIL properly, which is the whole reason `MODEL_POLICY` can
+afford to be lazy by default and this one cannot -- and it is why the first suspicion,
+eight onnxruntime threads competing for CPU (BACKLOG item 31b's own guess), was wrong: the
+*decode* is invisible to the hook and `gigaam_threads` is beside the point.
+
+**Why Help and not a dead hotkey, which is the part that identifies the bug.** The load
+starts at key-*down*, after the hook has already swallowed that press. What lands inside
+the freeze is the **auto-repeat**, which the hook otherwise swallows (`if repeat: return
+1`). `KeyboardDelay=1` is ~500 ms to the first repeat and `KeyboardSpeed=31` is ~32 ms
+apart, both read from the registry here, so the 0.15-1.2 s freeze catches the first repeat
+and about twenty more -- each reaching the focused window as a plain `WM_KEYDOWN` for
+VK_F1. That also explains why the dictation still worked: the freeze is over long before
+key-up.
+
+**Why it was most dictations rather than one a session, and this is a second bug.**
+`_touch_model()` was only ever called by Whisper's load and decode. On a machine where
+Whisper cannot run -- the owner's, after a sleep destroyed its CUDA context -- the single
+idle clock stood still at process start, every 30 s watchdog tick read "idle for hours",
+and GigaAM was dropped seconds after each dictation and reloaded on the next one. The log
+for 00:28-01:01 shows 6 loads across 11 dictations, which is the reported "two out of
+three".
+
+**What shipped: `MODEL_POLICY` stopped meaning "the process" and started meaning "one
+model".** `gigaam_policy`/`gigaam_idle_min` are a second pair in `settings._MODEL_KEYS`,
+taking the same three values and read by the same watchdog, and
+`settings.effective_engine_lifetime(name)` is the one place that maps an engine onto its
+pair -- so `app.py`, `ptt doctor` and `ptt devices` cannot describe the same machine
+differently. There is a test that every member of `engines.NAMES` is in that table, so a
+third engine fails the suite and asks for a decision instead of silently inheriting
+Whisper's policy, the same guard shape `_MSVC_RUNTIME` already has.
+
+**The default is `"always"`, and unlike every other default in this file that is a
+correctness call rather than a preference.** It pays the second once, at startup. The
+ordering there is load-bearing rather than incidental: the preload is started *before*
+`listener.install()`, and the main thread needs the GIL to reach that line at all, so the
+freeze delays the install by its own duration -- during which there is no hook to time out
+and F1 belonging to the focused window is the correct answer for an app that is not
+listening yet. Started after the install, the same second would sit behind a live hook,
+which is exactly the failure being fixed. `"cached"`/`"per_dictation"` still work and are
+still right for a machine that wants the ~500 MB back; what they cost is a burst of leaked
+auto-repeats on the first dictation after each unload. The real fix -- a hook that does not
+need the GIL at all -- is BACKLOG item 32, with the two options that would work and the two
+that would not.
+
+**Not a group of its own.** They are `_MODEL_KEYS`, not `_ENGINE_KEYS`, even though
+`gigaam_policy` rhymes with `gigaam_model_dir`: the question is this group's ("when is a
+model in memory"), not that one's ("which recognisers run and where their weights live").
+They stay on the chooser's Model tab for the same reason -- a second
+`settings.set_model_override()` caller on the Engines tab would split one group across two
+Save buttons. What the block's heading has to carry instead is which numbers belong to
+which model, since the two answers are now genuinely different.
+
+**Three things fell out of making the decision per engine, and all three were latent
+bugs.**
+
+* **Dropping a companion cleared `_model_ready`.** That event is Whisper's own "there is a
+  model to decode with", which `_ensure_model` waits on; clearing it because GigaAM went
+  was a lie about 3.1 GB still sitting in VRAM. `_unload_engines` clears it only when
+  Whisper is what went.
+* **The queued unload only re-read the policy, not the whole question.** So an unload
+  queued a moment before a key-down ran *between* key-down and key-up -- the worker is idle
+  there, the recorder is not -- and dropped a model that key-up immediately reloaded.
+  `_unload_model` now re-runs the idle arithmetic and refuses while `_recording`/`_busy`,
+  which is the half the clock cannot see (a key-down that finds Whisper already loaded
+  never touches its clock).
+* **`model_policy = "always"` preloaded Whisper even when Whisper was not in the engine
+  set.** A GigaAM-only machine pulled 3.1 GB into VRAM at startup for a model nothing would
+  ask -- the rule `_begin_model_load` already followed at key-down, now followed at startup
+  too.
+
+**What was verified, and what was not.** All the numbers above were taken headlessly on
+this machine against the real models, and the whole per-engine mechanism is covered by
+tests through the fake engines (`uv run pytest -m "not integration"` green, 1625 tests).
+`ptt engines` and `doctor.check_model` were run for real against the owner's own
+settings.json and report GigaAM as `'always'`. **Not verified: the thing the owner will
+actually see.** Proving the auto-repeat no longer leaks needs a running instance, a held
+F1 and a window with a Help handler, and this session cannot inject input (`SendInput`
+answers GLE 5 in the tool sandbox) -- and the currently running instance predates all of
+this *and* has a dead CUDA context, so it has to be restarted before any of it is in
+force. Nothing on the chooser's Model tab has been on screen either, which is the standing
+gap for every Dear PyGui change here.
+
+### "Is a review window running?" is a kernel object, because a closed port takes two seconds to say no (2026-09-14)
+
+The section above measured everything it could reach without putting a window on screen
+and concluded the first open was dominated by process startup. The owner did not accept
+it -- *"я уверен, что ждал секунд пять... для полного экспириенса тебя надо закрыть
+полностью и запустить заново"* -- and they were right. Run for real, from a cold start
+with no review process anywhere, the click-to-window path is **4.72 s**, and it decomposes
+nothing like the arithmetic said:
+
+| | |
+|---|---|
+| F2, arming the paste | 24 ms |
+| **`App._reach_review`'s probe to REVIEW_UI_PORT** | **2.006 s** |
+| spawning the process | 5 ms |
+| **the spawned process's own probe to the same port** | **~2.0 s** |
+| interpreter + imports | ~0.46 s |
+| index (the section above) | 62 ms |
+| build | 160 ms |
+| first frame | **14 ms** |
+
+**The font atlas theory was wrong too** -- Segoe UI's 0.96 MB and 561 rows cost 160 ms of
+`build` and a 14 ms first frame. Nothing in the window is slow.
+
+**What is slow is being told "nobody is listening".** On this machine a TCP connect to a
+closed loopback port is **not refused for ~2.01 s**. Measured across four ports (9, 44444,
+51974, 51999) and two timeouts: with `timeout=5` and `timeout=10` the answer is
+`ConnectionRefusedError` at 2.01-2.03 s every time, so it is a *delayed* refusal rather
+than a drop, and the delay is a property of the machine (almost certainly a security
+product on the Windows Filtering Platform), not of any timeout this project sets. A
+**live** listener accepts in 0-4 ms, which is why every open after the first felt fine
+and only the first felt broken.
+
+That answer was being asked for twice per cold open, because two different processes ask
+it: `app.py` before deciding to spawn, and the spawned process itself in
+`_hand_over_to_running_window` before deciding to build. **Both were designed around
+"a refused connection is exactly how this learns there is no review process yet"** -- a
+sentence that appears in this file twice and in `reviewipc.py`'s docstring, and that is
+true everywhere except here.
+
+**So presence is asked of a named mutex instead** (`winapi.claim_mutex` /
+`mutex_exists`, `cfg.REVIEW_MUTEX_NAME`), which is **1.5 us** against 2,010,000 us. Not
+a new idea in this project: `app.claim_single_instance` has always done exactly this for
+the app itself. The IPC is untouched -- the mutex only gates *whether to open a socket at
+all*, and once it says yes the connection is to a live listener and therefore instant.
+
+Why a mutex rather than the window, which `FindWindowW` finds in 2.3 us and which
+`review._find_own_window` already looks up:
+
+* **It exists from the first line of the process**, where the window does not exist until
+  `_build()` -- about 2.5 s later. A presence test that only works once the window is up
+  is blind during precisely the stretch somebody is waiting through, which is the stretch
+  this is about. So `open_window()` claims it *before* building anything.
+* **No collision with a stale process of another build.** This file already records that
+  trap: `FindWindowW` by title returned a review window belonging to an older build, which
+  is why `_find_own_window` had to match on pid as well.
+* **It survives the window being hidden**, which is that window's normal state.
+* **Its lifetime is the OS's.** Windows destroys a named object when the last handle
+  closes, so a process that is killed or crashes stops announcing itself with no cleanup
+  code and nothing stale left behind -- unlike a pid file. Confirmed on the real thing:
+  killing a review process released it immediately.
+
+**`mutex_exists` closes the handle it opens, and that is load-bearing rather than
+tidiness.** A prober that kept one would keep the object alive after its owner exited, so
+it would answer True forever and no review window could ever be started again. There is a
+test that spawns a real child, has it claim a name, and asserts the name is gone once the
+child is -- the one shape of test that can catch this.
+
+**A short connect timeout is the second line, not the first** (`REVIEW_CONNECT_TIMEOUT_SEC`,
+0.5 s, split from the operation timeouts in `reviewipc._connect`). The mutex leaves exactly
+one gap: a process that has claimed it but not yet bound its port, i.e. the ~2.5 s of its
+own startup. Without the split, a connect landing in that gap pays the full ~2 s again --
+and `try_transcribe` would pay it against `REVIEW_IPC_TIMEOUT_SEC`'s 120 s budget, which
+only *looks* like a two-minute hang and is really the same 2 s (the refusal arrives
+regardless of the timeout). Connecting and answering are two different questions: a
+loopback accept is 0-4 ms whoever is listening, while the answer may legitimately take a
+decode.
+
+**A mutex that exists with nothing answering the port now means "hand over" on both
+sides**, where it used to mean "build a second window" on one of them. That is strictly
+more correct: the state is a process still starting up, and a second window is not the fix
+for it. On `app.py`'s side this also replaced the `self._review_proc.poll()` test, which
+had a real blind spot -- `_review_proc` is None for a `ptt review` started from a console,
+and the mutex is claimed by the process itself regardless of who started it. The same
+blind spot is why `_notify_review`'s `_review_seen` bookkeeping is gone: with presence
+costing 1.5 us there is nothing left to remember.
+
+**One thing went wrong while building this, and it is worth keeping.** Reordering
+`_reach_review` to ask the mutex first made two tests -- which mocked only `send_command`
+-- fall through to the real `_spawn_review()`, and a **real review window opened on the
+owner's screen mid-test-run**. Exactly what this file's "ask before taking the screen"
+rule exists to prevent, and silent, because a spawn that succeeds looks like a test that
+passed. `tests/test_app.py` now has an autouse fixture that fails any test which tries to
+launch a process whose command line mentions `pushtotalk` or `pythonw`; it deliberately
+lets everything else through, because `version.describe()` shells out to git on nearly
+every test in that file and a guard nobody can live with is a guard that gets deleted.
+
+**And making it fast is what exposed the next thing: the first window of a run selected
+nothing.** Reported straight after -- *"открылось пустое окно ... я ожидал увидеть мою
+последнюю диктовку выбранной ... а сейчас как будто бы никакая не выбрана"*. Not caused
+by any of this: `_build` had never selected a row, and its own comment said so ("the
+build never selects a row, only a show command does"). The assumption underneath was
+wrong -- a **spawned** review process never receives a show, because `_reach_review`
+sends the command first and spawns only when nothing answers, so the payload goes to a
+process that is not listening yet (the same gap BACKLOG item 27 records for the armed
+target). So the very first review window of every run came up with no row lit and both
+comparison panes empty, and it had done since the window was built this way; it was
+simply invisible behind the seconds it used to take to appear. `_select_newest()` is now
+called by `_build` as well as by every show -- one method rather than the same two lines
+twice, because the two paths have to agree.
+
+**What is verified and what is not.** The delayed refusal, the 1.5 us mutex, the 2.3 us
+window lookup and the whole 4.72 s decomposition are measured on this machine. The mutex
+itself was exercised end to end -- claimed, seen by another process, and seen to vanish
+when its holder was killed. **The fixed path has not been timed on screen**: that needs
+the review process from before this change ended and another F2, on the owner's machine
+and with their go-ahead. The arithmetic says 4.72 s -> ~0.7 s, and arithmetic assembled
+from pieces is exactly what this section exists to warn about.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the
@@ -2997,10 +3633,23 @@ generated at all. `HALLUCINATIONS` stays as defence in depth.
 
 ## Two things that will bite
 
-**The hook callback must stay fast.** Windows silently removes a low-level keyboard hook
-whose callback exceeds `LowLevelHooksTimeout` (300 ms default), and the hotkey then just
-stops working with no error anywhere. `hotkeys.py` classifies and queues; everything slow
-happens on the worker thread. Keep it that way.
+**The hook callback must stay fast — and "fast" includes *being able to start*.** Windows
+silently removes a low-level keyboard hook whose callback exceeds `LowLevelHooksTimeout`
+(300 ms default), and the hotkey then just stops working with no error anywhere.
+`hotkeys.py` classifies and queues; everything slow happens on the worker thread. Keep it
+that way.
+
+**The second half of that rule was learned the hard way on 2026-09-14 and is not about
+this file at all: the callback is Python, so it cannot run until it gets the GIL.** Any
+thread in this process that holds the GIL past 300 ms silences the hook just as
+effectively as a slow callback would, and moving work off the hook's thread does not help
+one bit -- `gigaam.Engine.load()` is on a thread of its own and still froze the hook for
+905 ms, which put about twenty F1 auto-repeats into whatever was being dictated into. So
+before putting any C extension's call on *any* thread while the hook is live, measure what
+it does to the GIL, not just what it does to the CPU: the probe is a loop measuring the
+largest gap between its own iterations, and CTranslate2 passing it (54 ms over a 2.9 s
+load) is not evidence that the next library will. See "One model-lifetime policy per
+engine" above and BACKLOG item 32.
 
 That thread now runs **two** things per recording, not one: the hook callback itself and
 the OSD's 100 ms live tick, which calls `App._rec_frame` (measured at 1.6 us -- see the
@@ -3015,8 +3664,8 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest -m "not integration"   # the default: 1474 tests, ~19 s, nothing on screen
-uv run pytest                        # 1514 tests, ~43 s -- ASK FIRST, see below
+uv run pytest -m "not integration"   # the default: 1608 tests, ~37 s, nothing on screen
+uv run pytest                        # 1648 tests, ~50 s -- ASK FIRST, see below
 uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```

@@ -259,6 +259,86 @@ def _make_pair(data_dir, stem: str, text: str = "hello world",
         (data_dir / f"{stem}.fixed.txt").write_text(fixed + "\n", encoding="utf-8")
 
 
+# ------------------------------------------------------------------ the cheap scan
+# `scan_stems` is what the review window asks instead of `list_entries` when the question
+# is only "has anything changed" -- one os.scandir and no file reads, against 223 ms of
+# JSON parsing for 557 recordings. It has to agree with `list_entries` about which stems
+# are recordings, or the window would show a different archive depending on which of the
+# two last answered.
+def test_scan_stems_on_an_empty_directory(tmp_path) -> None:
+    assert archive.scan_stems(tmp_path) == {}
+
+
+def test_scan_stems_on_a_directory_that_is_not_there(tmp_path) -> None:
+    assert archive.scan_stems(tmp_path / "nope") == {}
+
+
+def test_scan_stems_agrees_with_list_entries_about_what_is_a_recording(tmp_path) -> None:
+    _make_pair(tmp_path, "ptt_20260819_120000_1", text="hi", raw="subtitles by amara")
+    _make_pair(tmp_path, "ptt_20260819_130000_2")
+    # An mp3 with nothing holding a transcript is not an entry -- but it *is* a stem
+    # `scan_stems` reports, because it cannot tell without opening the record. The review
+    # window drops it when the read comes back None, which is the same thing
+    # `list_entries` does.
+    (tmp_path / "ptt_20260819_140000_3.mp3").write_bytes(b"x")
+    (tmp_path / "notes.txt").write_text("not ours", encoding="utf-8")
+
+    scanned = archive.scan_stems(tmp_path)
+
+    assert set(scanned) == {"ptt_20260819_120000_1", "ptt_20260819_130000_2",
+                            "ptt_20260819_140000_3"}
+    assert {e.stem for e in archive.list_entries(tmp_path)} <= set(scanned)
+
+
+def test_scan_stems_ignores_a_stem_with_no_mp3(tmp_path) -> None:
+    """A `.raw.wav` left in the wrong directory, or a record whose audio was deleted:
+    neither is a recording, and `entry_for` says so too."""
+    (tmp_path / "ptt_20260819_120000_1.json").write_text("{}", encoding="utf-8")
+    assert archive.scan_stems(tmp_path) == {}
+
+
+def test_scan_stems_groups_a_multi_dot_sidecar_under_its_own_stem(tmp_path) -> None:
+    """`Path.stem` of `ptt_x.raw.txt` is `ptt_x.raw`, which would make the sidecar look
+    like a recording of its own -- and make a `ptt fix` invisible to an open window."""
+    _make_pair(tmp_path, "ptt_20260819_120000_1", raw="dropped", fixed="corrected")
+    scanned = archive.scan_stems(tmp_path)
+    assert set(scanned) == {"ptt_20260819_120000_1"}
+    assert {part[0] for part in scanned["ptt_20260819_120000_1"]} == {
+        "mp3", "txt", "raw.txt", "fixed.txt"}
+
+
+def test_scan_stems_notices_a_record_being_rewritten(tmp_path) -> None:
+    stem = "ptt_20260819_120000_1"
+    _make_pair(tmp_path, stem, text="hi")
+    before = archive.scan_stems(tmp_path)
+    (tmp_path / f"{stem}.json").write_text('{"schema": 3}', encoding="utf-8")
+    after = archive.scan_stems(tmp_path)
+    assert before[stem] != after[stem]
+
+
+def test_scan_stems_notices_a_sidecar_appearing(tmp_path) -> None:
+    stem = "ptt_20260819_120000_1"
+    _make_pair(tmp_path, stem, text="hi")
+    before = archive.scan_stems(tmp_path)
+    archive.write_rating(archive.entry_for(tmp_path, stem), "ideal")
+    assert archive.scan_stems(tmp_path)[stem] != before[stem]
+
+
+def test_scan_stems_is_unchanged_when_nothing_is_touched(tmp_path) -> None:
+    """The whole point: the cheap path has to be able to say "no" as well as "yes"."""
+    _make_pair(tmp_path, "ptt_20260819_120000_1")
+    _make_pair(tmp_path, "ptt_20260819_130000_2")
+    assert archive.scan_stems(tmp_path) == archive.scan_stems(tmp_path)
+
+
+def test_stems_newest_first_matches_list_entries_order(tmp_path) -> None:
+    for stem in ("ptt_20260819_120000_1", "ptt_20260819_180000_1",
+                 "ptt_20260819_090000_1", "ptt_not_the_expected_shape"):
+        _make_pair(tmp_path, stem)
+    ordered = archive.stems_newest_first(archive.scan_stems(tmp_path))
+    assert ordered == [e.stem for e in archive.list_entries(tmp_path)]
+
+
 def test_list_entries_on_an_empty_directory(tmp_path) -> None:
     assert archive.list_entries(tmp_path) == []
 
@@ -542,7 +622,7 @@ def test_append_decode_creates_the_record_with_every_field(tmp_path) -> None:
         duration_s=589.0,
     )
     record = archive.read_record(tmp_path, "ptt_20260824_120803_6")
-    assert record["schema"] == archive.SCHEMA == 2
+    assert record["schema"] == archive.SCHEMA == 3
     # The settings live on the run, once, no matter how many attempts share them.
     assert [r["settings"] for r in record["runs"]] == [settings]
     assert "settings" not in record["runs"][0]["attempts"][0]
@@ -1041,7 +1121,7 @@ def test_upgrade_folds_a_schema_1_record_without_losing_a_decode() -> None:
         ],
     }
     new = archive.upgrade(dict(old))
-    assert new["schema"] == 2
+    assert new["schema"] == 3
     assert "decodes" not in new
     assert [r["preset"] for r in new["runs"]] == [None, "baseline"]
     assert [len(r["attempts"]) for r in new["runs"]] == [1, 2]
@@ -1058,13 +1138,13 @@ def test_read_record_upgrades_a_schema_1_file_on_disk(tmp_path) -> None:
              "text": "archived", "raw_text": None, "asr_ms": None, "settings": None}]},
     ), encoding="utf-8")
     record = archive.read_record(tmp_path, "ptt_a")
-    assert record["schema"] == 2
+    assert record["schema"] == 3
     assert archive.iter_decodes(record)[0]["text"] == "archived"
     # Reading is not writing: the file itself is untouched until something appends.
     assert json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))["schema"] == 1
 
 
-def test_appending_to_a_schema_1_record_rewrites_it_in_schema_2(tmp_path) -> None:
+def test_appending_to_a_schema_1_record_rewrites_it_in_the_current_schema(tmp_path) -> None:
     (tmp_path / "ptt_a.json").write_text(json.dumps({
         "schema": 1, "stem": "ptt_a", "decodes": [
             {"at": "1", "source": "live", "preset": None, "repeat": 0,
@@ -1073,7 +1153,7 @@ def test_appending_to_a_schema_1_record_rewrites_it_in_schema_2(tmp_path) -> Non
     archive.append_decode(tmp_path, "ptt_a",
                           archive.make_decode("a re-run", source="review"))
     on_disk = json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))
-    assert on_disk["schema"] == 2 and "decodes" not in on_disk
+    assert on_disk["schema"] == 3 and "decodes" not in on_disk
     assert [d["text"] for d in archive.iter_decodes(on_disk)] == ["archived", "a re-run"]
 
 
@@ -1105,3 +1185,133 @@ def test_upgrade_keeps_runs_when_an_old_writer_added_a_flat_decode_beside_them(t
     (tmp_path / "ptt_a.json").write_text(json.dumps(on_disk), encoding="utf-8")
     texts = [d["text"] for d in archive.iter_decodes(archive.read_record(tmp_path, "ptt_a"))]
     assert texts == ["grouped", "from the old writer"]
+
+
+# ------------------------------------------------------------------ schema 3: companions
+# What a *second* recogniser made of the same recording (see archive.SCHEMA for why this
+# is a flat list beside `runs` rather than a kind of run).
+
+def test_a_companion_carries_the_engine_that_produced_it() -> None:
+    companion = archive.make_companion("gigaam-v3", "hello", asr_ms=12.0,
+                                       settings={"engine": "gigaam-v3"})
+    assert companion["engine"] == "gigaam-v3"
+    assert companion["text"] == "hello"
+    assert companion["error"] is None
+    assert companion["at"]
+
+
+def test_a_companion_without_an_engine_name_is_a_programming_error() -> None:
+    with pytest.raises(ValueError, match="name of the engine"):
+        archive.make_companion("  ", "hello")
+
+
+def test_a_companion_drops_raw_text_that_matches_the_filtered_one() -> None:
+    """Its presence is the signal, exactly as in `make_decode`: `raw_text` only means
+    anything when the hallucination filter actually changed something."""
+    assert archive.make_companion("e", "same", raw_text="same")["raw_text"] is None
+    assert archive.make_companion("e", "a", raw_text="a b")["raw_text"] == "a b"
+
+
+def test_a_failed_companion_is_recorded_rather_than_omitted() -> None:
+    """A record with no companion is indistinguishable from one where the engine was
+    never enabled; a record with an empty one and a reason is not."""
+    companion = archive.make_companion("gigaam-v3", "", error="OSError: no model")
+    assert companion["error"] == "OSError: no model" and companion["text"] == ""
+
+
+def test_appending_a_companion_creates_the_record_and_keeps_the_decodes(tmp_path) -> None:
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("whisper said this"))
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "gigaam said this"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert [d["text"] for d in archive.iter_decodes(record)] == ["whisper said this"]
+    assert [c["text"] for c in archive.iter_companions(record)] == ["gigaam said this"]
+
+
+def test_a_companion_that_lands_before_the_decode_is_not_lost(tmp_path) -> None:
+    """The normal order, in fact: the companion finishes about 1.5 s before Whisper, so
+    it can reach the record before `store()` has created it."""
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "first"))
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("second"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert archive.iter_companions(record)[0]["text"] == "first"
+    assert archive.iter_decodes(record)[0]["text"] == "second"
+
+
+def test_latest_companions_keeps_one_entry_per_engine(tmp_path) -> None:
+    for text in ("old", "new"):
+        archive.append_companion(tmp_path, "ptt_a",
+                                 archive.make_companion("gigaam-v3", text))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert archive.latest_companions(record)["gigaam-v3"]["text"] == "new"
+
+
+def test_a_record_from_an_older_build_reads_as_having_no_companions(tmp_path) -> None:
+    (tmp_path / "ptt_a.json").write_text(json.dumps(
+        {"schema": 2, "stem": "ptt_a", "runs": []}), encoding="utf-8")
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["schema"] == archive.SCHEMA and record["companions"] == []
+
+
+def test_a_malformed_companion_element_costs_that_one_entry_only(tmp_path) -> None:
+    (tmp_path / "ptt_a.json").write_text(json.dumps(
+        {"schema": 3, "stem": "ptt_a", "runs": [],
+         "companions": ["not a dict", {"engine": "e", "text": "kept"}]}),
+        encoding="utf-8")
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert [c["text"] for c in archive.iter_companions(record)] == ["kept"]
+
+
+def test_entry_text_prefers_the_engine_that_actually_pasted(tmp_path) -> None:
+    """The inconsistency this closes: with `asr_engines: [whisper, gigaam-v3]` and
+    `paste_engine: gigaam-v3`, the decode in `runs` is Whisper's and the text that
+    reached the caret is a companion's. Without `paste_engine` on the record, every
+    reader -- the review table, the verdict, `ptt fix` -- would name the wrong one."""
+    (tmp_path / "ptt_a.mp3").write_bytes(b"")
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("whisper text"),
+                          paste_engine="gigaam-v3")
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "gigaam text"))
+    entry = archive.entry_for(tmp_path, "ptt_a")
+    assert archive.entry_text(entry) == "gigaam text"
+
+
+def test_entry_text_still_reads_the_primary_decode_when_whisper_pasted(tmp_path) -> None:
+    (tmp_path / "ptt_a.mp3").write_bytes(b"")
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("whisper text"),
+                          paste_engine="whisper")
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "gigaam text"))
+    entry = archive.entry_for(tmp_path, "ptt_a")
+    assert archive.entry_text(entry) == "whisper text"
+
+
+def test_entry_text_falls_back_to_a_companion_when_there_is_no_decode(tmp_path) -> None:
+    """A machine whose engine set has no Whisper in it archives every recording with an
+    empty `runs` -- `runs` is Whisper's by construction. Without this the review table,
+    the verdict and the run-on flag would all read those recordings as transcribing to
+    nothing."""
+    (tmp_path / "ptt_a.mp3").write_bytes(b"")
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "only answer"))
+    entry = archive.entry_for(tmp_path, "ptt_a")
+    assert archive.entry_text(entry) == "only answer"
+
+
+def test_store_audio_writes_the_mp3_and_a_record_with_no_decode(tmp_path) -> None:
+    samples = np.zeros(16000, dtype=np.float32)
+    archive.store_audio(tmp_path, "ptt_a", samples, 16000, duration_s=1.0,
+                        paste_engine="gigaam-v3")
+    assert (tmp_path / "ptt_a.mp3").is_file()
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["duration_s"] == 1.0
+    assert record["paste_engine"] == "gigaam-v3"
+    assert archive.iter_decodes(record) == []
+
+
+def test_a_later_sweep_does_not_erase_what_the_live_dictation_recorded(tmp_path) -> None:
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("live"),
+                          paste_engine="gigaam-v3")
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("swept", source="sweep"))
+    assert archive.read_record(tmp_path, "ptt_a")["paste_engine"] == "gigaam-v3"
