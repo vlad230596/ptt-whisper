@@ -784,6 +784,83 @@ def test_build_creates_exactly_four_tabs_in_order(chooser, monkeypatch) -> None:
     assert dpg.tabs == ["Microphone", "Engines", "Model", "Hotkeys"]
 
 
+def test_engine_widgets_live_under_the_engines_tab(chooser, monkeypatch) -> None:
+    """Including the GigaAM-only fields, which are inside that engine's card now rather
+    than in a row of their own below the list."""
+    dpg = _run_build(chooser, monkeypatch)
+    for tag in (micui._ENG_SUMMARY, micui._ENG_SUMMARY_DETAIL, micui._ENG_COLLISION,
+                micui._ENG_GIGAAM_ROW, micui._ENG_GIGAAM_DIR, micui._ENG_GIGAAM_THREADS,
+                micui._ENG_INSTALL, micui._ENG_INSTALL_STATUS, micui._ENG_SOURCES,
+                micui._ENG_HINT):
+        assert dpg.tag_tab[tag] == "Engines"
+    for name in engines.NAMES:
+        for tag_of in (micui._engine_run_tag, micui._engine_paste_tag,
+                       micui._engine_stripe_tag, micui._engine_title_tag,
+                       micui._engine_cost_tag, micui._engine_blurb_tag):
+            assert dpg.tag_tab[tag_of(name)] == "Engines"
+
+
+def test_the_summary_is_on_screen_before_any_switch_is_touched(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    """The whole point of the block: the tab answers "what happens on every dictation"
+    at build time, not after the first click. The default set is whisper alone (see
+    config.py's ASR_ENGINES), so that is the sentence."""
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.values[micui._ENG_SUMMARY] == "Every dictation is decoded by whisper."
+    assert "reaches the caret" in dpg.values[micui._ENG_SUMMARY_DETAIL]
+
+
+def test_the_summary_names_both_engines_when_both_are_configured(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_engine_override(
+        asr_engines=[engines.WHISPER, engines.GIGAAM], paste_engine=engines.WHISPER)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.values[micui._ENG_SUMMARY] == (
+        "Every dictation is decoded by whisper and gigaam-v3 at the same time.")
+    assert "press F2" in dpg.values[micui._ENG_SUMMARY_DETAIL]
+
+
+def test_the_gigaam_fields_start_hidden_when_that_engine_is_not_in_the_set(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    """The shipped default is whisper alone, so a fresh machine does not open on a model
+    directory and a download button for an engine it is not running."""
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ENG_GIGAAM_ROW] == {"show": False}
+
+
+def test_the_gigaam_fields_start_visible_when_it_is_in_the_set(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_engine_override(
+        asr_engines=[engines.WHISPER, engines.GIGAAM], paste_engine=engines.WHISPER)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ENG_GIGAAM_ROW] == {"show": True}
+
+
+def test_the_collision_warning_starts_hidden_on_the_shipped_pair(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_engine_override(
+        asr_engines=[engines.WHISPER, engines.GIGAAM], paste_engine=engines.WHISPER)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.item_config[micui._ENG_COLLISION] == {"show": False}
+
+
+def test_the_paste_mark_starts_on_the_configured_paste_engine(
+    chooser, settings_file, monkeypatch,
+) -> None:
+    settings.set_engine_override(
+        asr_engines=[engines.WHISPER, engines.GIGAAM], paste_engine=engines.GIGAAM)
+    dpg = _run_build(chooser, monkeypatch)
+    assert dpg.values[micui._engine_paste_tag(engines.GIGAAM)] is True
+    assert dpg.values[micui._engine_paste_tag(engines.WHISPER)] is False
+    # ... and an engine that is not running cannot be marked.
+    assert dpg.item_config[micui._engine_paste_tag(engines.WHISPER)]["enabled"] is True
+
+
 def test_hotkey_widgets_live_under_the_hotkeys_tab(chooser, monkeypatch) -> None:
     dpg = _run_build(chooser, monkeypatch)
     for tag in (micui._HK_REC, micui._HK_REVIEW, micui._HK_SOURCES, micui._HK_HINT):
@@ -901,3 +978,320 @@ def test_each_engine_gets_its_own_checkbox_tag() -> None:
     tags = {micui._engine_run_tag(name) for name in engines.NAMES}
     assert len(tags) == len(engines.NAMES)
     assert micui._engine_run_tag("whisper") == "engine_run_whisper"
+def test_the_save_hint_says_what_the_next_gigaam_load_actually_is() -> None:
+    """"applies the next time that model is loaded" is accurate and, under the shipped
+    gigaam_policy = "always", reads as "already in effect": a companion once loaded is
+    never dropped, so the next load is the next start of PushToTalk. See CLAUDE.md's
+    "Two recognisers at once" (restart tiers) and "One model-lifetime policy per
+    engine"."""
+    always = micui._engine_save_hint({"gigaam_model_dir"}, "always")
+    assert always.startswith("gigaam_model_dir: applies the next time that model is "
+                             "loaded")
+    assert "so that means a restart" in always
+    cached = micui._engine_save_hint({"gigaam_threads"}, "cached")
+    assert "so that is the next dictation" in cached
+    per = micui._engine_save_hint({"gigaam_threads"}, "per_dictation")
+    assert "so that is the next dictation" in per
+    # A policy nobody could read costs the clause its detail and nothing else -- the
+    # general answer is still true.
+    assert micui._engine_save_hint({"gigaam_threads"}, "") == (
+        "gigaam_threads: applies the next time that model is loaded")
+    # The live half is untouched by any of it.
+    assert micui._engine_save_hint({"asr_engines"}, "always") == (
+        "asr_engines: applies to the next dictation")
+    assert micui._engine_save_hint(set(), "always") == "Nothing changed."
+
+
+def test_the_save_hint_covers_every_combination_of_the_four_keys() -> None:
+    """Each key lands in its own tier, whatever it is saved alongside."""
+    for key in ("asr_engines", "paste_engine"):
+        assert micui._engine_save_hint({key}) == f"{key}: applies to the next dictation"
+    for key in ("gigaam_model_dir", "gigaam_threads"):
+        assert micui._engine_save_hint({key}) == (
+            f"{key}: applies the next time that model is loaded")
+    everything = micui._engine_save_hint(set(micui._ENGINE_FIELDS))
+    assert everything.startswith("asr_engines, paste_engine: applies to the next "
+                                 "dictation; ")
+    assert "gigaam_model_dir, gigaam_threads: applies the next time" in everything
+
+
+# ------------------------------------------------------------------ the summary block
+def test_the_summary_of_one_engine_does_not_say_at_the_same_time() -> None:
+    """With one recogniser there is no concurrency to describe, and no companion to say
+    where it went."""
+    first, second = micui._engine_summary(["whisper"], "whisper")
+    assert first == "Every dictation is decoded by whisper."
+    assert "at the same time" not in first
+    assert "review window" not in second
+    assert "reaches the caret" in second
+
+
+def test_the_summary_of_two_engines_names_both_and_where_the_other_goes() -> None:
+    first, second = micui._engine_summary(["whisper", "gigaam-v3"], "whisper")
+    assert first == ("Every dictation is decoded by whisper and gigaam-v3 at the same "
+                     "time.")
+    assert second.startswith("whisper is the one whose text is pasted; gigaam-v3 runs "
+                             "beside it on the CPU")
+    assert "review window -- press F2" in second
+
+
+def test_the_summary_follows_the_paste_engine_rather_than_the_order() -> None:
+    """The paste engine is a field of its own, not "the first of the list" -- so a set
+    whose pasted engine is the second one has to read that way."""
+    _first, second = micui._engine_summary(["whisper", "gigaam-v3"], "gigaam-v3")
+    assert second.startswith("gigaam-v3 is the one whose text is pasted; whisper runs "
+                             "beside it on the GPU")
+
+
+def test_the_summary_of_three_engines_lists_the_companions() -> None:
+    _first, second = micui._engine_summary(["whisper", "gigaam-v3", "other"], "whisper")
+    assert "gigaam-v3 and other run beside it" in second
+    assert "see them all" in second
+
+
+def test_the_summary_of_nothing_ticked_says_so_rather_than_being_blank() -> None:
+    first, second = micui._engine_summary([], "")
+    assert "decoded by nothing at all" in first
+    assert "Tick at least one" in second
+
+
+def test_the_summary_says_when_nothing_is_marked_as_pasted() -> None:
+    """A state the window itself never produces (see `_sync_engine_cards`), but the
+    sentence is what would be on screen if a settings.json ever did."""
+    first, second = micui._engine_summary(["whisper", "gigaam-v3"], "")
+    assert "at the same time" in first
+    assert "Nothing is marked" in second
+
+
+# ------------------------------------------------------------------ the cost pill
+def test_the_cost_pill_names_the_device_and_what_it_occupies() -> None:
+    """Derived from engines.SPECS rather than restated in this file -- so this is also
+    what notices a blurb reworded into a shape `_engine_cost` no longer reads."""
+    assert micui._engine_cost("whisper") == "GPU - ~3.1 GB VRAM"
+    assert micui._engine_cost("gigaam-v3") == "CPU - ~500 MB RAM, no VRAM"
+
+
+def test_every_shipped_engine_gets_a_pill_that_starts_with_its_device() -> None:
+    for name in engines.NAMES:
+        pill = micui._engine_cost(name)
+        assert pill.startswith(micui._device_word(engines.SPECS[name].device))
+        # "~3.1 GB VRAM" must survive the split: cutting on "." rather than ". " would
+        # leave "GPU, ~3" behind.
+        assert not pill.endswith("~3")
+        assert len(pill) > len(micui._device_word(engines.SPECS[name].device))
+
+
+def test_an_unknown_engine_is_its_own_pill_rather_than_a_crash() -> None:
+    """settings.py drops unknown names, so this is defence in depth -- but a chooser
+    that raises on a name from a newer build is worse than one that shows the name."""
+    assert micui._engine_cost("nope") == "nope"
+
+
+def test_the_device_word_passes_an_unknown_device_through() -> None:
+    assert micui._device_word("cuda") == "GPU"
+    assert micui._device_word("cpu") == "CPU"
+    assert micui._device_word("npu") == "npu"
+
+
+# ------------------------------------------------------------------ the device warning
+def test_two_engines_on_different_devices_do_not_warn() -> None:
+    """The shipped pair is cuda + cpu, which is the whole premise -- see
+    tests/test_engines.py."""
+    assert micui._engine_device_warning([engines.WHISPER, engines.GIGAAM]) == ""
+    assert micui._engine_device_warning([engines.WHISPER]) == ""
+    assert micui._engine_device_warning([]) == ""
+
+
+def test_two_engines_on_one_device_warn_that_they_add_up(monkeypatch) -> None:
+    """Unreachable with the two engines this build ships, so the registry is repointed
+    rather than the shipped pair pretended about -- the same thing tests/test_engines.py
+    does by asking `devices()` about two copies of one name."""
+    monkeypatch.setitem(
+        engines.SPECS, "whisper-xl",
+        engines.Spec(name="whisper-xl", label="another GPU model", device="cuda",
+                     blurb="GPU, ~6 GB VRAM. Slower."),
+    )
+    warning = micui._engine_device_warning([engines.WHISPER, "whisper-xl",
+                                            engines.GIGAAM])
+    assert warning == ("whisper and whisper-xl both run on the cuda: they will not "
+                       "overlap, they will add up")
+    # And the third one, on its own device, is not dragged into it.
+    assert engines.GIGAAM not in warning
+
+
+def test_three_engines_on_one_device_say_all_rather_than_both(monkeypatch) -> None:
+    monkeypatch.setitem(
+        engines.SPECS, "whisper-xl",
+        engines.Spec(name="whisper-xl", label="another GPU model", device="cuda",
+                     blurb="GPU, ~6 GB VRAM. Slower."),
+    )
+    monkeypatch.setitem(
+        engines.SPECS, "whisper-xxl",
+        engines.Spec(name="whisper-xxl", label="a third GPU model", device="cuda",
+                     blurb="GPU, ~9 GB VRAM. Slower still."),
+    )
+    warning = micui._engine_device_warning(
+        [engines.WHISPER, "whisper-xl", "whisper-xxl"])
+    assert "whisper, whisper-xl and whisper-xxl all run on the cuda" in warning
+
+
+# ------------------------------------------------------------------ the card marks
+def test_each_engine_gets_its_own_tag_for_every_part_of_its_card() -> None:
+    """All five derived from the name, like the checkbox tag, so a third engine needs no
+    edit here at all."""
+    for tag_of in (micui._engine_run_tag, micui._engine_paste_tag,
+                   micui._engine_stripe_tag, micui._engine_title_tag,
+                   micui._engine_cost_tag, micui._engine_blurb_tag):
+        tags = {tag_of(name) for name in engines.NAMES}
+        assert len(tags) == len(engines.NAMES)
+    assert micui._engine_paste_tag("whisper") == "engine_paste_whisper"
+
+
+def test_the_stripe_colour_is_the_engine_hue_and_dims_when_unticked() -> None:
+    """Indigo for whisper, teal for gigaam-v3 -- the same two the review window uses, so
+    a card and a pane about one engine look like they are about one engine."""
+    assert micui._engine_stripe_color("whisper", True) == (0x8F, 0x9B, 0xF5)
+    assert micui._engine_stripe_color("gigaam-v3", True) == (0x62, 0xC8, 0xB8)
+    off = micui._engine_stripe_color("whisper", False)
+    assert off != (0x8F, 0x9B, 0xF5)
+    assert all(dim < lit for dim, lit in zip(off, (0x8F, 0x9B, 0xF5)))
+    # The hue is what says which engine it is, so an unticked card keeps it rather than
+    # collapsing to grey.
+    assert off[2] > off[0]
+
+
+def test_an_unknown_engine_still_gets_a_colour() -> None:
+    assert micui._engine_stripe_color("nope", True) == (150, 150, 150)
+
+
+def test_the_stripe_is_one_glyph_per_line_and_never_empty() -> None:
+    assert micui._stripe_text(3) == "|\n|\n|"
+    assert micui._stripe_text(0) == "|"
+    assert micui._stripe_text(-4) == "|"
+
+
+# ------------------------------------------------------------------ keeping them in step
+def _engine_dpg(ticked: list[str], pasting: str) -> "_FakeDpg":
+    """A fake context holding one card per engine, in the state `_build` would leave."""
+    values: dict[str, object] = {micui._ENG_GIGAAM_DIR: "", micui._ENG_GIGAAM_THREADS: 0}
+    for name in engines.NAMES:
+        values[micui._engine_run_tag(name)] = name in ticked
+        values[micui._engine_paste_tag(name)] = name == pasting
+    return _FakeDpg(values)
+
+
+@pytest.fixture
+def cards(chooser, monkeypatch):
+    """A chooser wired to `_engine_dpg`, with the install line stubbed out -- that line
+    is `_refresh_install_status`'s own test, and reading it here would import the GigaAM
+    engine module for a question about colours."""
+    monkeypatch.setattr(micui._Chooser, "_refresh_install_status", lambda self: None)
+    return chooser
+
+
+def test_unticking_the_pasted_engine_moves_the_mark_to_one_that_runs(cards) -> None:
+    """The combo's `items=` rule, on the same event, now that the mark is per card:
+    nobody using this window should be able to build the combination
+    settings.set_engine_override refuses."""
+    cards._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.WHISPER)
+    cards._dpg.values[micui._engine_run_tag(engines.WHISPER)] = False
+    cards._on_engine_ticked()
+    assert cards._pasting_engine() == engines.GIGAAM
+    assert cards._dpg.values[micui._engine_paste_tag(engines.WHISPER)] is False
+
+
+def test_the_mark_stays_put_when_a_companion_is_unticked(cards) -> None:
+    cards._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.WHISPER)
+    cards._dpg.values[micui._engine_run_tag(engines.GIGAAM)] = False
+    cards._on_engine_ticked()
+    assert cards._pasting_engine() == engines.WHISPER
+
+
+def test_nothing_ticked_leaves_no_mark_at_all(cards) -> None:
+    cards._dpg = _engine_dpg([], "")
+    cards._on_engine_ticked()
+    assert cards._pasting_engine() == ""
+    assert micui._engine_summary([], "")[0] in cards._dpg.values.values()
+
+
+def test_clicking_a_card_moves_the_mark_and_clears_the_previous_one(cards) -> None:
+    """A selectable owns its own highlight and nothing clears the previous one -- the
+    trap review.py's `_highlight_row` documents."""
+    cards._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.WHISPER)
+    cards._on_paste_picked(user_data=engines.GIGAAM)
+    assert cards._dpg.values[micui._engine_paste_tag(engines.GIGAAM)] is True
+    assert cards._dpg.values[micui._engine_paste_tag(engines.WHISPER)] is False
+
+
+def test_clicking_an_unticked_card_does_not_move_the_mark(cards) -> None:
+    """Its selectable is disabled, so this should be unreachable from the window -- and
+    the state it would produce is the one settings.set_engine_override refuses."""
+    cards._dpg = _engine_dpg([engines.WHISPER], engines.WHISPER)
+    cards._on_paste_picked(user_data=engines.GIGAAM)
+    assert cards._pasting_engine() == engines.WHISPER
+
+
+def test_the_cards_repaint_the_summary_and_grey_what_is_not_running(cards) -> None:
+    cards._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.WHISPER)
+    cards._dpg.values[micui._engine_run_tag(engines.GIGAAM)] = False
+    cards._on_engine_ticked()
+    values, configured = cards._dpg.values, cards._dpg.configured
+    assert values[micui._ENG_SUMMARY] == "Every dictation is decoded by whisper."
+    assert configured[micui._engine_title_tag(engines.GIGAAM)]["color"] == micui._TITLE_OFF
+    assert configured[micui._engine_title_tag(engines.WHISPER)]["color"] == micui._TITLE_ON
+    assert (configured[micui._engine_stripe_tag(engines.GIGAAM)]["color"]
+            == micui._engine_stripe_color(engines.GIGAAM, False))
+    # An unticked card's paste mark is disabled rather than hidden.
+    assert configured[micui._engine_paste_tag(engines.GIGAAM)]["enabled"] is False
+
+
+def test_the_gigaam_fields_follow_that_engines_own_checkbox(cards) -> None:
+    """They are settings of one engine and of nothing else, so they are inside its card
+    and go with it -- they used to be a row below the list, shown unconditionally."""
+    cards._dpg = _engine_dpg([engines.WHISPER], engines.WHISPER)
+    cards._on_engine_ticked()
+    assert cards._dpg.configured[micui._ENG_GIGAAM_ROW] == {"show": False}
+    cards._dpg.values[micui._engine_run_tag(engines.GIGAAM)] = True
+    cards._on_engine_ticked()
+    assert cards._dpg.configured[micui._ENG_GIGAAM_ROW] == {"show": True}
+
+
+def test_the_collision_warning_is_hidden_unless_two_engines_share_a_device(
+    cards, monkeypatch,
+) -> None:
+    cards._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.WHISPER)
+    cards._on_engine_ticked()
+    assert cards._dpg.configured[micui._ENG_COLLISION] == {"show": False}
+    assert cards._dpg.values[micui._ENG_COLLISION] == ""
+
+    monkeypatch.setitem(
+        engines.SPECS, "whisper-xl",
+        engines.Spec(name="whisper-xl", label="another GPU model", device="cuda",
+                     blurb="GPU, ~6 GB VRAM. Slower."),
+    )
+    monkeypatch.setattr(engines, "NAMES",
+                        (engines.WHISPER, "whisper-xl", engines.GIGAAM))
+    cards._dpg = _engine_dpg([engines.WHISPER, "whisper-xl"], engines.WHISPER)
+    cards._on_engine_ticked()
+    assert cards._dpg.configured[micui._ENG_COLLISION] == {"show": True}
+    assert "they will add up" in cards._dpg.values[micui._ENG_COLLISION]
+
+
+def test_saving_reads_the_mark_off_the_cards(chooser, settings_file) -> None:
+    """The save path is the one that was there before the cards: same
+    `_apply_engine_values`, same `settings.set_engine_override()`, reading the paste
+    engine off the selectables instead of off a combo."""
+    chooser._refresh_engine_snapshot()
+    chooser._dpg = _engine_dpg([engines.WHISPER, engines.GIGAAM], engines.GIGAAM)
+    chooser._dpg.values[micui._ENG_GIGAAM_DIR] = (
+        chooser._engine_snapshot["gigaam_model_dir"][0])
+    chooser._dpg.values[micui._ENG_GIGAAM_THREADS] = (
+        chooser._engine_snapshot["gigaam_threads"][0])
+    hint = chooser._apply_engine_values(
+        chooser._ticked_engines(), chooser._pasting_engine(),
+        chooser._dpg.values[micui._ENG_GIGAAM_DIR],
+        chooser._dpg.values[micui._ENG_GIGAAM_THREADS],
+    )
+    assert "applies to the next dictation" in hint
+    assert settings.effective_engines()[0] == [engines.WHISPER, engines.GIGAAM]
+    assert settings.effective_paste_engine()[0] == engines.GIGAAM

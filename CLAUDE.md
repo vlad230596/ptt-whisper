@@ -81,12 +81,12 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1648 unit + integration tests, pytest
+├─ tests\             1808 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
 ├─ models\            faster-whisper-large-v3 + gigaam-v3, fetched by `ptt setup`
-├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 3)
+├─ dataset\           ptt_<stamp>.mp3 + ptt_<stamp>.json (one record per utterance, schema 4)
 ├─ logs\              pushtotalk.log (rotating) + review.log (the review process's own) + update.log + update_state.json
 │  ├─ external\       another engine's transcripts of these recordings, one .jsonl each
 │  ├─ raw_captures\   the exact float32 capture of the last RAW_CAPTURE_KEEP dictations
@@ -830,7 +830,7 @@ the tray menu from that snapshot — there is no live teardown/reinstall of
 "Hotkeys" tab's save hint is unconditional for this reason (see below) rather than mixed
 restart/live the way the ASR tab's is.
 
-The chooser window itself is a `dpg.tab_bar()` with three tabs — "Microphone" (the
+The chooser window itself is a `dpg.tab_bar()` with four tabs — "Microphone" (the
 device table, level meter, and its buttons/footer, unchanged), "Model" (the ASR section,
 the capture field, and since 2026-09-07 a "Model lifetime" block -- one policy combo
 and one idle-minutes input *per engine* since 2026-09-14: a `model_policy` combo
@@ -1191,8 +1191,12 @@ worker's "Error: ..." banner and no review window at all.
 **Apply sits next to the pane and applies that pane's text** — the owner's call
 (*"Кнопка рядом с правой панелью"*), and the reason it is not one button somewhere central
 is that the two panes are usually a reference and an attempt, so *which one* is being
-applied is the whole question. It is beside each pane's existing `Copy` / `-> mine`
-(`review._L_APPLY`/`_R_APPLY`), greyed out with the reason on a line above the panes when
+applied is the whole question. *(**Superseded 2026-09-14**, by its own argument: the panes
+are A and B now, on the rows and on the button's label, so which one is being applied is
+answered before the question is asked. There is one `Apply B -> window` in the action bar
+-- `review._APPLY_BTN` -- and `_L_APPLY`/`_R_APPLY` are gone. Everything else in this
+paragraph still holds, of B.)* It was beside each pane's existing `Copy` / `-> mine`,
+greyed out with the reason on a line above the panes when
 there is nothing armed, when the armed window has gone, when this is a standalone `ptt
 review` with no instance to ask, or when that pane is empty (`apply_blocked_reason` /
 `apply_hint`, both pure). The hint names the window, the character count and the stem,
@@ -1362,7 +1366,9 @@ exactly** — `pad600` with `batch_size` nudged is not `pad600` and must not be 
 reason: a hand-run experiment must not make an overnight sweep believe it has covered that
 arm.
 
-**The comparison is a split screen, and one side can be your own text (2026-08-25).** The
+**The comparison is a split screen, and one side can be your own text (2026-08-25;
+the combos and "your own text" are both superseded -- see "One list of answers" below,
+which made the table the selector and deleted the free-text buffer).** The
 owner's second pass on this window: two panes side by side, each with its own combo
 choosing what it shows, rather than one inline diff of a fixed A and B. The combo offers
 every decode plus two fixed entries — `My text (editable)`, a live text box, and
@@ -1440,6 +1446,9 @@ until the decode itself begins the overlay is elapsed seconds and the bar is a s
 (`indeterminate`), which is honest about knowing nothing and still visibly alive.
 
 ### The reference is usually a decode, not a typed correction (2026-09-07)
+*(The insight stands and is what the winner is built on; the names in this section do not
+-- "reference" is "winner" now, and the record says which answer it came from rather than
+only its text. See "One list of answers, and the one you keep is the winner" below.)*
 The owner's reframing, and it is the whole insight here: *"иногда это исправленная мной
 диктовка, но зачастую это просто сделано на других параметрах. И хочется ее просто правой
 кнопкой мыши кликнуть на нее и сказать, что ты теперь референс. А если это не устраивает,
@@ -3231,7 +3240,11 @@ Two rules are specific to this group:
   be briefly inconsistent -- both keys can be hand-edited one at a time -- but the app must
   never resolve that silently.
 
-**Restart tiers, and this group adds no new one.** `asr_engines`/`paste_engine` are read
+**Restart tiers, and this group adds no new one.** The tab itself is one card per engine since
+2026-09-14 -- stripe, checkbox, device/cost pill, blurb, and a "pastes into your text"
+marker where the combo used to be, with GigaAM's own two fields inside its card and
+hidden when it is not ticked -- over exactly the same `set_engine_override` call and the
+same snapshot diffing. `asr_engines`/`paste_engine` are read
 fresh by `App._engine_plan()` on every key-down and every dictation, so a change reaches
 the next dictation. `gigaam_model_dir`/`gigaam_threads` are read by `gigaam.Engine.load()`,
 so they take effect at the next *load* of that model -- the next dictation under
@@ -3625,6 +3638,204 @@ the review process from before this change ended and another F2, on the owner's 
 and with their go-ahead. The arithmetic says 4.72 s -> ~0.7 s, and arithmetic assembled
 from pieces is exactly what this section exists to warn about.
 
+### One list of answers, and the one you keep is the winner (2026-09-14)
+
+The owner's call, and the sentence that deleted a concept rather than adding one: *"мой
+текст вырожденный случай ... я редактирую какой-то из вариантов, и тогда, скорее всего,
+это референс, но раз я полез его редактировать, то я определения не буду делать хуже.
+Поэтому давай избавимся от устаревшего май текста."* Typing a transcript from nothing
+does not happen. Taking the better of two engines' answers and fixing two words in it
+does -- which is what every decision above about "My text (editable)" was quietly
+assuming it was not.
+
+**Three parallel ideas of "a text for this recording" became one.** The window held a
+decodes table, a pane combo with two fixed entries, and an editable buffer with no
+provenance at all; choosing between them meant knowing which mechanism held which.
+`review.Answer` is the single shape now, and `build_answers` puts every text a recording
+has in one list: the engine whose answer was **pasted**, every companion that ran beside
+it, every Run made here, whatever a benchmark file in `logs/external/` holds -- and the
+**winner**, the one the owner kept. Every row of the table, both panes, the A/B selection
+and the diff all read that one list.
+
+**The table is the selector now**, which is a reversal of the 2026-08-25 decision that
+made the combos the one mechanism and the decodes table "informational only". That
+decision was right about *not having two* and wrong about which one to keep: the combos
+could name entries the table had no rows for, so the two could never be read as one
+thing. A and B are two cells on the row itself, the combos survive as the keyboard's way
+to the same state (and as the label of what a pane is showing), and `_on_ab_clicked`
+swaps the sides rather than letting both name one answer -- "both sides" is a state you
+could only ask for from here by accident.
+
+**The winner is the record's existing `correction` field.** No second store, no rename:
+it is what `ptt fix` writes and what `archive.verdict` reads, and `confirm_correct` /
+`write_correction` are still the only two functions that put text in it. What is new is
+schema **4**'s one additive key, `winner_from` -- `{"kind": "decode", "at": ...}` or
+`{"kind": "companion", "engine": ..., "at": ...}` -- naming *which answer* the text was
+taken from. That is the one thing the field genuinely could not answer, written down as
+BACKLOG item 28 at the time rather than patched over.
+
+**What is deliberately not stored is how much was edited.** Both texts are already on
+file -- the origin answer and the winner -- so the counts are a pure function of two
+strings, recomputed on read by `textdiff.edit_counts`. A number written down beside two
+strings can disagree with them; a derived one cannot. It also makes the whole feature
+additive: one pointer, and nothing to migrate.
+
+**The counting rule is the owner's**, and its shape is the interesting part: *"отдельно,
+наверное, стоит считать удаление, добавление и смену. Но я думаю, справедливее по словам
+делать."* So: **words**, not characters, and three kinds kept apart -- added, removed and
+**changed**, where a word swapped for another is one *change* rather than a removal plus
+an addition. `difflib`'s opcodes give that split for free over the tokenizer `word_diff`
+already uses: `replace` pairs off `min(len(before), len(after))` as changed and the
+surplus on whichever side is longer as the other two. Punctuation is tallied **apart from
+words**, because losing a full stop is this project's own signature failure (see *Known
+limitations*) and folding it into "changed words" would hide exactly what the window
+exists to surface.
+
+Three things about it were measured rather than designed, and two are worth knowing before
+touching it:
+
+* **`delete` and `insert` need no branch at all** -- one side of the pair is empty, so the
+  same three lines that handle `replace` give exactly `removed` or `added`.
+* **Within one opcode, added and removed can never both be non-zero**, so a line reading
+  `+1 −1` can only come from two separate opcodes.
+* **A shared word at either end silently keeps tokens out of the arithmetic**:
+  `"два слова" -> "три разных слова"` is 1 changed + 1 added, not 2 + 1, because `слова`
+  is `equal`. The first draft of that docstring asserted the wrong number and was
+  corrected by running it.
+
+**Two real bugs were found by porting the tests, not by reading the code**, which is the
+argument for having ported them rather than rewriting them:
+
+* **Every Whisper decode was being filed as a companion.** `archive.winner_origin`
+  decides which of the two kinds it is writing from *whether it was given an engine
+  name* -- its own docstring says a decode must be recorded without one -- and every
+  decode `Answer` carries `engine="whisper"` because that is true and useful everywhere
+  else on screen. Handing it over meant `resolve_winner_origin` went looking in
+  `companions`, found nothing, and the winner's row said "taken from an answer no longer
+  on file" about an answer sitting two rows above it. The common case -- take a Run's
+  output, edit two words, keep it -- wrote provenance the very next repaint could not
+  read. `review.answer_provenance` is now the one place that decides, and it passes the
+  engine only for a companion.
+* **`default_panes` stopped finding the other engine exactly when something had been
+  kept.** The winner has no engine of its own, so "the first answer from a different
+  engine" matched the first answer of *any* engine -- the pasted one. The comparison the
+  multi-engine set exists to make was silently unavailable in the one case where the owner
+  had already decided. The rule measures against the engine that **pasted** now, not
+  against the left pane's own.
+
+**Colour is the engine and never means anything else** -- whisper indigo `#8F9BF5`,
+gigaam-v3 teal `#62C8B8`, the winner gold, an engine this build does not know neutral
+grey. Two hues rather than two blues because the mark is a 3 px stripe and hue is all
+there is to tell them apart while reading a diff between them; an unknown name (a
+settings.json from a newer build, which `settings.effective_engines` drops rather than
+fails on) has to read as "no colour for this" rather than borrow another engine's. The
+recordings list carries one letter per engine that answered, bright for the one that
+pasted and dim for one that ran beside it, which answers the question that decides whether
+a recording is worth opening at all: *is there a second answer to look at?*
+
+**Run takes an engine now**, which is capability rather than layout: the combo beside it
+offers every name in `engines.NAMES`, and a non-Whisper run files its answer as a
+**companion** with `source="review"` rather than as a decode -- a run's `settings` block
+*is* faster-whisper's options and another engine has none, the same argument that made
+`companions` a flat list beside `runs` in schema 3. Two consequences:
+
+* **`build_answers` shows every companion attempt, not the newest per engine.** That
+  distinction only started mattering here: a second GigaAM attempt would otherwise have
+  replaced the first on screen while both sat in the record, which is the shape of the
+  2026-09-10 bug one layer along. Keys are `[gigaam-v3]`, `[gigaam-v3 #2]`, ... in append
+  order, which never reorders.
+* **The review process loads its own copy of that engine**, unlike Whisper, whose 3 GB in
+  VRAM is the whole reason `reviewipc` exists. GigaAM is ~500 MB of CPU RAM, and a second
+  copy is cheaper than a second IPC surface.
+
+**Cleanup can keep its result now**, where before the only way out of that tab was the
+clipboard. It writes with **no origin**: a language model's rewrite is not one of the
+answers in the record, and pointing `winner_from` at one would claim it was. The tab also
+says which dictation and which answer its Source box is a copy of -- and takes the text
+from the **right pane** rather than the recording's own transcript, because which answer
+is worth cleaning is a choice the panes have already made.
+
+**A test-isolation bug was found on the way and is worth remembering.** Three
+`tests/test_app.py` tests did not repoint `cfg.SETTINGS_FILE`, so they read *this*
+machine's real `settings.json` -- where `paste_engine` is `"gigaam-v3"` -- and took a
+companion's answer as the pasted text for a companion that never ran, reporting "Nothing
+heard" for a dictation they had just fed real audio to. Green on a fresh clone and red on
+the machine this project is written on, which is the worst possible way round. That file
+now has an autouse fixture pointing the setting at a path that does not exist.
+
+**The layout is two columns, and it was built from screenshots rather than from the
+tests.** The first version of this section ended "nothing has been on screen", and the
+owner's answer was to have the window opened and photographed -- *"тебе надо самому
+открыть окно ... и увидеть, что оно выглядит не так"* -- and then, seeing it, *"нужно не
+доделывать, а переделывать"*. It was rebuilt: a fixed-width rail of dictations on the
+left, everything about the selected one on the right. The rail is one two-line row per
+recording -- time, length, flag, winner badge, engine letters, and a preview underneath
+-- and the right column is a header line, the answers table, the summary, the panes, the
+action bar and one sentence saying which engines ran. The nine-column table this replaced
+put Date, Verdict, Rating, Chars, Duration, ASR and Flag on every row of a list nobody
+reads them from; four of those are in the header now, where they describe the one
+recording being worked on, and the rest are gone.
+
+**One Apply button, not one per pane** -- a reversal of the 2026-09-07 call above
+(*"кнопка рядом с правой панелью"*), and for the reason that call itself gave. Its
+argument was that a pane's meaning came from a combo, so *which* pane was being applied
+was the whole question. A and B are on the rows now and on the button's own label
+(`Apply B -> window`), so the question is answered before it is asked, and a second button
+would be a second mechanism for one choice -- which is what this whole layout argues
+against. `_refresh_apply` therefore decides on B alone.
+
+**One Notes column, not three.** Kept, the settings that differ and the run-on flag were
+a column each, all three empty on most rows; that width is what made the old table too
+wide to sit beside anything. `note_text` is the one function that fills the cell. Two of
+the three are **joined rather than ranked**, which is a correction made after reading a
+real row: the setting is what a row *is* in a sweep and the flag is how its text turned
+out, and ranking them meant the one decode that came back unpunctuated was also the one
+row that would not say which arm produced it. "Kept" still wins alone, because it is about
+the winner and not about that row.
+
+**Five things were wrong in ways only a screenshot could show, and the tests were green
+for all five.** This is the argument for the loop -- launch, capture, zoom, fix -- rather
+than for more tests:
+
+* **The block glyph `U+258C` (the stripe) drew as the missing-glyph diamond.** Segoe UI
+  has it; **Dear PyGui's font atlas does not** -- 2.x builds its ranges from the font and
+  does not reach Block Elements. This file previously asserted the opposite as a layout
+  claim to be checked, and it was wrong. `STRIPE` is `"|"` now, the same character
+  `micui._STRIPE_GLYPH` independently arrived at for the engine cards.
+* **The selected row in the rail was invisible.** An explicit `width=` on the selectable
+  beat `span_columns`, so the highlight was a box around the time rather than the row --
+  and the list is paged with the arrow keys, where "nothing is selected" is a much worse
+  reading than a wrong row. Fixed by dropping the width and binding a theme whose
+  `mvThemeCol_Header` is a real blue rather than a few values off the row background.
+* **Every long line in both comparison panes was clipped at the right edge.**
+  `_pane_width_chars` asked the pane how wide it was; the answer is **0 for the whole of
+  the first render**, because the panes are filled from `_build`, before Dear PyGui has
+  laid anything out, and nothing refilled them afterwards. So it fell back to a flat 150
+  characters, a third wider than the pane, and the last words of every wrapped line were
+  drawn outside it. The width is derived from the viewport in `_relayout` now -- the same
+  arithmetic that already gave the panes their height -- and a resize rewraps them.
+  `_DIFF_PX_PER_CHAR` was re-measured off the screenshot while fixing it: 48 characters of
+  ordinary Russian occupy 410 px in Segoe UI at 16 px x 1.5 DPI scale, i.e. **5.7 px per
+  character per scale unit**, against the 7.8 that had been assumed.
+* **The count of dictations froze at 60**, the first page, because only `_first_load` set
+  it and the backfill that delivers the other five hundred did not.
+* **The reason Apply was disabled ran off the right edge of the window.** It is a
+  sentence, and it was on the button row; it has a wrapped line of its own now.
+
+**What is verified and what is not.** `uv run pytest -m "not integration"` is green at
+**1768 tests**, and the parts that carry a real risk are pinned by tests that were checked
+to fail without them: the provenance round trip for both kinds, the winner's counts moving
+with the buffer, "Apply never records a decision", the answers table in time order, and
+the suite's own three previously-machine-dependent failures. The layout claims above are
+verified **on screen**, on the owner's machine and with their go-ahead, by capturing the
+real window (`BitBlt` off the desktop -- `PrintWindow` gives a black client area for a
+swap chain, which is what Dear PyGui draws through). Still not verified: the Cleanup tab,
+which has not been opened since any of this, and that holding an arrow key pages the rail
+at a sane rate now that each step repaints a wider right-hand column. And a review process
+running from before a change has to be ended before any of it can be seen, because
+`open_window()` hands over to whatever already holds the mutex and that one keeps serving
+the old code until PushToTalk restarts.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the
@@ -3664,8 +3875,8 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest -m "not integration"   # the default: 1608 tests, ~37 s, nothing on screen
-uv run pytest                        # 1648 tests, ~50 s -- ASK FIRST, see below
+uv run pytest -m "not integration"   # the default: 1768 tests, ~21 s, nothing on screen
+uv run pytest                        # 1808 tests, ~50 s -- ASK FIRST, see below
 uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```

@@ -15,7 +15,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from pushtotalk import archive
 from pushtotalk import config as cfg
+from pushtotalk import engines
 from pushtotalk import review as review_module
 from pushtotalk import settings
 
@@ -292,7 +294,7 @@ class _FakeDpg:
         # Tagged tables, and the host each was built in. The recordings table is
         # tagged so the backfill can append rows to it (see `_add_table_row`), and
         # deleting *that* host's children is what takes it away again -- which is what
-        # decides append-vs-rebuild. Keyed by parent because `_populate_runs` deletes a
+        # decides append-vs-rebuild. Keyed by parent because `_populate_answers` deletes a
         # different host's children on every selection and must not be read as having
         # taken the recordings table with it.
         self.table_tags: dict[str, str | None] = {}
@@ -359,7 +361,14 @@ class _FakeDpg:
     def table_row(self, *a, **kw):
         return _Ctx()
 
-    # The decode rows' right-click menu. Its items are recorded separately from the
+    # `with dpg.group(horizontal=True):` -- the recordings table's engine-marks cell
+    # holds one coloured letter per engine, so the row is a container inside a cell.
+    # Nothing about the grouping is worth recording: the letters themselves land in
+    # `texts` through `add_text`, which is where a test can read them.
+    def group(self, *a, **kw):
+        return _Ctx()
+
+    # The answer rows' right-click menu. Its items are recorded separately from the
     # rows' own selectables, keyed by the row the popup hangs off, so a test can ask
     # "what is on row 2's menu" and fire an item the way Dear PyGui would.
     def popup(self, parent, **kw):
@@ -367,7 +376,7 @@ class _FakeDpg:
         self.menus[parent] = []
         # The real dpg.popup creates two items that are not children of `parent` -- a
         # top-level window and an item-handler registry bound to the row -- and
-        # `_populate_runs` has to delete both itself. Both are given a presence here so
+        # `_populate_answers` has to delete both itself. Both are given a presence here so
         # `does_item_exist` answers True and `_delete_run_menus` is actually exercised.
         self.values[f"popup_of_{parent}"] = None
         self.values[f"handlers_of_{parent}"] = None
@@ -437,16 +446,32 @@ def test_populate_table_with_nothing_archived_says_so(review) -> None:
     assert review._dpg.selectables == []
 
 
-def test_select_fills_the_text_field_and_label(review, dataset_dir) -> None:
+def test_select_fills_the_label_and_leaves_the_winner_empty(review, dataset_dir) -> None:
+    """The winner buffer is **not** seeded from the transcript, which is the one thing
+    about selecting a recording that changed.
+
+    A pre-filled box made "My text" read as an editable copy of the transcript, when what
+    it holds is a decision somebody made; having made none is a state worth showing rather
+    than hiding behind a copy of the words being judged. So the buffer is empty and the
+    indicator says so in as many words.
+    """
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="hello there")
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
     assert review._selected.stem == "ptt_20260819_120000_1"
-    assert review._my_text == "hello there"
-    assert "ptt_20260819_120000_1" in review._dpg.values[review_module._SELECTED_LABEL]
-    # Selecting a recording also loads its decodes and paints both panes.
-    assert review._decodes and review._decodes[0]["text"] == "hello there"
+    assert review._winner == ""
+    assert review._winner_saved is None
+    assert review._dpg.values[review_module._REF_LABEL] == (
+        "nothing kept for this recording yet")
+    # The header is a time and a sentence about the recording, not its stem: the stem is
+    # a file name, and the four things worth knowing before opening a dictation are when
+    # it was, how long, how many engines answered and whether anything has been kept.
+    assert review._dpg.values[review_module._SEL_TIME] == "12:00:00"
+    assert "no winner yet" in review._dpg.values[review_module._SELECTED_LABEL]
+    # Selecting a recording also loads its answers and paints both panes.
+    assert [a.key for a in review._answers] == ["#1", review_module.WINNER]
+    assert review._answers[0].text == "hello there"
 
 
 def test_select_hides_the_raw_capture_option_when_there_is_none(
@@ -513,57 +538,81 @@ def test_on_search_changed_filters_the_table(review, dataset_dir) -> None:
     assert review._visible[0][1] == "apples"
 
 
-# ------------------------------------------------------------------ save / confirm
-def test_save_as_reference_writes_the_correction_into_the_record(review, dataset_dir) -> None:
+# ------------------------------------------------------------ keeping a winner
+def _winner_pane(review, side: str = "left") -> str:
+    """Point one pane at the winner row and hand the side back.
+
+    The per-pane "Make winner" button is the only way to keep an *edited* buffer -- the
+    row menu's two entries keep an answer as it stands or load it without writing -- so a
+    test about editing has to put the winner on a pane first, the way a person would.
+    """
+    review._on_pane_source_changed(app_data=review_module.WINNER, user_data=side)
+    return side
+
+
+def test_keeping_an_edited_winner_writes_the_correction_into_the_record(
+    review, dataset_dir,
+) -> None:
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._set_my_text("corrected text")
-    review._on_save_reference_clicked()
+    _winner_pane(review)
+    review._set_winner_text("corrected text")
+    review._on_make_winner_clicked(user_data="left")
     from pushtotalk import archive
 
     record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
     assert record["correction"] == "corrected text"
-    # The legacy sidecar is a read-only fallback now; saving must not resurrect it.
+    # The legacy sidecar is a read-only fallback now; keeping must not resurrect it.
     assert not (dataset_dir / "ptt_20260819_120000_1.fixed.txt").exists()
 
 
-def test_save_as_reference_status_survives_the_reload(review, dataset_dir) -> None:
-    """_reload_keeping_selection() re-selects the row, and _select() clears the status
-    text -- the "saved" message has to still be visible afterwards, not overwritten by
-    the reselect before anyone reads it."""
+def test_keeping_an_edited_winner_reports_the_record_it_wrote(review, dataset_dir) -> None:
+    """`_after_winner_write` deliberately repaints cells rather than reloading: a reload
+    goes back through `_select`, which clears the status text *and* throws the winner
+    buffer away. So the "kept" message has to still be on screen afterwards, naming the
+    file it landed in."""
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._set_my_text("corrected text")
-    review._on_save_reference_clicked()
-    assert "saved" in review._dpg.values[review_module._STATUS]
-    assert "ptt_20260819_120000_1.json" in review._dpg.values[review_module._STATUS]
+    _winner_pane(review)
+    review._set_winner_text("corrected text")
+    review._on_make_winner_clicked(user_data="left")
+    status = review._dpg.values[review_module._STATUS]
+    assert "kept" in status
+    assert "ptt_20260819_120000_1.json" in status
 
 
-def test_mark_correct_status_survives_the_reload(review, dataset_dir) -> None:
+def test_keeping_the_pasted_answer_reports_the_record_it_wrote(review, dataset_dir) -> None:
+    """What "Mark correct as-is" used to be: the button is gone and its job is "Make this
+    the winner" on the row of the answer that was pasted, which reaches the same
+    `confirm_correct` branch. The status still has to name the record."""
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_mark_correct_clicked()
-    assert "saved" in review._dpg.values[review_module._STATUS]
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the winner")
+    status = review._dpg.values[review_module._STATUS]
+    assert "kept" in status
+    assert "ptt_20260819_120000_1.json" in status
 
 
-def test_save_as_reference_with_nothing_selected_reports_status(review) -> None:
+def test_keeping_with_nothing_selected_reports_status(review) -> None:
     review._dpg = _FakeDpg()
-    review._on_save_reference_clicked()
+    review._on_make_winner_clicked(user_data="left")
     assert "nothing selected" in review._dpg.values[review_module._STATUS]
 
 
-def test_mark_correct_copies_the_archived_text(review, dataset_dir) -> None:
+def test_keeping_the_pasted_answer_copies_the_archived_text(review, dataset_dir) -> None:
+    """The other half of the old "Mark correct as-is": the text that lands in
+    `correction` is the recording's own transcript, so `verdict` reads "confirmed"."""
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="archived text")
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_mark_correct_clicked()
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the winner")
     from pushtotalk import archive
 
     assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
@@ -668,7 +717,7 @@ def test_overrides_from_fields_refuses_a_bad_value(key, bad, settings_file) -> N
         review_module.overrides_from_fields(values)
 
 
-# ------------------------------------------------------------------ decodes, A/B, diff
+# ------------------------------------------------------------- answers, A/B, diff
 def _record_with(dataset_dir, stem: str, *decodes) -> None:
     """A recording plus a record holding `decodes` (each a flat `make_decode` dict)."""
     from pushtotalk import archive
@@ -678,9 +727,16 @@ def _record_with(dataset_dir, stem: str, *decodes) -> None:
         archive.append_decode(dataset_dir, stem, decode)
 
 
-def test_selecting_points_the_panes_at_live_and_newest(review, dataset_dir) -> None:
-    """Left on the live decode and right on the newest attempt: "what came out when I
-    dictated it" against "what I last tried" must need no click."""
+def test_selecting_points_the_panes_at_the_paste_and_the_newest_try(
+    review, dataset_dir,
+) -> None:
+    """Left on the answer that was pasted, right on the newest attempt: "what came out
+    when I dictated it" against "what I last tried" must need no click.
+
+    The right-hand rule is "the first answer from a *different engine*" now; with only
+    Whisper's answers on file there is no other engine to put opposite, so it falls back
+    to the newest of them -- which is the repair loop's own pairing, unchanged.
+    """
     from pushtotalk import archive
 
     _record_with(
@@ -694,50 +750,60 @@ def test_selecting_points_the_panes_at_live_and_newest(review, dataset_dir) -> N
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    assert [d["text"] for d in review._decodes] == [
+    assert [a.text for a in review._answers
+            if a.kind == review_module.KIND_DECODE] == [
         "what was pasted", "a sweep pass", "the newest try"]
-    assert review._left.startswith("#1")
-    assert review._right.startswith("#3")
+    assert review._left == "#1"
+    assert review._right == "#3"
     assert review._pane_text(review._left) == "what was pasted"
     assert review._pane_text(review._right) == "the newest try"
-    # Both combos offer the same list, and it starts with the two fixed entries.
+    # Both combos offer the same list: every answer, the winner row last.
     items = review._dpg.configured[review_module._L_SOURCE]["items"]
-    assert items[:2] == [review_module.MY_TEXT, review_module.REFERENCE]
-    assert len(items) == 5
+    assert items == ["#1", "#2", "#3", review_module.WINNER]
+    assert review._dpg.configured[review_module._R_SOURCE]["items"] == items
 
 
-def test_pane_options_never_collide_with_the_fixed_entries() -> None:
-    """A decode label and `MY_TEXT`/`REFERENCE` share one combo, where the label *is* the
-    value -- so a decode whose text happened to read like one of them must still be a
-    distinct entry. The leading "#" is what guarantees it."""
+def test_pane_options_never_collide_with_the_winner_row() -> None:
+    """A combo's value *is* its label, so an answer whose text happened to read "Winner"
+    must still be a distinct entry -- the keys are what guarantee it ("#" for a decode,
+    brackets for an engine). `build_answers`'s own collision test covers the keys; this
+    is the combo's half, where a duplicate would make one entry unreachable.
+    """
     from pushtotalk import archive
 
-    decodes = [archive.make_decode(review_module.MY_TEXT, source="live")]
-    options = review_module.pane_options(decodes)
-    assert len(set(options)) == len(options) == 3
-    assert options[2].startswith("#1")
+    record = archive.new_record("ptt_20260819_120000_1")
+    archive._fold_decode(record, archive.make_decode(review_module.WINNER,
+                                                     source="live"))
+    options = review_module.pane_options(review_module.build_answers(record))
+    assert options == ["#1", review_module.WINNER]
+    assert len(set(options)) == len(options) == 2
 
 
 # ------------------------------------------------------------------ capture source (raw vs archived)
-def test_decode_label_marks_a_raw_capture_decode() -> None:
+def test_an_answer_says_when_its_bytes_came_from_the_raw_capture() -> None:
+    """`decode_label`'s "[raw]" marker, now `Answer.detail` -- still the same rule that
+    only the exception is worth a token on the row."""
     from pushtotalk import archive
 
     decode = archive.make_decode("x", source="review", capture_source="raw_capture")
-    assert review_module.decode_label(0, decode).endswith("[raw]")
+    assert review_module._decode_detail(decode) == "· from the raw capture"
+    answer = review_module.Answer(key="#2", kind=review_module.KIND_DECODE, text="x",
+                                  engine=engines.WHISPER,
+                                  detail=review_module._decode_detail(decode))
+    assert review_module.answer_caption(answer) == "#2 whisper · from the raw capture"
 
 
-def test_decode_label_says_nothing_for_an_archived_decode() -> None:
+def test_an_answer_says_nothing_for_an_archived_decode() -> None:
     from pushtotalk import archive
 
     decode = archive.make_decode("x", source="review", capture_source="archived_mp3")
-    assert "[raw]" not in review_module.decode_label(0, decode)
+    assert review_module._decode_detail(decode) == ""
 
 
-def test_decode_label_says_nothing_when_capture_source_is_unrecorded() -> None:
+def test_an_answer_says_nothing_when_capture_source_is_unrecorded() -> None:
     from pushtotalk import archive
 
-    decode = archive.make_decode("x", source="live")
-    assert "[raw]" not in review_module.decode_label(0, decode)
+    assert review_module._decode_detail(archive.make_decode("x", source="live")) == ""
 
 
 @pytest.mark.parametrize("capture_source,expected", [
@@ -762,13 +828,16 @@ def test_changing_a_pane_source_repaints_the_comparison(review, dataset_dir) -> 
     review._dpg = _FakeDpg()
     review._select(0)
     review._on_pane_source_changed(app_data=review._right, user_data="left")
-    review._on_pane_source_changed(app_data=review_module.MY_TEXT, user_data="right")
-    assert review._left.startswith("#2")
-    assert review._right == review_module.MY_TEXT
-    assert review_module.MY_TEXT in review._dpg.values[review_module._DIFF_SUMMARY]
+    review._on_pane_source_changed(app_data=review_module.WINNER, user_data="right")
+    assert review._left == "#2"
+    assert review._right == review_module.WINNER
+    assert review_module.WINNER in review._dpg.values[review_module._DIFF_SUMMARY]
 
 
-def test_the_editable_pane_shows_the_input_and_hides_the_diff(review, dataset_dir) -> None:
+def test_the_winner_pane_shows_the_input_and_hides_the_diff(review, dataset_dir) -> None:
+    """The winner is the one answer that is editable, so a pane pointed at it swaps the
+    input widget in and the coloured group out. The buffer is empty until something is
+    put in it, which is why this fills it first rather than expecting the transcript."""
     from pushtotalk import archive
 
     _record_with(dataset_dir, "ptt_20260819_120000_1",
@@ -776,15 +845,16 @@ def test_the_editable_pane_shows_the_input_and_hides_the_diff(review, dataset_di
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_pane_source_changed(app_data=review_module.MY_TEXT, user_data="right")
+    review._set_winner_text("archived text")
+    review._on_pane_source_changed(app_data=review_module.WINNER, user_data="right")
     assert review._dpg.shown[review_module._R_MINE] is True
     assert review._dpg.shown[review_module._L_MINE] is False
     assert review._dpg.values[review_module._R_MINE] == "archived text"
 
 
-def test_the_pane_opposite_an_editable_one_draws_the_whole_diff(review, dataset_dir) -> None:
+def test_the_pane_opposite_the_winner_draws_the_whole_diff(review, dataset_dir) -> None:
     """An input widget cannot be coloured, so if the left pane held the deletions and the
-    left pane is the editable box, the deletions would be shown nowhere at all."""
+    left pane is the winner's editable box, the deletions would be shown nowhere at all."""
     from pushtotalk import archive
 
     _record_with(dataset_dir, "ptt_20260819_120000_1",
@@ -792,13 +862,13 @@ def test_the_pane_opposite_an_editable_one_draws_the_whole_diff(review, dataset_
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_pane_source_changed(app_data=review_module.MY_TEXT, user_data="left")
-    review._on_pane_source_changed(app_data=review_module.pane_options(review._decodes)[2],
-                                   user_data="right")
-    review._set_my_text("одна ЧЕТЫРЕ три")
+    review._on_pane_source_changed(app_data=review_module.WINNER, user_data="left")
+    review._on_pane_source_changed(app_data="#1", user_data="right")
+    review._set_winner_text("одна ЧЕТЫРЕ три")
     # The right pane holds both the removed word and the added one, in one place.
-    assert "ЧЕТЫРЕ" in "".join(review._dpg.texts)
-    assert "две" in "".join(review._dpg.texts)
+    drawn = "".join(review._dpg.texts)
+    assert "ЧЕТЫРЕ" in drawn
+    assert "две" in drawn
 
 
 def test_typing_never_repaints_the_pane_being_typed_into(review, dataset_dir) -> None:
@@ -810,13 +880,13 @@ def test_typing_never_repaints_the_pane_being_typed_into(review, dataset_dir) ->
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_pane_source_changed(app_data=review_module.MY_TEXT, user_data="left")
+    review._on_pane_source_changed(app_data=review_module.WINNER, user_data="left")
     deleted: list[str] = []
     review._dpg.delete_item = lambda tag, children_only=False: deleted.append(tag)
-    review._on_my_text_changed(app_data="typed", user_data="left")
+    review._on_winner_changed(app_data="typed", user_data="left")
     assert review_module._L_DIFF not in deleted
     assert review_module._R_DIFF in deleted
-    assert review._my_text == "typed"
+    assert review._winner == "typed"
 
 
 def test_copy_puts_a_pane_on_the_clipboard(review, dataset_dir) -> None:
@@ -833,7 +903,12 @@ def test_copy_puts_a_pane_on_the_clipboard(review, dataset_dir) -> None:
     assert review._dpg.clipboard == "archived text"
 
 
-def test_use_as_mine_loads_a_pane_into_the_editable_buffer(review, dataset_dir) -> None:
+def test_taking_an_answer_fills_both_copies_of_the_winner_widget(review,
+                                                                dataset_dir) -> None:
+    """The per-pane "-> mine" button is gone; taking an answer into the winner buffer is
+    the row menu's "Take it and edit" now. What has to stay true is that **both** copies
+    of the editable widget are updated -- there is one buffer and two widgets, one per
+    pane, and the other pane would otherwise show a stale copy the moment it is shown."""
     from pushtotalk import archive
 
     _record_with(
@@ -844,16 +919,15 @@ def test_use_as_mine_loads_a_pane_into_the_editable_buffer(review, dataset_dir) 
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._on_use_as_mine_clicked(user_data="right")
-    assert review._my_text == "the better attempt"
-    # Both copies of the widget, or the other pane would show a stale buffer when shown.
+    review._dpg.click_menu_item(review._run_row_tag(1), "Take it and edit")
+    assert review._winner == "the better attempt"
     assert review._dpg.values[review_module._L_MINE] == "the better attempt"
     assert review._dpg.values[review_module._R_MINE] == "the better attempt"
-    # Loading is not saving.
+    # Loading is not keeping.
     assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] is None
 
 
-def test_the_reference_pane_reads_the_saved_correction(review, dataset_dir) -> None:
+def test_the_winner_pane_reads_what_was_kept(review, dataset_dir) -> None:
     from pushtotalk import archive
 
     _record_with(dataset_dir, "ptt_20260819_120000_1",
@@ -861,10 +935,14 @@ def test_the_reference_pane_reads_the_saved_correction(review, dataset_dir) -> N
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    assert review._pane_text(review_module.REFERENCE) == ""
-    review._set_my_text("the reference")
-    review._on_save_reference_clicked()
-    assert review._pane_text(review_module.REFERENCE) == "the reference"
+    assert review._pane_text(review_module.WINNER) == ""
+    _winner_pane(review)
+    review._set_winner_text("the winner")
+    review._on_make_winner_clicked(user_data="left")
+    assert review._pane_text(review_module.WINNER) == "the winner"
+    assert review._winner_saved == "the winner"
+    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
+        "the winner")
 
 
 def test_varying_keys_names_only_what_actually_differs() -> None:
@@ -889,78 +967,108 @@ def test_settings_summary_says_unknown_rather_than_nothing() -> None:
         "speech_pad_ms=600")
 
 
-def test_populate_runs_hides_audio_source_from_the_settings_diff(review) -> None:
+def test_populate_answers_hides_audio_source_from_the_settings_diff(review) -> None:
     """audio_source is forced to "raw" by review and is not an editable field here at
     all -- its only way of "differing" is against the live decode's "mp3", which is
-    noise next to the separate Capture column that uses the same two words for the
+    noise next to the separate Capture detail that uses the same two words for the
     unrelated question of which file supplied the bytes. This is exactly the reported
-    confusion: every review row showing audio_source="raw" next to a Capture column
+    confusion: every review row showing audio_source="raw" beside a Capture column
     that says mp3 or raw for a different reason."""
+    from pushtotalk import archive
+
+    record = archive.new_record("ptt_20260819_120000_1")
+    for kwargs in ({"text": "a", "source": "live",
+                    "settings": {"audio_source": "mp3", "speech_pad_ms": 500}},
+                   {"text": "b", "source": "review", "asr_ms": 100.0,
+                    "settings": {"audio_source": "raw", "speech_pad_ms": 500}}):
+        archive._fold_decode(record, archive.make_decode(**kwargs))
     review._dpg = _FakeDpg()
-    review._decodes = [
-        {"source": "live", "preset": None, "asr_ms": None, "text": "a",
-         "settings": {"audio_source": "mp3", "speech_pad_ms": 500}},
-        {"source": "review", "preset": None, "asr_ms": 100.0, "text": "b",
-         "settings": {"audio_source": "raw", "speech_pad_ms": 500}},
-    ]
-    review._populate_runs()
+    review._answers = review_module.build_answers(record)
+    review._by_key = {a.key: a for a in review._answers}
+    review._populate_answers()
     assert "audio_source" not in " ".join(review._dpg.texts)
 
 
-def test_populate_runs_still_shows_other_varying_settings(review) -> None:
+def test_populate_answers_still_shows_other_varying_settings(review) -> None:
+    from pushtotalk import archive
+
+    record = archive.new_record("ptt_20260819_120000_1")
+    for kwargs in ({"text": "a", "source": "live",
+                    "settings": {"audio_source": "mp3", "speech_pad_ms": 500}},
+                   {"text": "b", "source": "review", "asr_ms": 100.0,
+                    "settings": {"audio_source": "raw", "speech_pad_ms": 600}}):
+        archive._fold_decode(record, archive.make_decode(**kwargs))
     review._dpg = _FakeDpg()
-    review._decodes = [
-        {"source": "live", "preset": None, "asr_ms": None, "text": "a",
-         "settings": {"audio_source": "mp3", "speech_pad_ms": 500}},
-        {"source": "review", "preset": None, "asr_ms": 100.0, "text": "b",
-         "settings": {"audio_source": "raw", "speech_pad_ms": 600}},
-    ]
-    review._populate_runs()
+    review._answers = review_module.build_answers(record)
+    review._by_key = {a.key: a for a in review._answers}
+    review._populate_answers()
     joined = " ".join(review._dpg.texts)
     assert "audio_source" not in joined
     assert "speech_pad_ms=600" in joined
 
 
-# ---------------------------------------------- the reference, and the row's right-click
-def test_is_reference_matches_exactly_after_a_strip() -> None:
-    assert review_module.is_reference({"text": "the good one"}, "the good one") is True
-    assert review_module.is_reference({"text": " the good one\n"}, "the good one") is True
-    assert review_module.is_reference({"text": "the good one"}, "the good ones") is False
+# ------------------------------------- the kept winner, and the row's right-click
+def _answer(key: str, text: str, *, kind=None, engine=engines.WHISPER):
+    """One `Answer` with only the fields `kept_from`/`default_panes` read."""
+    return review_module.Answer(key=key, kind=kind or review_module.KIND_DECODE,
+                                text=text, engine=engine)
 
 
-def test_is_reference_says_no_when_either_side_is_missing() -> None:
-    """A decode with no text and a recording with no reference are both "nothing to
+def test_kept_from_matches_exactly_after_a_strip() -> None:
+    """With no provenance on file the only fact is the text, compared stripped -- the
+    behaviour `is_reference` had, reached through `kept_from`'s fallback now."""
+    answers = [_answer("#1", " the good one\n"), _answer("#2", "the good ones")]
+    assert review_module.kept_from(answers, "the good one", None) == {"#1"}
+    assert review_module.kept_from(answers, "the good ones", None) == {"#2"}
+
+
+def test_kept_from_marks_nothing_when_either_side_is_missing() -> None:
+    """An answer with no text and a recording with nothing kept are both "nothing to
     match", not a match -- and `correction` is absent on every unreviewed recording."""
-    assert review_module.is_reference({"text": "x"}, None) is False
-    assert review_module.is_reference({}, "x") is False
-    assert review_module.is_reference({"text": None}, None) is False
+    answers = [_answer("#1", "x"), _answer("#2", "")]
+    assert review_module.kept_from(answers, None, None) == set()
+    assert review_module.kept_from(answers, "", None) == set()
+    # An empty answer is never marked, whatever is on the other side.
+    assert review_module.kept_from(answers, "x", None) == {"#1"}
 
 
-def test_reference_text_marks_only_the_matching_decode() -> None:
-    assert review_module.reference_text({"text": "kept"}, "kept") == "ref"
-    assert review_module.reference_text({"text": "not kept"}, "kept") == "—"
+def test_kept_from_marks_only_the_matching_answer() -> None:
+    answers = [_answer("#1", "kept"), _answer("#2", "not kept")]
+    assert review_module.kept_from(answers, "kept", None) == {"#1"}
 
 
-def test_reference_text_marks_every_decode_that_matches() -> None:
-    """Two Runs that produced the same string are both marked: the record stores the
-    reference as text, not as a pointer to the decode it came from, so which one was
-    kept is genuinely not on file. See `is_reference`'s docstring."""
-    decodes = [{"text": "same"}, {"text": "same"}, {"text": "other"}]
-    assert [review_module.reference_text(d, "same") for d in decodes] == [
-        "ref", "ref", "—"]
+def test_kept_from_marks_every_match_but_one_when_the_record_names_it() -> None:
+    """Two Runs that produced the same string were both marked, because the record stored
+    the winner as *text* and which one was kept was genuinely not on file. `winner_from`
+    is that missing fact: given one, exactly the answer it names is marked, and the
+    text-matching fallback is only for records written before it existed (and for a
+    correction typed through `ptt fix`, which has no origin to record).
+    """
+    from pushtotalk import archive
+
+    record = archive.new_record("ptt_20260819_120000_1")
+    first = archive.make_decode("same", source="live")
+    second = archive.make_decode("same", source="review")
+    third = archive.make_decode("other", source="review")
+    for decode in (first, second, third):
+        archive._fold_decode(record, decode)
+    answers = review_module.build_answers(record, winner="same")
+    assert review_module.kept_from(answers, "same", None) == {"#1", "#2"}
+    assert review_module.kept_from(
+        answers, "same", archive.winner_origin(second)) == {"#2"}
 
 
 @pytest.mark.parametrize(
-    ("buffer", "reference", "expected"),
+    ("buffer", "saved", "expected"),
     [
-        ("anything", None, "no reference saved for this recording yet"),
-        ("kept", "kept", "my text is the saved reference"),
-        ("kept\n", "kept", "my text is the saved reference"),
-        ("edited", "kept", "my text differs from the saved reference (unsaved)"),
+        ("anything", None, "nothing kept for this recording yet"),
+        ("kept", "kept", "this is the winner on file"),
+        ("kept\n", "kept", "this is the winner on file"),
+        ("edited", "kept", "edited since it was kept -- not saved"),
     ],
 )
-def test_reference_status(buffer, reference, expected) -> None:
-    assert review_module.reference_status(buffer, reference) == expected
+def test_winner_status(buffer, saved, expected) -> None:
+    assert review_module.winner_status(buffer, saved) == expected
 
 
 def _three_decodes(dataset_dir, stem="ptt_20260819_120000_1"):
@@ -986,16 +1094,18 @@ def with_decodes(review, dataset_dir):
     return review
 
 
-def test_every_decode_row_gets_a_right_click_menu(with_decodes) -> None:
+def test_every_answer_row_gets_a_right_click_menu(with_decodes) -> None:
     review = with_decodes
-    assert sorted(review._dpg.menus) == [review._run_row_tag(i) for i in range(3)]
+    # Four rows: three decodes and the winner, which is always present even with nothing
+    # kept -- so the row that will hold the kept answer is in the place it will appear.
+    assert sorted(review._dpg.menus) == [review._run_row_tag(i) for i in range(4)]
     # Right button, explicitly -- a popup that opened on a left click would swallow the
     # row click instead of offering a menu.
     assert all(kw["mousebutton"] == _FakeDpg.mvMouseButton_Right
                for kw in review._dpg.popup_kwargs.values())
 
 
-def test_rebuilding_the_runs_table_deletes_the_previous_menus(with_decodes) -> None:
+def test_rebuilding_the_answers_table_deletes_the_previous_menus(with_decodes) -> None:
     """`dpg.popup` creates a top-level window plus an item-handler registry bound to the
     row, and neither is a child of the row -- so `delete_item(_RUNS_HOST,
     children_only=True)` leaves both standing. Measured on a real dearpygui 2.3.1
@@ -1004,119 +1114,135 @@ def test_rebuilding_the_runs_table_deletes_the_previous_menus(with_decodes) -> N
     """
     review = with_decodes
     stale = list(review._run_menus)
-    assert len(stale) == 3 and all(all(part for part in pair) for pair in stale)
-    review._populate_runs()
+    assert len(stale) == 4 and all(all(part for part in pair) for pair in stale)
+    review._populate_answers()
     for popup, handlers in stale:
         assert popup in review._dpg.deleted
         assert handlers in review._dpg.deleted
-    assert len(review._run_menus) == 3  # the new ones, not the old ones plus three
+    assert len(review._run_menus) == 4  # the new ones, not the old ones plus four
 
 
-def test_the_menu_offers_the_two_reference_actions_first(with_decodes) -> None:
+def test_the_menu_offers_the_two_winner_actions_first(with_decodes) -> None:
     labels = [item["label"]
               for item in with_decodes._dpg.menu(with_decodes._run_row_tag(2))]
-    assert labels[:2] == ["Make this the reference",
-                          "Convert to reference and edit"]
+    assert labels[:2] == ["Make this the winner", "Take it and edit"]
     assert "Copy text" in labels
     assert "Show in the left pane" in labels
     assert "Show in the right pane" in labels
+    # ...and the winner's own row offers neither: it already is the winner, and "take it
+    # and edit" from the buffer into the buffer is nothing at all.
+    winner_labels = [item["label"]
+                     for item in with_decodes._dpg.menu(with_decodes._run_row_tag(3))]
+    assert "Make this the winner" not in winner_labels
+    assert "Take it and edit" not in winner_labels
 
 
-def test_making_a_decode_the_reference_writes_the_correction(with_decodes,
-                                                             dataset_dir) -> None:
+def test_making_an_answer_the_winner_writes_the_correction(with_decodes,
+                                                           dataset_dir) -> None:
     from pushtotalk import archive
 
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
     record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
     assert record["correction"] == "the good one"
     entry = archive.entry_for(dataset_dir, "ptt_20260819_120000_1")
     assert archive.verdict(entry) == "corrected"
 
 
-def test_making_the_live_transcript_the_reference_reads_as_confirmed(with_decodes,
-                                                                    dataset_dir) -> None:
-    """`archive.verdict`'s three states have to keep meaning what they mean: the decode
+def test_making_the_pasted_answer_the_winner_reads_as_confirmed(with_decodes,
+                                                                dataset_dir) -> None:
+    """`archive.verdict`'s three states have to keep meaning what they mean: the answer
     that *is* the transcript goes through confirm_correct, so the recording reads
-    "confirmed" rather than "corrected"."""
+    "confirmed" rather than "corrected". `archive.set_winner` is a front door over those
+    two and this is the branch reached through it."""
     from pushtotalk import archive
 
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the reference")
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the winner")
     entry = archive.entry_for(dataset_dir, "ptt_20260819_120000_1")
     assert archive.verdict(entry) == "confirmed"
 
 
-def test_making_a_decode_the_reference_goes_through_the_two_archive_functions(
+def test_making_an_answer_the_winner_goes_through_the_two_archive_functions(
     with_decodes, monkeypatch,
 ) -> None:
     """Nothing may reach `correction` except `write_correction`/`confirm_correct` -- they
-    are the one write path both front ends share."""
+    are the one write path every front end shares, and `archive.set_winner` is a door
+    onto them rather than a third way in. Which of the two is chosen is what keeps
+    `verdict`'s "confirmed" and "corrected" meaning different things."""
     calls = []
-    monkeypatch.setattr(review_module.archive, "write_correction",
-                        lambda entry, text: calls.append(("write", text)) or Path("x.json"))
-    monkeypatch.setattr(review_module.archive, "confirm_correct",
-                        lambda entry: calls.append(("confirm",)) or Path("x.json"))
+    monkeypatch.setattr(
+        review_module.archive, "write_correction",
+        lambda entry, text, *, winner_from=None:
+            calls.append(("write", text, winner_from)) or Path("x.json"))
+    monkeypatch.setattr(
+        review_module.archive, "confirm_correct",
+        lambda entry, *, winner_from=None:
+            calls.append(("confirm", None, winner_from)) or Path("x.json"))
     monkeypatch.setattr(review_module.archive, "set_correction",
                         lambda *a, **k: pytest.fail("set_correction called directly"))
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the reference")
-    assert calls == [("write", "the good one"), ("confirm",)]
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    review._dpg.click_menu_item(review._run_row_tag(0), "Make this the winner")
+    assert [(kind, text) for kind, text, _ in calls] == [
+        ("write", "the good one"), ("confirm", None)]
+    # The provenance rides with the text through the same call, so the record can never
+    # hold one without the other.
+    assert calls[0][2] is not None and calls[0][2].get("at")
 
 
-def test_making_a_decode_the_reference_marks_that_row_and_clears_the_previous_one(
+def test_making_an_answer_the_winner_marks_that_row_and_clears_the_previous_one(
     with_decodes,
 ) -> None:
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    assert review._dpg.values[review._run_ref_cell_tag(2)] == "ref"
-    assert review._dpg.values[review._run_ref_cell_tag(1)] == "—"
-    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the reference")
-    assert review._dpg.values[review._run_ref_cell_tag(1)] == "ref"
-    assert review._dpg.values[review._run_ref_cell_tag(2)] == "—"
+    kept = "the winner came from this"
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    assert review._dpg.values[review._cell_tag("note", 2)] == kept
+    assert review._dpg.values[review._cell_tag("note", 1)] != kept
+    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the winner")
+    assert review._dpg.values[review._cell_tag("note", 1)] == kept
+    assert review._dpg.values[review._cell_tag("note", 2)] != kept
 
 
-def test_making_a_decode_the_reference_repaints_the_verdict_not_the_whole_table(
+def test_making_an_answer_the_winner_repaints_the_badge_not_the_whole_table(
     with_decodes,
 ) -> None:
-    """The precedent is `_rating_cell_tag`: repopulating the recordings table would reset
-    the selection and whatever is in "My text"."""
+    """Repopulating the rail would reset the selection and whatever is in the winner
+    pane, so keeping an answer repaints that row's badge and the header line only."""
     review = with_decodes
     review._populate_table()
     # Neither table may be rebuilt, and _reload_keeping_selection must not be reached --
-    # it goes back through _select, which resets "My text".
-    for name in ("_populate_table", "_populate_runs", "_reload_keeping_selection"):
+    # it goes back through _select, which throws the winner buffer away.
+    for name in ("_populate_table", "_populate_answers", "_reload_keeping_selection"):
         setattr(review, name,
                 lambda *a, _n=name, **k: pytest.fail(f"{_n} was called"))
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    assert review._dpg.values[review._verdict_cell_tag(0)] == "corrected"
-    assert "corrected" in review._dpg.values[review_module._SELECTED_LABEL]
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    assert review._dpg.values[review._winner_badge_tag(0)] == "winner"
+    assert "kept" in review._dpg.values[review_module._SELECTED_LABEL]
 
 
-def test_making_a_decode_the_reference_refreshes_the_cached_entry(with_decodes) -> None:
+def test_making_an_answer_the_winner_refreshes_the_cached_entry(with_decodes) -> None:
     """`archive.Entry` carries the record it was built from, so without a re-read
     `entry_correction` would keep answering with the pre-write value -- and the pane
-    pointed at `Reference (saved)` would show the old text."""
+    pointed at the winner would show the old text."""
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    assert review._reference == "the good one"
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    assert review._winner_saved == "the good one"
     assert review_module.archive.entry_correction(review._selected) == "the good one"
-    assert review._pane_text(review_module.REFERENCE) == "the good one"
+    assert review._pane_text(review_module.WINNER) == "the good one"
     # And the row in _visible was repointed too, or the next repopulate paints a stale
     # verdict.
     assert review_module.archive.verdict(review._visible[0][0]) == "corrected"
 
 
-def test_making_a_decode_the_reference_leaves_my_text_on_it(with_decodes) -> None:
+def test_making_an_answer_the_winner_leaves_the_buffer_on_it(with_decodes) -> None:
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    assert review._my_text == "the good one"
-    assert review._dpg.values[review_module._REF_LABEL] == (
-        "my text is the saved reference")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    assert review._winner == "the good one"
+    assert review._dpg.values[review_module._REF_LABEL] == "this is the winner on file"
 
 
-def test_making_an_empty_decode_the_reference_is_refused(review, dataset_dir) -> None:
+def test_making_an_empty_answer_the_winner_is_refused(review, dataset_dir) -> None:
     from pushtotalk import archive
 
     _record_with(dataset_dir, "ptt_20260819_120000_1",
@@ -1125,57 +1251,63 @@ def test_making_an_empty_decode_the_reference_is_refused(review, dataset_dir) ->
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the reference")
+    review._dpg.click_menu_item(review._run_row_tag(1), "Make this the winner")
     assert "empty" in review._dpg.values[review_module._STATUS]
     assert archive.read_record(dataset_dir, "ptt_20260819_120000_1").get(
         "correction") is None
 
 
-def test_a_failed_reference_write_is_reported_not_raised(with_decodes,
-                                                         monkeypatch) -> None:
-    def boom(entry, text):
+def test_a_failed_winner_write_is_reported_not_raised(with_decodes,
+                                                      monkeypatch) -> None:
+    def boom(entry, text, *, winner_from=None):
         raise OSError("the disk is full")
 
     monkeypatch.setattr(review_module.archive, "write_correction", boom)
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    assert "could not save the reference" in review._dpg.values[review_module._STATUS]
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    assert "could not keep it" in review._dpg.values[review_module._STATUS]
+    assert "the disk is full" in review._dpg.values[review_module._STATUS]
 
 
-def test_convert_to_reference_and_edit_does_not_save(with_decodes, dataset_dir) -> None:
+def test_take_it_and_edit_does_not_save(with_decodes, dataset_dir) -> None:
     """The owner's own wording -- "там я уже редактирую" -- so this fills the buffer and
-    stops. Writing first would record a verdict nobody has reached yet."""
+    stops. Writing first would record a decision nobody has reached yet, and would make
+    the difference between the menu's two entries invisible."""
     from pushtotalk import archive
 
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2),
-                                "Convert to reference and edit")
-    assert review._my_text == "the good one"
+    review._dpg.click_menu_item(review._run_row_tag(2), "Take it and edit")
+    assert review._winner == "the good one"
     assert archive.read_record(dataset_dir, "ptt_20260819_120000_1").get(
         "correction") is None
-    assert review._dpg.values[review._run_ref_cell_tag(2)] == "—"
+    assert review._dpg.values[review._cell_tag("note", 2)] != "the winner came from this"
 
 
-def test_convert_to_reference_and_edit_says_it_has_not_saved(with_decodes) -> None:
+def test_take_it_and_edit_says_it_has_not_saved(with_decodes) -> None:
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2),
-                                "Convert to reference and edit")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Take it and edit")
     status = review._dpg.values[review_module._STATUS]
-    assert "not saved yet" in status
+    assert "not kept yet" in status
     assert review._dpg.values[review_module._REF_LABEL] == (
-        "no reference saved for this recording yet")
+        "nothing kept for this recording yet")
 
 
-def test_convert_then_save_writes_what_was_edited(with_decodes, dataset_dir) -> None:
+def test_take_it_and_edit_then_keep_writes_what_was_edited(with_decodes,
+                                                           dataset_dir) -> None:
+    """And the provenance survives the edit: taking an answer *is* choosing the origin,
+    so keeping the edited buffer afterwards records where the words started from rather
+    than losing it."""
     from pushtotalk import archive
 
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2),
-                                "Convert to reference and edit")
-    review._set_my_text("the good one, fixed")
-    review._on_save_reference_clicked()
-    assert archive.read_record(dataset_dir, "ptt_20260819_120000_1")["correction"] == (
-        "the good one, fixed")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Take it and edit")
+    _winner_pane(review)
+    review._set_winner_text("the good one, fixed")
+    review._on_make_winner_clicked(user_data="left")
+    record = archive.read_record(dataset_dir, "ptt_20260819_120000_1")
+    assert record["correction"] == "the good one, fixed"
+    taken = archive.iter_decodes(record)[2]
+    assert archive.read_winner_from(record)["at"] == taken["at"]
 
 
 def test_copy_text_from_the_menu_copies_that_decode(with_decodes) -> None:
@@ -1187,24 +1319,26 @@ def test_copy_text_from_the_menu_copies_that_decode(with_decodes) -> None:
 def test_show_in_a_pane_from_the_menu_points_that_pane_and_the_combo(
     with_decodes,
 ) -> None:
-    """One piece of state, two ways of typing it: the menu sets the same pane label the
-    combo holds, and syncs the combo to it."""
+    """One piece of state, two ways of typing it: the menu sets the same key A and B
+    hold, lights the cell and syncs the combo to it."""
     review = with_decodes
-    label = review_module.decode_label(1, review._decodes[1])
     review._dpg.click_menu_item(review._run_row_tag(1), "Show in the left pane")
-    assert review._left == label
-    assert review._dpg.values[review_module._L_SOURCE] == label
+    assert review._left == "#2"
+    assert review._dpg.values[review_module._L_SOURCE] == "#2"
+    assert review._dpg.values[review._ab_tag("left", 1)] is True
     review._dpg.click_menu_item(review._run_row_tag(2), "Show in the right pane")
-    assert review._right == review_module.decode_label(2, review._decodes[2])
+    assert review._right == "#3"
+    assert review._dpg.values[review_module._R_SOURCE] == "#3"
 
 
-def test_a_left_click_on_a_decode_row_selects_nothing(with_decodes) -> None:
-    """The row is a selectable only because a dpg.popup needs a clickable item. The pane
-    combos stay the one selector (CLAUDE.md's repair-bench decision), so the click clears
-    its own highlight and says where the actions are."""
+def test_a_left_click_on_an_answer_row_selects_nothing(with_decodes) -> None:
+    """The name cell is a selectable only because a dpg.popup needs a clickable item to
+    hang off. A and B are the one mechanism for choosing what is compared, and they are
+    two cells to the left on this very row -- so the click clears its own highlight and
+    says where the actions are."""
     review = with_decodes
     before = (review._left, review._right)
-    review._on_run_row_clicked(user_data=1)
+    review._on_answer_row_clicked(user_data=1)
     assert (review._left, review._right) == before
     assert review._dpg.values[review._run_row_tag(1)] is False
     assert "right-click" in review._dpg.values[review_module._STATUS]
@@ -1212,12 +1346,12 @@ def test_a_left_click_on_a_decode_row_selects_nothing(with_decodes) -> None:
 
 def test_a_menu_item_whose_row_is_gone_is_reported_not_indexed(with_decodes) -> None:
     review = with_decodes
-    review._decodes = review._decodes[:1]
-    review._on_make_reference_clicked(user_data=2)
+    review._answers = review._answers[:1]
+    review._on_make_winner_row_clicked(user_data=2)
     assert "no longer on screen" in review._dpg.values[review_module._STATUS]
 
 
-def test_the_ref_column_marks_the_saved_reference_on_a_fresh_selection(
+def test_the_notes_cell_marks_the_kept_answer_on_a_fresh_selection(
     review, dataset_dir,
 ) -> None:
     from pushtotalk import archive
@@ -1227,40 +1361,39 @@ def test_the_ref_column_marks_the_saved_reference_on_a_fresh_selection(
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
-    assert review._dpg.values[review._run_ref_cell_tag(2)] == "ref"
-    assert review._dpg.values[review._run_ref_cell_tag(0)] == "—"
+    assert review._dpg.values[review._cell_tag("note", 2)] == "the winner came from this"
+    assert review._dpg.values[review._cell_tag("note", 0)] != "the winner came from this"
 
 
 # ------------------------------------------------------- the indicator and the way back
-def test_typing_in_my_text_flips_the_indicator_to_unsaved(with_decodes) -> None:
+def test_typing_in_the_winner_pane_flips_the_indicator_to_unsaved(with_decodes) -> None:
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    review._on_my_text_changed(app_data="the good one plus a word", user_data="left")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    review._on_winner_changed(app_data="the good one plus a word", user_data="left")
     assert review._dpg.values[review_module._REF_LABEL] == (
-        "my text differs from the saved reference (unsaved)")
+        "edited since it was kept -- not saved")
 
 
-def test_revert_puts_the_saved_reference_back(with_decodes) -> None:
+def test_revert_puts_the_kept_winner_back(with_decodes) -> None:
     review = with_decodes
-    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the reference")
-    review._set_my_text("something else entirely")
-    review._on_revert_reference_clicked()
-    assert review._my_text == "the good one"
-    assert review._dpg.values[review_module._REF_LABEL] == (
-        "my text is the saved reference")
+    review._dpg.click_menu_item(review._run_row_tag(2), "Make this the winner")
+    review._set_winner_text("something else entirely")
+    review._on_revert_winner_clicked()
+    assert review._winner == "the good one"
+    assert review._dpg.values[review_module._REF_LABEL] == "this is the winner on file"
 
 
-def test_revert_with_nothing_saved_says_so_and_keeps_the_buffer(with_decodes) -> None:
+def test_revert_with_nothing_kept_says_so_and_keeps_the_buffer(with_decodes) -> None:
     review = with_decodes
-    review._set_my_text("half typed")
-    review._on_revert_reference_clicked()
-    assert review._my_text == "half typed"
+    review._set_winner_text("half typed")
+    review._on_revert_winner_clicked()
+    assert review._winner == "half typed"
     assert "nothing to revert to" in review._dpg.values[review_module._STATUS]
 
 
 def test_revert_with_nothing_selected_says_so(review) -> None:
     review._dpg = _FakeDpg()
-    review._on_revert_reference_clicked()
+    review._on_revert_winner_clicked()
     assert "nothing selected" in review._dpg.values[review_module._STATUS]
 
 
@@ -1405,7 +1538,11 @@ def test_run_points_the_right_pane_at_the_new_decode(ready_to_run) -> None:
     ready_to_run._on_run_clicked()
     ready_to_run._join_run()
     assert ready_to_run._left == left_before
-    assert ready_to_run._right.startswith(f"#{len(ready_to_run._decodes)}")
+    produced = [a for a in ready_to_run._answers
+                if a.kind == review_module.KIND_DECODE][-1]
+    assert produced.key == "#2"
+    assert produced.text == "the re-run transcript"
+    assert ready_to_run._right == produced.key
     assert "decoded in" in ready_to_run._dpg.values[review_module._STATUS]
 
 
@@ -1971,11 +2108,13 @@ def test_nothing_listening_means_this_process_builds_the_window(monkeypatch) -> 
 
 
 # ------------------------------------------------------------------ rating
-def test_a_rating_button_writes_the_rating_and_repaints_both_places(
+def test_a_rating_button_writes_the_rating_and_repaints_the_label(
     review, dataset_dir,
 ) -> None:
-    """The label next to the buttons and that row's own cell in the table -- one cell,
-    not a full repopulate, which would reset the selection and the editable text."""
+    """One label, not a full repopulate -- which would reset the selection and the winner
+    buffer. There is nowhere else to repaint: the rail carries no rating, because a rating
+    is a judgement about the recording in front of you rather than something to scan a
+    list for."""
     _make_pair(dataset_dir, "ptt_20260819_120000_1", text="hello there")
     review._reload()
     review._dpg = _FakeDpg()
@@ -1987,7 +2126,6 @@ def test_a_rating_button_writes_the_rating_and_repaints_both_places(
     from pushtotalk import archive
     assert archive.read_rating(review._selected) == "ideal"
     assert review._dpg.values[review_module._RATING_LABEL] == "ideal"
-    assert review._dpg.values[review._rating_cell_tag(0)] == "ideal"
 
 
 def test_rating_with_nothing_selected_says_so_instead_of_raising(review) -> None:
@@ -2095,27 +2233,25 @@ def test_the_hint_reports_a_target_that_has_gone_away() -> None:
 # ---- absorbing it, and the refresh
 def _built_dpg(**values):
     """A fake dpg that already "has" the widgets `_refresh_apply` needs to exist."""
-    base = {review_module._APPLY_HINT: "", review_module._L_APPLY: "",
-            review_module._R_APPLY: ""}
+    base = {review_module._APPLY_HINT: "", review_module._APPLY_BTN: ""}
     base.update(values)
     return _FakeDpg(base)
 
 
-def test_absorbing_an_armed_payload_enables_both_buttons(review, monkeypatch) -> None:
+def test_absorbing_an_armed_payload_enables_the_button(review, monkeypatch) -> None:
     _alive(monkeypatch)
     review._dpg = _built_dpg()
-    review._my_text = "какой-то текст"
-    review._left = review._right = review_module.MY_TEXT
+    review._winner = "какой-то текст"
+    review._left = review._right = review_module.WINNER
 
     review._absorb_payload(_armed())
 
     assert review._apply_target.hwnd == 4242
-    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is True
-    assert review._dpg.configured[review_module._R_APPLY]["enabled"] is True
+    assert review._dpg.configured[review_module._APPLY_BTN]["enabled"] is True
     assert "Untitled - Notepad" in review._dpg.values[review_module._APPLY_HINT]
 
 
-def test_absorbing_an_unarmed_payload_disables_them_and_says_why(
+def test_absorbing_an_unarmed_payload_disables_it_and_says_why(
         review, monkeypatch) -> None:
     _alive(monkeypatch)
     review._dpg = _built_dpg()
@@ -2124,7 +2260,7 @@ def test_absorbing_an_unarmed_payload_disables_them_and_says_why(
     review._absorb_payload({"armed": False, "reason": "focus has moved"})
 
     assert review._apply_target is None
-    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is False
+    assert review._dpg.configured[review_module._APPLY_BTN]["enabled"] is False
     assert "focus has moved" in review._dpg.values[review_module._APPLY_HINT]
 
 
@@ -2138,22 +2274,28 @@ def test_a_payload_that_says_nothing_leaves_the_target_alone(review, monkeypatch
     assert review._apply_target is not None
 
 
-def test_an_empty_pane_disables_only_that_side(review, monkeypatch) -> None:
+def test_an_empty_pane_disables_the_button(review, monkeypatch) -> None:
+    """Apply always takes B, so it is B that decides -- a companion that failed is a row
+    worth seeing and a pane there is nothing to paste from. Moving B onto an answer that
+    does have text enables it again, with no other state touched."""
     _alive(monkeypatch)
     review._dpg = _built_dpg()
     review._apply_target = review_module.ApplyTarget(4242, "Code", 5, None)
-    review._left = review_module.MY_TEXT
-    review._my_text = ""                       # the editable pane is empty
-    review._right = review_module.REFERENCE
-    review._selected = None                    # so REFERENCE is empty too
+    failed = review_module.Answer(key="[gigaam-v3]",
+                                  kind=review_module.KIND_COMPANION, text="",
+                                  engine=engines.GIGAAM)
+    review._answers = [failed]
+    review._by_key = {failed.key: failed}
+    review._left = review_module.WINNER
+    review._winner = "теперь есть текст"
+    review._right = failed.key                 # B is the failed companion: nothing to say
 
     review._refresh_apply()
-    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is False
+    assert review._dpg.configured[review_module._APPLY_BTN]["enabled"] is False
 
-    review._my_text = "теперь есть текст"
+    review._right = review_module.WINNER       # B is the winner, which has text
     review._refresh_apply()
-    assert review._dpg.configured[review_module._L_APPLY]["enabled"] is True
-    assert review._dpg.configured[review_module._R_APPLY]["enabled"] is False
+    assert review._dpg.configured[review_module._APPLY_BTN]["enabled"] is True
 
 
 def test_refreshing_before_the_window_is_built_does_nothing(review) -> None:
@@ -2213,8 +2355,8 @@ def _apply_ready(review, monkeypatch, *, text: str = "исправленный �
     _alive(monkeypatch)
     review._dpg = _built_dpg()
     review._apply_target = review_module.ApplyTarget(4242, "Code", 12, "ptt_1")
-    review._left = review_module.MY_TEXT
-    review._my_text = text
+    review._left = review_module.WINNER
+    review._winner = text
     sent = []
     monkeypatch.setattr(review_module.reviewipc, "send_apply",
                         lambda t, **kw: sent.append((t, kw)) or {"ok": True, "chars": len(t),
@@ -2239,11 +2381,12 @@ def test_apply_sends_the_right_panes_text_when_the_right_button_is_pressed(
     """One button per pane, deliberately: the two panes are usually a reference and an
     attempt, so which one is being applied is the whole question."""
     sent = _apply_ready(review, monkeypatch)
-    review._right = review_module.REFERENCE
-    review._selected = None
-    review._pane_text = lambda label: ("правая панель"
-                                       if label == review_module.REFERENCE
-                                       else review._my_text)
+    theirs = review_module.Answer(key="[gigaam-v3]",
+                                  kind=review_module.KIND_COMPANION,
+                                  text="правая панель", engine=engines.GIGAAM)
+    review._answers = [theirs]
+    review._by_key = {theirs.key: theirs}
+    review._right = theirs.key
 
     review._on_apply_clicked(user_data="right")
 
@@ -2315,8 +2458,9 @@ def test_a_successful_apply_re_arms_from_the_response(review, monkeypatch) -> No
 
 
 def test_apply_never_writes_a_correction(review, monkeypatch) -> None:
-    """"Save as Reference" and "Mark correct as-is" stay the only two ways a verdict is
-    recorded."""
+    """Keeping a winner is the only thing that records a verdict; pasting a repair into
+    an editor is not a decision about the transcript. `set_winner` is guarded too, since
+    it is the front door the review window now writes through."""
     _apply_ready(review, monkeypatch)
 
     def fail(*a, **kw):
@@ -2324,6 +2468,7 @@ def test_apply_never_writes_a_correction(review, monkeypatch) -> None:
 
     monkeypatch.setattr(review_module.archive, "write_correction", fail)
     monkeypatch.setattr(review_module.archive, "confirm_correct", fail)
+    monkeypatch.setattr(review_module.archive, "set_winner", fail)
 
     review._on_apply_clicked(user_data="left")
 
@@ -2366,7 +2511,7 @@ def test_findings_text_of_nothing_is_empty() -> None:
     assert review_module.findings_text([]) == ""
 
 
-# ------------------------------------------------------------------ the decode order on screen
+# ------------------------------------------------------------ the order on screen
 # The bug reported 2026-09-10, in one sentence: a record groups its decodes by
 # (preset, settings) and folds a repeat into the run it belongs to, so the flat list's
 # *last* element is not the newest attempt -- and this window read it as though it were.
@@ -2402,7 +2547,7 @@ def test_decode_index_at_of_something_not_there_is_none(at) -> None:
     assert review_module.decode_index_at([{"at": "2026-09-10T17:28:31"}], at) is None
 
 
-def test_the_runs_table_is_in_time_order_not_storage_order(
+def test_the_answers_table_is_in_time_order_not_storage_order(
     ready_to_run, dataset_dir,
 ) -> None:
     """Three Runs: one arm, a second arm, then back to the first. The third folds into
@@ -2425,9 +2570,11 @@ def test_the_runs_table_is_in_time_order_not_storage_order(
     # The trap this test exists for: in storage order the newest attempt is not last.
     assert stored[-1]["settings"]["vad_filter"] is False
     assert max(stored, key=lambda d: d["at"])["settings"]["vad_filter"] is True
-    # On screen it is.
-    ats = [d["at"] for d in run._decodes]
+    # On screen it is, and the keys number the rows in that order.
+    decodes = [a for a in run._answers if a.kind == review_module.KIND_DECODE]
+    ats = [a.at for a in decodes]
     assert ats == sorted(ats)
+    assert [a.key for a in decodes] == ["#1", "#2", "#3", "#4"]
 
 
 def test_run_points_the_right_pane_at_its_own_decode_not_the_last_stored_one(
@@ -2436,6 +2583,8 @@ def test_run_points_the_right_pane_at_its_own_decode_not_the_last_stored_one(
     """Reported from ordinary use: seven Runs on one recording, and after the fourth the
     right pane showed an empty `vad_filter=False` decode every time instead of the text
     just produced -- `_poll_run` took `_decodes[-1]` as "the one just asked about"."""
+    from pushtotalk import archive
+
     run = ready_to_run
     run._on_run_clicked()
     run._join_run()
@@ -2446,13 +2595,16 @@ def test_run_points_the_right_pane_at_its_own_decode_not_the_last_stored_one(
     run._on_run_clicked()
     run._join_run()
 
-    newest = max(run._decodes, key=lambda d: d["at"])
-    index = run._decodes.index(newest)
-    assert run._right == review_module.decode_label(index, newest)
+    stored = archive.iter_decodes(archive.read_record(run._data_dir,
+                                                      "ptt_20260819_120000_1"))
+    newest = max(stored, key=lambda d: d["at"])
     assert newest["settings"]["vad_filter"] is True
-    # And the status line names that decode's own number, not the row count of a list it
-    # was never at the end of.
-    assert f"#{index + 1} " in run._dpg.values[review_module._STATUS]
+    produced = next(a for a in run._answers if a.at == newest["at"])
+    assert run._right == produced.key
+    # And the status line names that answer, not the row count of a list it was never at
+    # the end of.
+    assert review_module.answer_caption(produced) in run._dpg.values[
+        review_module._STATUS]
 
 
 def test_a_run_whose_decode_cannot_be_found_still_points_at_a_row(ready_to_run) -> None:
@@ -2464,8 +2616,9 @@ def test_a_run_whose_decode_cannot_be_found_still_points_at_a_row(ready_to_run) 
     run._run_thread.join(5)
     run._run.decode_at = "not a timestamp any decode has"
     run._poll_run()
-    assert run._right == review_module.decode_label(
-        len(run._decodes) - 1, run._decodes[-1])
+    last_decode = [a for a in run._answers
+                   if a.kind == review_module.KIND_DECODE][-1]
+    assert run._right == last_decode.key
     assert "decoded in" in run._dpg.values[review_module._STATUS]
 
 
@@ -2493,11 +2646,12 @@ def test_an_external_source_is_offered_as_a_pane_and_resolves_to_its_text(
     review._select(0)
 
     options = review._dpg.configured[review_module._L_SOURCE]["items"]
-    assert "[gigaam-v3]" in options
-    # With the fixed entries, not appended after the decodes: its label does not move
-    # when a Run appends one.
-    assert options[:3] == [review_module.MY_TEXT, review_module.REFERENCE, "[gigaam-v3]"]
+    assert options == ["#1", "#2", "#3", "[gigaam-v3]", review_module.WINNER]
     assert review._pane_text("[gigaam-v3]") == "their answer"
+    # Its key is the source's name, not a position, so a Run appending a decode cannot
+    # move it -- which is what lets a pane pointed at it survive one.
+    assert review._answers[3].key == "[gigaam-v3]"
+    assert review._answers[3].kind == review_module.KIND_EXTERNAL
 
 
 def test_a_source_with_nothing_for_this_recording_offers_no_pane(
@@ -2514,23 +2668,35 @@ def test_a_source_with_nothing_for_this_recording_offers_no_pane(
 
 def test_with_an_external_source_the_panes_default_to_ours_against_theirs(
         review, dataset_dir, external_dir) -> None:
-    """The whole point of paging through the archive with one of these on disk: our best
-    answer on the left, theirs on the right, no click per recording."""
+    """The whole point of paging through the archive with one of these on disk: our
+    answer on the left, theirs on the right, no click per recording. The right-hand rule
+    is literally "the first answer from a different engine", which is what picks it out
+    of the three Whisper attempts sitting in between."""
     _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
     _three_decodes(dataset_dir)
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
 
-    live = next(i for i, d in enumerate(review._decodes) if d.get("source") == "live")
-    assert review._left == review_module.decode_label(live, review._decodes[live])
+    pasted = next(a for a in review._answers
+                  if a.role == review_module.ROLE_PASTED)
+    assert review._left == pasted.key == "#1"
     assert review._right == "[gigaam-v3]"
 
 
-def test_a_saved_reference_is_what_the_left_pane_defaults_to(
+def test_a_kept_winner_is_what_the_left_pane_defaults_to(
         review, dataset_dir, external_dir) -> None:
-    """"Our best transcription, or the only one there is" -- the reference when there is
-    one, the live decode when there is not."""
+    """"Our best transcription, or the only one there is" -- the winner when one is kept,
+    the answer that was pasted when there is not.
+
+    And the right pane still finds the *other* engine, which is the case this rule exists
+    for and the one it got wrong at first: the winner carries no engine of its own, so
+    "a different engine" is measured against the engine that pasted rather than against
+    the left pane's own -- otherwise "different from nothing" matched the pasted answer
+    and the second engine was never offered, precisely when the owner had already decided
+    and opening the window means comparing what they kept against what the other engine
+    said.
+    """
     from pushtotalk import archive
 
     _external(external_dir, "gigaam-v3", {"ptt_20260819_120000_1": "their answer"})
@@ -2540,24 +2706,25 @@ def test_a_saved_reference_is_what_the_left_pane_defaults_to(
     review._dpg = _FakeDpg()
     review._select(0)
 
-    assert review._left == review_module.REFERENCE
+    assert review._left == review_module.WINNER
     assert review._pane_text(review._left) == "what I actually said"
     assert review._right == "[gigaam-v3]"
 
 
 def test_without_an_external_source_the_defaults_are_unchanged(
         review, dataset_dir) -> None:
-    """No sidecar on disk is the normal state, and it must behave exactly as before:
-    live decode on the left, newest attempt on the right."""
+    """No sidecar on disk is the normal state, and it must behave as the repair bench
+    always did: the pasted answer on the left, the newest attempt on the right."""
     _three_decodes(dataset_dir)
     review._reload()
     review._dpg = _FakeDpg()
     review._select(0)
 
-    live = next(i for i, d in enumerate(review._decodes) if d.get("source") == "live")
-    assert review._left == review_module.decode_label(live, review._decodes[live])
-    assert review._right == review_module.decode_label(
-        len(review._decodes) - 1, review._decodes[-1])
+    decodes = [a for a in review._answers
+               if a.kind == review_module.KIND_DECODE]
+    pasted = next(a for a in decodes if a.role == review_module.ROLE_PASTED)
+    assert review._left == pasted.key
+    assert review._right == decodes[-1].key == "#3"
 
 
 def test_the_summary_line_carries_the_two_decode_times(
@@ -2578,8 +2745,9 @@ def test_the_summary_line_carries_the_two_decode_times(
     assert "5.68s -> 1.56s" in summary
 
 
-def test_a_reference_has_no_decode_time_to_show(review, dataset_dir, external_dir) -> None:
-    """An em dash rather than a number: a reference is something a person decided on, not
+def test_the_winner_has_no_decode_time_to_show(review, dataset_dir,
+                                               external_dir) -> None:
+    """An em dash rather than a number: the winner is something a person decided on, not
     a decode with a duration."""
     from pushtotalk import archive
 
@@ -2592,6 +2760,11 @@ def test_a_reference_has_no_decode_time_to_show(review, dataset_dir, external_di
     review._dpg = _FakeDpg()
     review._select(0)
 
+    assert review._left == review_module.WINNER
+    assert review._pane_ms(review_module.WINNER) is None
+    # The other engine's benchmark is what the right pane finds, so the timing note
+    # carries its time and not the Whisper decode's.
+    assert review._right == "[gigaam-v3]"
     assert "— -> 1.56s" in review._dpg.values[review_module._DIFF_SUMMARY]
 
 
@@ -3090,3 +3263,454 @@ def test_the_freshly_built_window_already_has_the_newest_recording_selected(
     assert review._selected.stem == "ptt_20260819_130000_1"
     assert review._selected_index == 0
     assert dpg.values[review._row_tag(0)] is True    # the row is actually lit
+
+
+# ------------------------------------------------------- answers: the one shape
+# `build_answers` is what replaced three parallel ideas of "a text for this recording"
+# (the decodes table, the pane combo's fixed entries, and an editable buffer with no
+# provenance at all). These tests are the contract for the order, the roles and the
+# winner's own provenance; nothing here touches Dear PyGui.
+
+def _answers_record(*, paste_engine=None, decodes=(), companions=()):
+    """A record built through the real archive constructors, so the shapes under test are
+    the shapes `app.py` and the review Run actually write."""
+    record = archive.new_record("ptt_20260913_124705_7", duration_s=8.4)
+    if paste_engine is not None:
+        record["paste_engine"] = paste_engine
+    made = []
+    for kwargs in decodes:
+        decode = archive.make_decode(**kwargs)
+        archive._fold_decode(record, decode)
+        made.append(decode)
+    for kwargs in companions:
+        companion = archive.make_companion(**kwargs)
+        record["companions"].append(companion)
+        made.append(companion)
+    return record, made
+
+
+_LIVE = {"text": "davai zakommitim izmeneniya", "source": "live", "asr_ms": 5680.0}
+_RERUN = {"text": "Davai zakommitim izmeneniya.", "source": "review",
+          "preset": "pad600", "asr_ms": 6020.0}
+_GIGA = {"engine": "gigaam-v3", "text": "Davai zakommitim izmeneniya.",
+         "asr_ms": 1560.0}
+
+
+def test_answers_run_pasted_then_companions_then_reruns_then_bench_then_winner() -> None:
+    record, _ = _answers_record(decodes=[_LIVE, _RERUN], companions=[_GIGA])
+    keys = [a.key for a in review_module.build_answers(
+        record, externals=[("other-engine", "third answer", 900.0)])]
+    assert keys == ["#1", "[gigaam-v3]", "#2", "[other-engine]", "Winner"]
+
+
+def test_the_live_whisper_decode_is_the_pasted_one_by_default() -> None:
+    record, _ = _answers_record(decodes=[_LIVE], companions=[_GIGA])
+    by_key = {a.key: a for a in review_module.build_answers(record)}
+    assert by_key["#1"].role == review_module.ROLE_PASTED
+    assert by_key["[gigaam-v3]"].role == review_module.ROLE_COMPANION
+
+
+def test_the_companion_is_the_pasted_one_when_it_is_the_paste_engine() -> None:
+    """With `paste_engine: "gigaam-v3"` the decode in `runs` is Whisper's and the text
+    that reached the caret is the companion's -- the review window has to say so, or it
+    points at the wrong answer for the recording that came out wrong."""
+    record, _ = _answers_record(
+        paste_engine="gigaam-v3", decodes=[_LIVE], companions=[_GIGA])
+    answers = review_module.build_answers(record)
+    by_key = {a.key: a for a in answers}
+    assert by_key["[gigaam-v3]"].role == review_module.ROLE_PASTED
+    assert by_key["#1"].role == review_module.ROLE_COMPANION
+    # ...and the pasted one sorts first, because it is the reason the window is open.
+    assert answers[0].key == "[gigaam-v3]"
+
+
+def test_a_decodes_key_does_not_move_when_a_run_appends_another() -> None:
+    """A comparison has to survive a Run. The number comes from `in_time_order`, where
+    appending is always at the end -- the property that makes the 2026-09-10 bug ("the
+    rows just stopped") impossible to reintroduce by adding answers."""
+    record, _ = _answers_record(decodes=[_LIVE])
+    before = review_module.build_answers(record)[0]
+    archive._fold_decode(record, archive.make_decode(**_RERUN))
+    after = {a.key: a for a in review_module.build_answers(record)}
+    assert after["#1"].text == before.text
+    assert "#2" in after
+
+
+def test_a_companion_that_failed_is_a_row_with_its_reason() -> None:
+    """Saying nothing would read as "that engine was never enabled", which is a different
+    fact about the machine -- `make_companion` records the reason precisely so the two can
+    be told apart."""
+    record, _ = _answers_record(companions=[
+        {"engine": "gigaam-v3", "text": "", "error": "weights not installed"}])
+    answer = review_module.build_answers(record)[0]
+    assert answer.key == "[gigaam-v3]"
+    assert answer.empty
+    assert "weights not installed" in answer.note
+
+
+def test_a_benchmark_file_does_not_shadow_the_live_companion_of_the_same_name() -> None:
+    """`logs/external/gigaam-v3.jsonl` is the benchmark of the very engine that now runs
+    beside every dictation: two different answers under one name, decoded from different
+    bytes by different builds. Both stay reachable and the *live* one keeps the plain
+    label, because it is this recording's own."""
+    record, _ = _answers_record(decodes=[_LIVE], companions=[_GIGA])
+    answers = review_module.build_answers(
+        record, externals=[("gigaam-v3", "the benchmark's answer", 1600.0)])
+    keys = [a.key for a in answers]
+    assert "[gigaam-v3]" in keys and "[gigaam-v3 (bench)]" in keys
+    by_key = {a.key: a for a in answers}
+    assert by_key["[gigaam-v3]"].text == _GIGA["text"]
+    assert by_key["[gigaam-v3 (bench)]"].text == "the benchmark's answer"
+
+
+def test_the_winner_row_is_last_and_says_when_nothing_is_kept() -> None:
+    record, _ = _answers_record(decodes=[_LIVE])
+    answers = review_module.build_answers(record)
+    assert answers[-1].key == review_module.WINNER
+    assert answers[-1].empty
+    assert answers[-1].note == "nothing kept yet"
+
+
+def test_the_winner_names_the_answer_it_was_taken_from_and_counts_the_edits() -> None:
+    record, made = _answers_record(decodes=[_LIVE], companions=[_GIGA])
+    companion = made[-1]
+    winner = _GIGA["text"].replace("izmeneniya", "izmeneniya v git")
+    answers = review_module.build_answers(
+        record, winner=winner,
+        winner_from={"kind": "companion", "engine": "gigaam-v3",
+                     "at": companion["at"]})
+    row = answers[-1]
+    assert "[gigaam-v3]" in row.detail
+    assert row.note.startswith("+2")          # "v" and "git" added, nothing else
+
+
+def test_a_winner_taken_as_it_stands_reports_no_edits() -> None:
+    record, made = _answers_record(companions=[_GIGA])
+    answers = review_module.build_answers(
+        record, winner=_GIGA["text"],
+        winner_from={"kind": "companion", "engine": "gigaam-v3",
+                     "at": made[0]["at"]})
+    assert answers[-1].note == "no edits"
+
+
+def test_a_winner_whose_origin_is_gone_says_so_rather_than_counting() -> None:
+    """An origin that cannot be found is a real state -- a hand-edited or truncated record
+    can name an answer it no longer holds -- and it must not be confused with "taken as it
+    stands", which is what counting against nothing would look like."""
+    record, _ = _answers_record(decodes=[_LIVE])
+    answers = review_module.build_answers(
+        record, winner="something kept",
+        winner_from={"kind": "decode", "at": "2020-01-01T00:00:00.000000"})
+    assert "no longer on file" in answers[-1].detail
+    assert answers[-1].note == "kept, origin not recorded"
+
+
+def test_a_winner_with_no_provenance_does_not_claim_zero_edits() -> None:
+    record, _ = _answers_record(decodes=[_LIVE])
+    answers = review_module.build_answers(record, winner="typed by hand")
+    assert answers[-1].detail == ""
+    assert answers[-1].note == "kept, origin not recorded"
+
+
+def test_the_winner_key_cannot_collide_with_an_answer_of_that_text() -> None:
+    """The old fixed entries had the same rule and the same test: a decode's key starts
+    with "#" and an engine's is bracketed, so a transcript that happens to read "Winner"
+    is still a distinct row."""
+    record, _ = _answers_record(decodes=[{"text": review_module.WINNER,
+                                          "source": "live"}])
+    keys = [a.key for a in review_module.build_answers(record)]
+    assert keys.count(review_module.WINNER) == 1
+    assert keys[0] == "#1"
+
+
+def test_every_shipped_engine_has_its_own_colour_and_an_unknown_one_is_neutral() -> None:
+    """A name from a newer build's settings.json is a legitimate thing to meet (see
+    `settings.effective_engines`, which drops one rather than failing); it has to read as
+    "no colour for this" rather than borrow another engine's."""
+    seen = {review_module.engine_color(name) for name in engines.NAMES}
+    assert len(seen) == len(engines.NAMES)
+    assert review_module.NEUTRAL_COLOR not in seen
+    assert review_module.engine_color("from-a-newer-build") == review_module.NEUTRAL_COLOR
+
+
+# ------------------------------------------- running an engine that is not Whisper
+# Re-running the companion engine from this window is new capability, not layout: its
+# answer is filed as a companion (a run's `settings` block is faster-whisper's options
+# and another engine has none), and several attempts by one engine have to stay on
+# screen as separate rows.
+
+class _FakeCompanionEngine:
+    """Enough of `engines.Engine` for the review Run. Never loads anything."""
+
+    def __init__(self, segments=("из другой модели",)) -> None:
+        self.segments = list(segments)
+        self.loads = 0
+        self.decodes = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.loads > 0
+
+    def load(self) -> float:
+        self.loads += 1
+        return 0.0
+
+    def unload(self) -> bool:
+        return True
+
+    def transcribe(self, audio, **kwargs):
+        self.decodes += 1
+        return list(self.segments)
+
+    def effective_options(self) -> dict:
+        return {"threads": 4}
+
+
+def _companion_run(review, dataset_dir, stem, engine_name="gigaam-v3",
+                   segments=("из другой модели",)):
+    """Drive the real `_run_companion` with a fake engine and return (run, engine)."""
+    fake = _FakeCompanionEngine(segments)
+    review._companion_engines[engine_name] = fake
+    run = review_module._Run(
+        stem=stem, overrides={}, preset=None,
+        audio=np.ones(16000, dtype=np.float32), speech_seconds=1.0,
+        rtf=None, capture_source="archived_mp3", engine=engine_name)
+    review._run_companion(run)
+    return run, fake
+
+
+def test_a_second_attempt_by_one_engine_gets_its_own_row() -> None:
+    """A companion used to arrive once per dictation, so "the newest for this engine" was
+    the whole of it. Re-running makes that false, and a second attempt replacing the first
+    on screen while both sit in the record is the 2026-09-10 bug one layer along."""
+    record, _ = _answers_record(companions=[
+        dict(engine="gigaam-v3", text="first answer"),
+        dict(engine="gigaam-v3", text="second answer", source="review"),
+    ])
+    answers = review_module.build_answers(record)
+    keys = [a.key for a in answers if a.kind == review_module.KIND_COMPANION]
+    assert keys == ["[gigaam-v3]", "[gigaam-v3 #2]"]
+    by_key = {a.key: a for a in answers}
+    assert by_key["[gigaam-v3]"].text == "first answer"
+    assert by_key["[gigaam-v3 #2]"].text == "second answer"
+
+
+def test_a_companion_from_a_review_run_reads_as_a_re_run() -> None:
+    """Role is what it *was* to the recording, not which engine made it: one ran beside
+    the dictation, the other was asked for afterwards in this window."""
+    record, _ = _answers_record(companions=[
+        dict(engine="gigaam-v3", text="beside the dictation"),
+        dict(engine="gigaam-v3", text="asked for here", source="review"),
+    ])
+    by_key = {a.key: a for a in review_module.build_answers(record)}
+    assert by_key["[gigaam-v3]"].role == review_module.ROLE_COMPANION
+    assert by_key["[gigaam-v3 #2]"].role == review_module.ROLE_RERUN
+
+
+def test_running_another_engine_files_a_companion_and_leaves_runs_alone(
+        review, dataset_dir) -> None:
+    """A run's `settings` block *is* `asr.Engine.effective_options()`, so another engine's
+    answer cannot be a run without misleading every reader of the record -- the same
+    argument that made `companions` a flat list beside `runs` in schema 3."""
+    stem = "ptt_20260819_120000_1"
+    _record_with(dataset_dir, stem,
+                 archive.make_decode("что было вставлено", source="live"))
+    before = archive.read_record(dataset_dir, stem)
+
+    run, fake = _companion_run(review, dataset_dir, stem)
+
+    assert fake.decodes == 1 and run.error is None
+    after = archive.read_record(dataset_dir, stem)
+    assert len(archive.iter_decodes(after)) == len(archive.iter_decodes(before))
+    companions = archive.iter_companions(after)
+    assert len(companions) == 1
+    assert companions[0]["engine"] == "gigaam-v3"
+    assert companions[0]["source"] == "review"
+    assert companions[0]["text"] == "из другой модели"
+
+
+def test_running_another_engine_loads_it_once_and_keeps_it(review,
+                                                           dataset_dir) -> None:
+    """The same bargain the Whisper engine makes, at a twentieth of the memory: load on
+    the first Run that asks, keep it for the life of the process."""
+    stem = "ptt_20260819_120000_1"
+    _record_with(dataset_dir, stem, archive.make_decode("текст", source="live"))
+    fake = _FakeCompanionEngine()
+    monkey = {"made": 0}
+
+    def create(name):
+        monkey["made"] += 1
+        return fake
+
+    original = review_module.engines.create
+    review_module.engines.create = create
+    try:
+        for _ in range(2):
+            run = review_module._Run(
+                stem=stem, overrides={}, preset=None,
+                audio=np.ones(16000, dtype=np.float32), speech_seconds=1.0,
+                rtf=None, capture_source="archived_mp3", engine="gigaam-v3")
+            review._run_companion(run)
+    finally:
+        review_module.engines.create = original
+
+    assert monkey["made"] == 1 and fake.loads == 1 and fake.decodes == 2
+
+
+def test_running_another_engine_points_b_at_the_answer_it_produced(
+        review, dataset_dir) -> None:
+    """By `at`, the same rule the Whisper path follows -- and the reason it is a rule is
+    that a position in the list is not stable across how the record files things."""
+    stem = "ptt_20260819_120000_1"
+    _record_with(dataset_dir, stem, archive.make_decode("что было вставлено",
+                                                        source="live"))
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._populate_table()
+    review._select(0)
+
+    run, _ = _companion_run(review, dataset_dir, stem)
+    review._run = run
+    review._poll_run()
+
+    assert review._right == "[gigaam-v3]"
+    assert review._pane_text("[gigaam-v3]") == "из другой модели"
+
+
+def test_a_failed_run_of_another_engine_is_reported_not_raised(review,
+                                                               dataset_dir) -> None:
+    """A missing model is the likeliest failure here, and it must cost the comparison and
+    nothing else -- the same rule `app.py` applies to a companion on the dictation path."""
+    stem = "ptt_20260819_120000_1"
+    _record_with(dataset_dir, stem, archive.make_decode("текст", source="live"))
+
+    class _Broken(_FakeCompanionEngine):
+        def transcribe(self, audio, **kwargs):
+            raise RuntimeError("weights not installed")
+
+    review._companion_engines["gigaam-v3"] = _Broken()
+    run = review_module._Run(
+        stem=stem, overrides={}, preset=None,
+        audio=np.ones(16000, dtype=np.float32), speech_seconds=1.0,
+        rtf=None, capture_source="archived_mp3", engine="gigaam-v3")
+
+    review._run_companion(run)
+
+    assert run.done is True
+    assert isinstance(run.error, RuntimeError)
+    assert archive.iter_companions(archive.read_record(dataset_dir, stem)) == []
+
+
+def test_the_run_engine_falls_back_to_whisper_when_the_combo_is_not_there(
+        review) -> None:
+    """Run predates the combo by a long way, and a build where the item does not exist
+    yet must decode rather than refuse."""
+    review._dpg = _FakeDpg()
+    assert review._run_engine() == review_module.engines.WHISPER
+
+
+# ------------------------------------------- what the screenshots of the window found
+def test_the_header_time_does_not_repeat_the_date_the_meta_line_carries(
+        review, dataset_dir) -> None:
+    """`list_stamp` folds the date in for anything not dictated today, which is right in
+    a list and wrong in a header whose very next word is that same date."""
+    _make_pair(dataset_dir, "ptt_20260819_120000_1", text="hello there")
+    review._reload()
+    review._dpg = _FakeDpg()
+    review._select(0)
+    assert review._dpg.values[review_module._SEL_TIME] == "12:00:00"
+    assert review._dpg.values[review_module._SELECTED_LABEL].startswith("19 Aug")
+
+
+def test_a_note_carries_both_the_flag_and_the_setting_that_differs(review) -> None:
+    """Ranked, the one decode that came back unpunctuated was also the one row that would
+    not say which arm produced it -- which is the question a sweep is asking."""
+    answer = review_module.Answer(
+        key="#2", kind=review_module.KIND_DECODE, text="an unpunctuated decode",
+        engine=engines.WHISPER, note="no sentence punctuation",
+        source={"settings": {"speech_pad_ms": 600}})
+    note = review_module.note_text(answer, ["speech_pad_ms"], False)
+    assert "no sentence punctuation" in note
+    assert "speech_pad_ms=600" in note
+
+
+def test_the_kept_note_stands_alone(review) -> None:
+    """It is about the winner rather than about this row, so it does not share the cell."""
+    answer = review_module.Answer(
+        key="#2", kind=review_module.KIND_DECODE, text="a decode",
+        engine=engines.WHISPER, note="no sentence punctuation",
+        source={"settings": {"speech_pad_ms": 600}})
+    assert review_module.note_text(answer, ["speech_pad_ms"], True) == (
+        "the winner came from this")
+
+
+def _laid_out(review, *, width=2070, height=1410):
+    """A fake that can answer for the viewport but not for the panes -- which is exactly
+    the real window's state on the frame `_build` fills them."""
+    review._dpg = _FakeDpg({review_module._L_HOST: "", review_module._R_HOST: "",
+                            review_module._L_MINE: "", review_module._R_MINE: ""})
+    review._dpg.get_viewport_client_width = lambda: width
+    review._dpg.get_viewport_client_height = lambda: height
+    # 0 is what dearpygui really returns here until the pane has been drawn once, which
+    # is one frame after the render that fills it. Measured on the running window.
+    review._dpg.get_item_rect_size = lambda tag: (0.0, 0.0)
+    return review._dpg
+
+
+def test_the_panes_wrap_to_the_width_relayout_worked_out(review) -> None:
+    """The pane cannot measure itself on the frame it is filled, so it used to fall back
+    to a flat 150 characters -- a third wider than the pane, and every long line was drawn
+    off the right edge of it."""
+    _laid_out(review)
+    review._relayout()
+    assert review._pane_px > 0
+    chars = review._pane_width_chars("left")
+    assert chars != review_module._DIFF_FALLBACK_CHARS
+    # Whatever it wraps at has to fit inside the pane it is drawn in.
+    assert chars * review_module._DIFF_PX_PER_CHAR * review._scale <= review._pane_px
+
+
+def test_a_narrower_window_rewraps_the_panes(review) -> None:
+    """The wrap is decided in characters, so a resize that is not followed by a re-render
+    leaves the text laid out for the old width."""
+    _laid_out(review)
+    review._relayout()
+    wide = review._pane_width_chars("left")
+    rendered = []
+    review._render_panes = lambda: rendered.append(review._pane_px)
+    review._answers = [review_module.Answer(key="#1", kind=review_module.KIND_DECODE,
+                                            text="a", engine=engines.WHISPER)]
+    review._dpg.get_viewport_client_width = lambda: 1200
+    review._relayout()
+    assert rendered == [review._pane_px]
+    assert review._pane_width_chars("left") < wide
+
+
+def test_relayout_without_a_viewport_does_not_raise(review) -> None:
+    """Every test in this file runs without one, and so does the fake dpg."""
+    review._dpg = _FakeDpg({review_module._L_HOST: "", review_module._R_HOST: "",
+                            review_module._L_MINE: "", review_module._R_MINE: ""})
+    review._relayout()
+    assert review._pane_px == 0
+
+
+# ------------------------------------------------------- the summary above the panes
+def test_two_identical_panes_say_so_rather_than_counting_nothing() -> None:
+    assert review_module.difference_text("два слова.", "два слова.") == "identical"
+
+
+def test_the_summary_counts_words_and_marks_apart() -> None:
+    """The units the rest of the window counts in, and punctuation named separately --
+    losing a full stop is this project's own signature failure and must not be folded into
+    a count of changed words."""
+    assert review_module.difference_text("а б в. г д.", "а х у з") == (
+        "4 words and 2 punctuation marks differ")
+
+
+def test_the_summary_agrees_with_its_own_subject() -> None:
+    """It is the first thing read about every comparison, and it read "1 word differ"."""
+    assert review_module.difference_text("а б в.", "а б г.") == "1 word differs"
+    assert review_module.difference_text("а б в.", "а х г.") == "2 words differ"
+    # One of each is still two things.
+    assert review_module.difference_text("а б в.", "а б г") == (
+        "1 word and 1 punctuation mark differ")

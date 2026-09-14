@@ -11,8 +11,9 @@
 
 Hold **F1**, speak, release. The text appears at the caret in whatever window you were
 looking at when you started talking — usually about half a second after you let go. Press
-**F2** to show the review window on that dictation — replay it, rate it, fix the text, or
-decode it again under different settings — and F2 again to hide it. F2 also **selects the
+**F2** to show the review window on that dictation — replay it, rate it, read every answer
+it has side by side (each recogniser that ran, plus any you re-run there), keep the best
+one and edit it if it needs a word changed — and F2 again to hide it. F2 also **selects the
 text it just pasted**, in the window it went into, so once the review window has something
 better you press **Apply -> window** and it replaces the bad paste in place.
 
@@ -152,8 +153,11 @@ microphone](#choosing-the-microphone).
   prompt, which is what teaches the model exact casing for your own terms.
 - **Hallucination filtering** — VAD + prompt + a pattern blocklist, with the raw text kept
   alongside the cleaned one whenever the filter actually changed something.
-- **Adaptive batching** — parallel decoding above 15 s of audio, sequential below, because
-  batching a single VAD chunk is slower.
+- **Batching is available, and off by default.** `batch_mode` decides: `"sequential"` (the
+  default) always decodes in one pass, `"batched"` always parallelises, `"adaptive"` does
+  it above 15 s of audio and not below, because batching a single VAD chunk is slower. The
+  default is sequential because batching measurably costs punctuation on some recordings
+  — see BACKLOG item 10 for the 107-file measurement behind it.
 - **The music stops while you talk, by itself.** Anything currently playing through a
   Windows media session — Yandex Music, Spotify, a video in the browser, the Media Player
   app — is paused the moment you press the key and resumed when you release it, so you do
@@ -165,8 +169,8 @@ microphone](#choosing-the-microphone).
   in it.
 - **The review window, one key away (F2) — and a way back into the window you dictated
   into.** The dictation came out wrong: press F2 and it is on screen, already selected,
-  ready to be replayed, rated (Идеально / Нормально / Плохо), corrected, or decoded again
-  under different settings. F2 again hides it. The window is built once and hidden rather
+  ready to be replayed, rated (Идеально / Нормально / Плохо), compared against every other
+  answer on file, or decoded again under different settings. F2 again hides it. The window is built once and hidden rather
   than closed, so every appearance after the first takes about a tenth of a second instead
   of the couple of seconds a fresh process costs. **The same F2 press also goes back and
   selects the text it pasted** — it re-selects exactly that many characters and checks,
@@ -178,8 +182,8 @@ microphone](#choosing-the-microphone).
   See [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive).
 - **A settings window** (the tray menu's "Settings"), with a "Microphone" tab — one entry
   per physical jack rather than one per host API, saying which devices are silent,
-  clipping, or refuse to open at all, and taking effect without a restart — plus "Model"
-  and "Hotkeys" tabs (see below).
+  clipping, or refuse to open at all, and taking effect without a restart — plus
+  "Engines", "Model" and "Hotkeys" tabs (see below).
 - **It tells you when there is a new version, and updates itself when you click** --
   and that is the only thing here that talks to the internet. At startup and then every
   four hours it does a quiet `git fetch` and counts how far behind `origin/main` this
@@ -200,11 +204,12 @@ microphone](#choosing-the-microphone).
 - **Two autostart modes** — an ordinary Run-key process, or an elevated logon task for
   dictating into elevated windows without a UAC prompt at every login.
 - **More than one recogniser at a time, if you want it.** The engine set is a
-  per-machine setting (chooser -> "Engines", or `asr_engines` in `settings.json`), and
-  everything in it decodes every dictation *at the same time* -- Whisper on the GPU,
-  GigaAM v3 on the CPU. A second field, `paste_engine`, says whose text actually reaches
-  the caret; every other engine's transcript is written into the recording's record and
-  shown in the review window's panes, and touches nothing else. The two fail in different
+  per-machine setting (the settings window's "Engines" tab, one card per recogniser, or
+  `asr_engines` in `settings.json`), and everything ticked decodes every dictation *at
+  the same time* -- Whisper on the GPU, GigaAM v3 on the CPU. One card is marked
+  **"pastes into your text"**, and that is the engine whose words reach the caret; every
+  other engine's transcript is written into the recording's record and waits for you in
+  the review window as another answer to compare, and touches nothing else. The two fail in different
   places -- Whisper keeps latin terms and digits, GigaAM keeps its punctuation and is
   ~4x faster -- which is the whole reason to run both; [GIGAAM.md](GIGAAM.md) has the
   530-recording measurement. Measured cost of adding the companion to an ordinary
@@ -213,20 +218,23 @@ microphone](#choosing-the-microphone).
 - **Every utterance archived** as an `.mp3` + one `.json`, which is the raw material for
   extending the vocabulary from your own misses. The JSON records every decode ever run
   against that recording, grouped by the settings that produced it, so repeating a decode
-  adds a row rather than another copy of the settings.
+  adds a row rather than another copy of the settings — plus whatever a second recogniser
+  said about the same dictation, and, once you keep one, which of those answers the kept
+  text was taken from.
 - **A review window (`ptt review`, or the tray menu's "Review dataset")** over that
   archive, which is a repair bench as much as a review table: search it, replay a
-  recording, and re-decode it under a named preset or hand-edited settings until the text
-  is right — **Run** as many times as you like, nothing is overwritten, and a progress bar
-  says how far along the decode is. The comparison is a split screen: point either half at
-  any attempt, at the saved reference, or at your own live text, and the two are diffed
-  word by word — red for what was removed, green for what was added, grey for what both
-  agree on, so a lost full stop reads as one red mark instead of a wall of changed text.
-  When one attempt is the good one, right-click its row and make it the reference in one
-  click — most references are a decode that came out right under other settings, not
-  something typed. `ptt fix` is the console equivalent for the ten seconds right after a
-  bad paste.
-- **1621 tests**, including ones that build a real window and inject real keystrokes and
+  recording, and re-decode it under a named preset or hand-edited settings — with either
+  engine — until the text is right. **Run** as many times as you like, nothing is
+  overwritten, and a progress bar says how far along the decode is. Everything the
+  recording has to say is one list of **answers**: the engine that pasted, every engine
+  that ran beside it, every Run you made, and any benchmark transcripts on file. Tick **A**
+  and **B** on two of them and they are diffed word by word — red for what was removed,
+  green for what was added, grey for what both agree on, so a lost full stop reads as one
+  red mark instead of a wall of changed text. When one of them is the good one, right-click
+  its row and keep it in one click; the record remembers which answer you kept, and how
+  many words you changed afterwards. `ptt fix` is the console equivalent for the ten
+  seconds right after a bad paste.
+- **1808 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
@@ -378,7 +386,8 @@ always works, since it comes from your own input.
 
 Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
 true regardless of whether a chord happened to also be bound. The tray menu still says
-**Settings** (it opens "Microphone"/"Model"/"Hotkeys" tabs) and **Review dataset**, which
+**Settings** (it opens "Microphone"/"Engines"/"Model"/"Hotkeys" tabs) and **Review
+dataset**, which
 shows the same window F2 does. Above those sits the greyed build line and, under it, the
 **Update** line -- greyed and reading "No new version" until there is one, and clickable
 once there is (see [Which build is running](#which-build-is-running) for what clicking it
@@ -413,12 +422,13 @@ was chosen; read them before changing a number.
 > `config.py` holding them is a stage this project has not moved past yet. `settings.json`
 > already covers the microphone, `compute_type`/`model_dir`/`batch_mode`/`batch_above_sec`/
 > `batch_size` and each engine's `*_policy`/`*_idle_min` under the chooser's "Model" tab,
+> which recognisers run and which of them pastes under its "Engines" tab,
 > `HOTWORDS`
 > (by hand — the review window's
 > hotwords box is a per-decode experiment now and deliberately does not save; see
 > [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive)), and the
 > two remaining hotkeys
-> themselves under the chooser's "Hotkeys" tab — eleven settings so far (Settings/Review/
+> themselves under the chooser's "Hotkeys" tab — twenty-five keys so far (Settings/Review/
 > Quit no longer have a chord to override at all). That last one is
 > view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
 > because the keyboard hook is built once at startup and there is no live
@@ -454,7 +464,20 @@ the log all say whether the current microphone came from `settings.json` or `con
 — or say `unconfigured` if neither has one, which `ptt doctor`/`ptt setup` treat as a
 warning to fix rather than a failure.
 
-The same window has an **"ASR (this machine)" section** for the recognition
+A second tab, **"Engines"**, is where you decide which recognisers run. It opens with two
+sentences saying what happens on every dictation as things stand ("Every dictation is
+decoded by whisper and gigaam-v3 at the same time. whisper is the one whose text is
+pasted; gigaam-v3 runs beside it on the CPU and waits for you in the review window —
+press F2 to see both"), and under them one card per recogniser: its colour stripe — the same colour that engine keeps
+everywhere else in the app — a tick-box for whether it runs, what it costs (which device,
+how much memory), a sentence on what it is good and bad at, and a **"pastes into your
+text"** marker. Exactly one engine carries that marker, and clicking it on another card
+moves it; there is no separate dropdown for it any more. GigaAM's model directory, its
+thread count and its download button live inside its own card and are hidden while it is
+unticked. The set and the pasting engine reach the next dictation with no restart; the two
+GigaAM fields apply at the next load of that model, which the tab says on saving.
+
+The **"Model"** tab is the "ASR (this machine)" section, for the recognition
 settings that are genuinely per-GPU rather than per-user: `compute_type`, `model_dir`,
 `batch_mode`, `batch_above_sec`, `batch_size`, `speech_pad_ms`, `audio_source`. They work the same way — `settings.json` overrides
 `config.py`, and the field shows which one is in force — but the restart story differs
@@ -499,7 +522,7 @@ from, under the engine it belongs to. None of them can say whether a *running* i
 holding a model at that moment: they are separate processes, and the running one publishes
 only its build.
 
-A third tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
+The last tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
 or hide the review window (F2, see [Reviewing and correcting the
 archive](#reviewing-and-correcting-the-archive)) — pre-filled from whichever of
 `settings.json` or `config.py` is in force, editable, and validated the same way a chord
@@ -527,67 +550,103 @@ only re-reads a recording whose files have actually changed, which is what makes
 F2 cost milliseconds. A dictation finished while the window is open is pushed to it and
 appears without being asked for. **Rescan** re-reads everything unconditionally.
 
-The top half is the archive: search the dictations by their text, select one to see
-everything recorded about it, and replay its audio. Rate the selected recording right
-there — **Идеально / Нормально / Плохо**, written into its `<stamp>.json`. The table
-shows the verdict, the rating, how many decodes are on
-file, character count, recording duration, real ASR decode time, and a flag ("!" for the
-exact unpunctuated/all-caps shape this project has been chasing, "[raw]" when the
-hallucination filter dropped something).
+**The left column is the archive and the right column is the one dictation you are
+working on.** Search the dictations by their text and click one; the rail lists them
+newest first, two lines each — the time, how long it was, a **!** when the transcript has
+the exact unpunctuated/all-caps shape this project has been chasing, **winner** when you
+have already kept something for it, one letter per recogniser that answered (bright for
+the one whose text was pasted, dim for one that merely ran beside it, so "is there a
+second answer to look at?" is answered without opening the recording), and the first line
+of the text underneath.
 
-The bottom half is why it exists: **fixing a transcript by re-decoding it rather than by
-retyping it.** Pick a **Preset** — the same named arms `tools/sweep.py` uses (`pad600`,
-`temp0`, `no_condition`, `batched`, `mono`, `prompt`, …) — or edit any of the eleven ASR
-options by hand, and press **Run**. A progress bar next to the button shows how far along
+Everything else is about the selected recording. The line at the top of the right column
+is its time, its date, its length, how many engines answered and whether anything has been
+kept; beside it are **Play** / **Stop** and the three rating buttons — **Идеально /
+Нормально / Плохо**, written into its `<stamp>.json`. Under that is why the window
+exists: **fixing a transcript by picking a better answer, or by decoding it again, rather
+than by retyping it.**
+
+**Everything the recording has to say is one list of answers**, one row each: the engine
+whose text was pasted into your document, every engine that ran beside it, every **Run**
+you have made here, and any transcript for this recording in a benchmark file under
+`logs/external/`. The last row is the **Winner** — the answer you decided to keep — and it
+is there before you have kept anything, saying so. A row carries a colour stripe for the
+engine that produced it (whisper indigo, gigaam-v3 teal, the winner gold, anything this
+build does not recognise grey — the same colour that engine keeps everywhere else in the
+app), what that answer *was* to this recording (pasted, companion, re-run, benchmark,
+kept), the settings that actually differ between the Whisper decodes, how long it took to
+decode, its length, whether it is the one the winner was taken from, and a note when
+something stands out about it (no sentence punctuation at all; an engine that failed, and
+why).
+
+**Tick A and B to compare two of them.** The two ticked answers go into the panes below
+and are diffed word by word: red for what the left has and the right does not, green for
+what the right added, grey for what both agree on. Punctuation is its own token, so a
+transcript that lost its full stops shows as a handful of red marks rather than as every
+sentence having changed. With nothing clicked, A starts on the winner if one is kept and
+on the pasted answer otherwise, and B on the first answer from a *different engine* —
+which is the comparison two recognisers exist to give you; with only one engine's answers
+on file it falls back to the newest of them. A Run moves B onto the answer it just
+produced and leaves A alone, so the thing you are comparing against stays put. A dropdown
+above each pane does the same job by name, and **Copy** puts that pane's text on the
+clipboard (the coloured panes are not mouse-selectable, so this is the way to get text out
+of them). One line above the panes says how far apart they are — *"8 words and 2
+punctuation marks differ"*, in the same units the winner's own row counts in.
+
+**Keeping one is a right-click.** Most of the time the text you want is not something you
+typed — it is the other engine's answer, or a decode that came out right under other
+settings. The menu on a row offers **Make this the winner** (writes it straight away),
+**Take it and edit** (loads it into the winner pane and saves *nothing*, for when it needs
+a word changed first), **Copy text**, and **Show in the left / right pane**. The **Make
+winner** button beside each pane does the same for whatever that pane is showing.
+
+**The winner pane is the one you can type in.** Edit it, and the winner's own row counts
+how far it has moved from the answer it was taken from — `+1 −1 ~2 words`, with
+punctuation marks tallied separately, and a word swapped for another counted as one
+*change* rather than as a removal plus an addition. The counts are worked out from the two
+texts each time they are shown and never stored, so they cannot drift from the texts they
+describe. The winner's own right-click menu has **Keep these edits**; **Revert to what is
+kept** puts the saved text back when you have typed over it and changed your mind, and the
+grey line beside that button says which of three states the pane is in: nothing kept for
+this recording yet, this *is* the winner on file, or edited since it was kept.
+
+**The record remembers which answer the winner came from**, not only its text:
+`<stamp>.json` keeps a `winner_from` naming that decode or that companion, so "which
+settings got this one right" is a question the archive can answer later. The **Kept**
+column marks that one row. Where there is nothing on file to point at — a correction made
+with `ptt fix`, a recording kept before this existed, a text taken from a benchmark file
+or from the Cleanup tab — every row whose text matches is marked instead, which is the
+honest answer when nobody wrote down which one it was.
+
+Keeping a winner is the only thing that writes a verdict — absent means not reviewed,
+identical to what was pasted means confirmed correct, differing means a recorded
+correction — and Run is never one of them.
+
+**Decoding it again: Run.** Pick a **Preset** — the same named arms `tools/sweep.py` uses
+(`pad600`, `temp0`, `no_condition`, `batched`, `mono`, `prompt`, …) — or edit any of the
+eleven ASR options by hand, choose which recogniser to run it **with**, and press **Run**.
+A progress bar next to the button shows how far along
 the decode is (elapsed seconds while the model loads the first time, then a real
 percentage), and the window stays responsive throughout. The result is appended to the
-recording's `<stamp>.json`. Nothing is overwritten and nothing is a dead end: press Run
+recording's `<stamp>.json` and appears as another answer. Nothing is overwritten and
+nothing is a dead end: press Run
 again with the same settings to see whether a difference was the setting or the GPU, change
 one option and press it again, and every attempt stays on file with the settings that
 produced it. Running **never** writes `settings.json` — the overrides live for exactly one
 decode, so an experiment here cannot repoint the dictation the background instance is
 doing at the same moment.
 
-Every attempt appears in the **Decodes** table, with the settings that actually differ
-between them called out per row, and a **Ref** column marking whichever one is currently
-this recording's saved reference.
+Running it **with GigaAM** decodes the same audio again and ignores the options grid —
+that engine has no decoding parameters at all — and the panel says so when you pick it.
+Its answer is filed beside the dictation's own rather than as a Whisper attempt, which is
+what makes "decode this old recording with the other engine now" work for the hundreds
+archived before that engine existed. Several attempts by one engine are separate rows
+(`[gigaam-v3]`, `[gigaam-v3 #2]`, …).
 
-**Right-click any decode row for the one-click path.** Most of the time the text you want
-to keep is not something you typed — it is a decode that came out right under other
-settings. So the menu on a row offers **Make this the reference** (writes it straight
-away), **Convert to reference and edit** (loads it into the editable box and saves
-*nothing*, for when it needs a word changed first), **Copy text**, and **Show in the left /
-right pane**. If several decodes produced the same text, all of them are marked `ref`: the
-recording stores the reference as text, not as a pointer to the decode it came from.
-
-**The comparison is a split screen.** Above each half is a dropdown choosing what it
-shows: any attempt, `Reference (saved)` (the correction on file), or `My text (editable)`
-— a live text box you can type in. The two halves are diffed word by word: red for what
-the left has and the right does not, green for what the right added, grey for what both
-agree on. Punctuation is its own token, so a transcript that lost its full stops shows as
-a handful of red marks rather than as every sentence having changed. The halves start on
-the original dictation and the newest attempt; a Run moves the right one onto the attempt
-it just produced and leaves the left one alone, so the thing you are comparing against
-stays put. **Copy** puts a half's text on the clipboard (the coloured halves are not
-mouse-selectable, so this is the way to get text out of them), and **-> mine** pulls one
-into the editable box.
-
-When one attempt is right: **-> mine** to pull it in, fix the last word by hand if needed,
-then **Save as Reference** to record it. **Mark correct as-is** records the archived
-transcript unchanged. Those two, plus the row menu's **Make this the reference**, are the
-only things that write a verdict — absent means not reviewed, identical to the transcript
-means confirmed correct, differing means a recorded correction — and Run is never one of
-them.
-
-A grey line beside those buttons says which of three states the editable box is in: no
-reference saved yet, it *is* the saved reference, or it differs from it and has not been
-saved. **Revert to saved** puts the saved text back when you have typed over it and
-changed your mind.
-
-**And when it is right, put it back where the bad text is: `Apply -> window`.** Each half
-has its own Apply button next to its Copy and `-> mine`, and it pastes *that half's* text
-over the dictation in the window you dictated into — the one F2 selected when you opened
-this window. The line above the halves says what would be replaced ("Apply replaces the 147
+**And when it is right, put it back where the bad text is: `Apply -> window`.** Each pane
+has its own Apply button next to its **Copy** and **Make winner**, and it pastes *that
+pane's* text over the dictation in the window you dictated into — the one F2 selected when
+you opened this window. The line above the panes says what would be replaced ("Apply replaces the 147
 characters last pasted into notes.md - Code, from ptt_20260907_...") so you can see which
 document you are about to change. The button is greyed out, with the reason on that same
 line, when nothing was armed (press F2 right after a dictation, with the window you
@@ -595,7 +654,7 @@ dictated into in front), when the paste was longer than `SELECT_BACK_MAX_CHARS` 
 characters — re-selecting more than that takes longer than it is worth), when that window
 has since been closed, when there is no PushToTalk running to do the pasting (a standalone
 `ptt review` browses and re-decodes exactly as before, it just cannot paste), or when the
-half is empty. The text is re-checked against the window immediately before it is
+pane is empty. The text is re-checked against the window immediately before it is
 replaced, so if you typed there in the meantime nothing is overwritten and the button
 tells you to press F2 again. Applying is **not** a verdict: it changes your document, not
 the archive.
@@ -613,7 +672,16 @@ in which case it is left alone) and opens it in the default editor — save it t
 record the correction. That scratch file is the one exception to "exactly two files per
 recording": `os.startfile` hands the editor a path and returns, so there has to be a path
 whose contents an ordinary Ctrl+S turns into a correction. F2 is the same idea without
-the console, for right after a bad paste rather than in a later session.
+the console, for right after a bad paste rather than in a later session. A correction made
+this way lands in the same field the review window's winner does, and shows up there as
+the winner — with no origin recorded, because the console has no list of answers to have
+picked one from.
+
+**Send to Cleanup ->** hands the pane you are looking at to the experimental Cleanup tab,
+which says above its box which dictation and which answer the text came from, and can keep
+its rewrite as this recording's winner. That one also records no origin: a language
+model's rewrite is not one of the answers on file, and pointing the record at one would
+claim that it was.
 
 None of this is a fine-tuning pipeline yet; it is the material one would need for one,
 and the browsing/correcting/re-running half of BACKLOG.md item 6. The other half —
@@ -636,9 +704,10 @@ run before and after a change to `HOTWORDS` or the model — is still open.
 7. The utterance is archived to `dataset/` as two files: the `.mp3` and one `.json`
    holding the transcript, the recording duration, the real ASR decode time, and the
    exact settings that produced it. Pressing F2 puts that recording on screen, where a
-   rating or a correction goes into the same file. The JSON keeps a *list* of
+   rating, or the answer you keep, goes into the same file. The JSON keeps a *list* of
    decodes, so the same recording can be re-decoded later under different settings
-   without losing what is already there. There is nothing else on disk per recording:
+   without losing what is already there — plus whatever a second recogniser said about
+   the same dictation, and which of all those answers the kept text was taken from. There is nothing else on disk per recording:
    exactly the `.mp3` and the `.json`. Recordings archived in the older multi-file format
    are folded in by `ptt migrate-archive`, which is idempotent and never deletes
    anything — removing the old files afterwards is a separate, deliberate step.
@@ -737,8 +806,8 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 1621 tests, ~46 s
-uv run pytest -m "not integration"   # skip the ones that take focus
+uv run pytest                        # 1808 tests
+uv run pytest -m "not integration"   # 1768 of them, skipping the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
 
@@ -780,11 +849,11 @@ Ideas not done yet live in [BACKLOG.md](BACKLOG.md).
 | `text.py` | Segment joining and the hallucination filter |
 | `paste.py` | Clipboard, focus, synthetic Ctrl+V/Ctrl+C, and re-selecting the last paste (Shift+Left x N, verified by a Ctrl+C) |
 | `media.py` | Pausing and resuming players over SMTC |
-| `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, companions, verdicts, ratings, timing) |
+| `archive.py` | mp3 + one JSON per recording via PyAV, and reading it back (decodes, companions, the kept answer and where it came from, verdicts, ratings, timing) |
 | `presets.py` | Named ASR override sets, shared by `ptt review` and `tools/sweep.py` |
-| `external.py` | Another engine's transcripts of the same recordings, as review-window panes |
-| `textdiff.py` | Word-level diff of two transcripts, for the review window's split view |
-| `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode, split-screen diff, correct, apply back into the window you dictated into |
+| `external.py` | Another engine's transcripts of the same recordings, as further answers to compare |
+| `textdiff.py` | Word-level diff of two transcripts, and the edit counts beside the kept one |
+| `review.py` | The review window (F2, `ptt review`): browse, replay, rate, re-decode with either engine, compare every answer, keep one, apply it back into the window you dictated into |
 | `reviewipc.py` | The loopback channel between app and window: borrow the loaded model, apply a repaired text, show/hide |
 | `osd.py`, `tray.py` | Status line and notification-area icon |
 | `winapi.py` | The Win32 surface, declared once with correct argtypes |

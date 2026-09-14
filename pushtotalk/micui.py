@@ -80,7 +80,9 @@ _ASR_GIGAAM_IDLE = "asr_gigaam_idle_min"
 _ASR_SOURCES = "asr_sources"
 _ASR_HINT = "asr_hint"
 
-_ENG_PASTE = "engine_paste"
+_ENG_SUMMARY = "engine_summary"
+_ENG_SUMMARY_DETAIL = "engine_summary_detail"
+_ENG_COLLISION = "engine_device_collision"
 _ENG_GIGAAM_DIR = "engine_gigaam_dir"
 _ENG_GIGAAM_THREADS = "engine_gigaam_threads"
 _ENG_GIGAAM_ROW = "engine_gigaam_row"
@@ -163,16 +165,199 @@ _ENGINE_LIVE_FIELDS = frozenset({"asr_engines", "paste_engine"})
 _ENGINE_RELOAD_FIELDS = frozenset({"gigaam_model_dir", "gigaam_threads"})
 
 
+# The engine colours, shared with the review window's own redesign: one hue per
+# recogniser, so a pane, a row and a card that talk about the same engine look like they
+# do. Drawn as a coloured glyph column down the left edge of each card rather than as a
+# rectangle -- Dear PyGui has no bare rectangle in a layout, and neither this file nor
+# review.py had an existing idiom for that kind of mark, so the cheapest honest thing is
+# a multi-line `add_text` (see `_stripe_text`) rather than a drawlist per card.
+ENGINE_COLORS: dict[str, tuple[int, int, int]] = {
+    engines.WHISPER: (0x8F, 0x9B, 0xF5),   # indigo
+    engines.GIGAAM: (0x62, 0xC8, 0xB8),    # teal
+}
+_UNKNOWN_ENGINE_COLOR = (150, 150, 150)
+
+# An unticked card is dimmed rather than hidden or greyed to one flat colour: the hue is
+# what says which engine it is, and a card you cannot identify is not a card you can
+# decide to tick. 0.35 is dark enough to read as "off" against the window background.
+_INACTIVE_DIM = 0.35
+_TITLE_ON = (235, 235, 235)
+_TITLE_OFF = (120, 120, 120)
+_BODY_ON = (150, 150, 150)
+_BODY_OFF = (100, 100, 100)
+# The same amber the level meter's own warnings use -- this is a "you probably did not
+# mean this", not an error.
+_WARN_COLOR = (240, 190, 90)
+
+_STRIPE_GLYPH = "|"
+# How tall a card's stripe is, in glyphs. A guess at the laid-out height rather than a
+# measurement: nothing in Dear PyGui reports the height of a wrapped `add_text` before it
+# is drawn, and being a line out costs a slightly short stripe and nothing else.
+_CARD_STRIPE_LINES = 4
+_GIGAAM_FIELD_LINES = 5
+
+
 def _engine_run_tag(name: str) -> str:
     """The checkbox tag for one engine. Derived rather than declared, because the engine
     list belongs to engines.py and duplicating it here is exactly how the two drift."""
     return f"engine_run_{name}"
 
 
-def _engine_save_hint(changed: set[str]) -> str:
+def _engine_paste_tag(name: str) -> str:
+    """The "pastes into your text" selectable for one engine.
+
+    Per card since the 2026-09-14 layout, replacing the single combo: which engine is
+    pasted is a property *of* that engine and belongs on its card. The combo's
+    consistency rule is unchanged and still lives in `_on_engine_ticked` -- only the
+    widget it keeps in step changed. The values of these selectables are the one place
+    the choice is held (`_Chooser._pasting_engine` reads them back), exactly as the
+    checkboxes hold the engine set: a second copy on the `_Chooser` would be a second
+    thing to keep in step.
+    """
+    return f"engine_paste_{name}"
+
+
+def _engine_stripe_tag(name: str) -> str:
+    return f"engine_stripe_{name}"
+
+
+def _engine_title_tag(name: str) -> str:
+    return f"engine_title_{name}"
+
+
+def _engine_cost_tag(name: str) -> str:
+    return f"engine_cost_{name}"
+
+
+def _engine_blurb_tag(name: str) -> str:
+    return f"engine_blurb_{name}"
+
+
+def _stripe_text(lines: int) -> str:
+    """The coloured column down the left edge of a card, as a multi-line string."""
+    return "\n".join(_STRIPE_GLYPH for _ in range(max(1, lines)))
+
+
+def _engine_stripe_color(name: str, active: bool) -> tuple[int, int, int]:
+    """One hue per engine, dimmed when that engine is not ticked. Pure."""
+    red, green, blue = ENGINE_COLORS.get(name, _UNKNOWN_ENGINE_COLOR)
+    if active:
+        return (red, green, blue)
+    return (int(red * _INACTIVE_DIM), int(green * _INACTIVE_DIM),
+            int(blue * _INACTIVE_DIM))
+
+
+def _device_word(device: str) -> str:
+    """`engines.Spec.device` as it is said out loud. Anything unknown is passed through
+    rather than guessed at."""
+    return {"cuda": "GPU", "cpu": "CPU"}.get(device, device)
+
+
+def _join_names(names: list[str]) -> str:
+    """"a", "a and b", "a, b and c" -- for a sentence, not for a log line."""
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _engine_cost(name: str) -> str:
+    """The pill beside an engine's name: the device it occupies, and what it costs there.
+
+    Derived from `engines.SPECS` rather than restated here, because a second copy of
+    "~3.1 GB VRAM" is exactly the kind of thing that goes stale. The figures live in the
+    first sentence of `spec.blurb` ("GPU, ~3.1 GB VRAM."), whose leading device word is
+    dropped because the pill has already said which device it is.
+
+    A `cost` field on `engines.Spec` would be the tidier home for this, and reading the
+    blurb is the deliberate second choice: that module is shared and this change was
+    scoped to the chooser. The cost of the choice is that a reworded blurb changes the
+    pill -- which is why there is a test per shipped engine pinning what it produces,
+    rather than only a test of the parsing.
+    """
+    if not engines.is_known(name):
+        return name
+    spec = engines.SPECS[name]
+    device = _device_word(spec.device)
+    # ". " and not ".", or "~3.1 GB" would be cut in half at its own decimal point.
+    head = spec.blurb.split(". ")[0].strip().rstrip(".")
+    first, _, rest = head.partition(",")
+    if first.strip().upper() == device.upper() and rest.strip():
+        head = rest.strip()
+    return f"{device} - {head}" if head else device
+
+
+def _engine_summary(running: list[str], pasting: str) -> tuple[str, str]:
+    """What happens on every dictation, in two sentences, above any switch.
+
+    The first line answers "what runs"; the second answers "which answer do I get, and
+    where does the other one go". Pure, so it is testable without a context -- the house
+    pattern for every other bit of text in this file.
+    """
+    if not running:
+        return ("Nothing is ticked, so a dictation would be decoded by nothing at all.",
+                "Tick at least one recogniser below.")
+    if len(running) == 1:
+        first = f"Every dictation is decoded by {running[0]}."
+    else:
+        first = (f"Every dictation is decoded by {_join_names(running)} at the same "
+                 f"time.")
+    if pasting not in running:
+        return (first, "Nothing is marked as the one whose text is pasted -- click "
+                       "\"pastes into your text\" on one of them.")
+    companions = [name for name in running if name != pasting]
+    if not companions:
+        second = ("Its text is what reaches the caret. Tick a second recogniser to have "
+                  "something to compare it with.")
+    elif len(companions) == 1:
+        other = companions[0]
+        device = (_device_word(engines.SPECS[other].device)
+                  if engines.is_known(other) else "")
+        where = f" on the {device}" if device else ""
+        second = (f"{pasting} is the one whose text is pasted; {other} runs beside "
+                  f"it{where} and waits for you in the review window -- press F2 to see "
+                  f"both.")
+    else:
+        second = (f"{pasting} is the one whose text is pasted; {_join_names(companions)} "
+                  f"run beside it and wait for you in the review window -- press F2 to "
+                  f"see them all.")
+    return first, second
+
+
+def _engine_device_warning(running: list[str]) -> str:
+    """"" unless two ticked engines occupy the same device, in which case the sentence
+    `ptt doctor`, `ptt engines` and `settings.set_engine_override` already say.
+
+    This is the whole reason `engines.Spec.device` exists: the headline claim for a
+    second recogniser is that it is free in wall-clock terms, and two on one device is
+    exactly when it stops being. Not a refusal anywhere -- comparing two GPU models is a
+    legitimate thing to want.
+    """
+    shared = {device: names for device, names in engines.devices(running).items()
+              if len(names) > 1}
+    if not shared:
+        return ""
+    return "; ".join(
+        f"{_join_names(names)} {'both' if len(names) == 2 else 'all'} run on the "
+        f"{device}: they will not overlap, they will add up"
+        for device, names in shared.items()
+    )
+
+
+def _engine_save_hint(changed: set[str], gigaam_policy: str = "") -> str:
     """What to tell the user after "Save engines", given which keys actually changed --
     `_asr_save_hint`'s counterpart, with this tab's own two tiers (see
-    `_ENGINE_LIVE_FIELDS`). Pure, so it is testable without a context."""
+    `_ENGINE_LIVE_FIELDS`). Pure, so it is testable without a context.
+
+    `gigaam_policy` is what makes the second clause true rather than merely accurate.
+    "applies the next time that model is loaded" is the honest general answer, but since
+    2026-09-14 that engine's lifetime defaults to "always", under which a companion once
+    loaded is never dropped -- so on the usual machine the next load is the next *start*
+    of PushToTalk, and a hint that does not say so reads as "it is already in effect".
+    Optional, and the general wording stands when it is not supplied: a caller that does
+    not know the policy must not be made to invent one.
+    """
     if not changed:
         return "Nothing changed."
     parts = []
@@ -181,7 +366,12 @@ def _engine_save_hint(changed: set[str]) -> str:
     if live:
         parts.append(f"{', '.join(live)}: applies to the next dictation")
     if reload_:
-        parts.append(f"{', '.join(reload_)}: applies the next time that model is loaded")
+        clause = f"{', '.join(reload_)}: applies the next time that model is loaded"
+        if gigaam_policy == "always":
+            clause += " -- gigaam_policy is \"always\", so that means a restart"
+        elif gigaam_policy in ("cached", "per_dictation"):
+            clause += f" -- gigaam_policy is \"{gigaam_policy}\", so that is the next dictation"
+        parts.append(clause)
     return "; ".join(parts)
 
 
@@ -650,80 +840,193 @@ class _Chooser:
         }
 
     def _build_engines_section(self) -> None:
+        """The tab, top to bottom: what happens on every dictation, then one card per
+        recogniser, then Save.
+
+        The order is the whole of the 2026-09-14 rework. It used to open with a row of
+        checkboxes and a paragraph explaining what ticking them would mean; a summary
+        that states the *current* answer in one sentence is the thing somebody opening
+        this tab actually wants, and it belongs above the switches rather than under
+        them. Nothing underneath changed: the same `settings.set_engine_override()`
+        call, the same snapshot diff, the same consistency rule between the set and the
+        pasted engine.
+        """
         dpg = self._dpg
         self._refresh_engine_snapshot()
-        running = self._engine_snapshot["asr_engines"][0]
+        running = list(self._engine_snapshot["asr_engines"][0])
+        pasting = self._engine_snapshot["paste_engine"][0]
         dpg.add_spacer(height=10)
         dpg.add_text("Recognisers")
-        dpg.add_text(
-            "Everything ticked runs on every dictation, at the same time -- one on the "
-            "app's worker thread and the rest on threads of their own. \"Pasted\" is the "
-            "one whose text actually reaches the caret; every other one's transcript is "
-            "written into the recording's record and shown in the review window's panes, "
-            "and nothing else. Two engines on the same device do not overlap, they add "
-            "up. See GIGAAM.md for what each is measured to be good and bad at.",
-            color=(150, 150, 150), wrap=int(780 * self._scale),
-        )
+        dpg.add_text("", tag=_ENG_SUMMARY, wrap=int(780 * self._scale))
+        dpg.add_text("", tag=_ENG_SUMMARY_DETAIL, color=_BODY_ON,
+                     wrap=int(780 * self._scale))
+        dpg.add_text("", tag=_ENG_COLLISION, color=_WARN_COLOR, show=False,
+                     wrap=int(780 * self._scale))
+        dpg.add_spacer(height=8)
         for name in engines.NAMES:
-            spec = engines.SPECS[name]
-            with dpg.group(horizontal=True):
-                dpg.add_checkbox(tag=_engine_run_tag(name), default_value=name in running,
-                                 callback=self._on_engine_ticked)
-                dpg.add_text(f"{name}  ({spec.device})")
-            dpg.add_text(spec.blurb, indent=int(28 * self._scale), color=(150, 150, 150),
-                         wrap=int(740 * self._scale))
+            self._build_engine_card(name, running, pasting)
+        # The one thing the old paragraph said that a card does not: where the claims in
+        # those blurbs come from.
+        dpg.add_text("Each blurb is the short version of GIGAAM.md's 530-recording "
+                     "comparison of the two.",
+                     color=_BODY_ON, wrap=int(780 * self._scale))
+        dpg.add_text("", tag=_ENG_SOURCES, color=_BODY_ON,
+                     wrap=int(780 * self._scale))
+        dpg.add_button(label="Save engines", callback=self._on_engines_save_clicked)
+        dpg.add_text("", tag=_ENG_HINT, color=_BODY_ON, wrap=int(780 * self._scale))
+        self._show_engine_sources()
+        # One call does the summary, the card colours, the GigaAM fields' visibility and
+        # the install line -- the same call every tick of a checkbox makes, so the tab
+        # cannot open in a state its own callbacks would never produce.
+        self._sync_engine_cards()
+
+    def _build_engine_card(self, name: str, running: list[str], pasting: str) -> None:
+        """One engine: what it is, what it costs, what it is good and bad at, and the two
+        decisions about it (does it run, is it the one that gets pasted).
+
+        The left-edge stripe is a coloured glyph column (`_stripe_text`) rather than a
+        drawn rectangle: Dear PyGui has no rectangle that lays out inline, and a drawlist
+        per card would be a new mechanism for a mark three pixels wide.
+        """
+        dpg = self._dpg
+        spec = engines.SPECS[name]
         with dpg.group(horizontal=True):
-            dpg.add_text("pasted", indent=int(4 * self._scale))
-            dpg.add_combo(list(running), tag=_ENG_PASTE,
-                          default_value=self._engine_snapshot["paste_engine"][0],
-                          width=int(160 * self._scale))
-        dpg.add_spacer(height=6)
+            dpg.add_text(_stripe_text(_CARD_STRIPE_LINES),
+                         tag=_engine_stripe_tag(name),
+                         color=_engine_stripe_color(name, name in running))
+            with dpg.group():
+                with dpg.group(horizontal=True):
+                    dpg.add_checkbox(tag=_engine_run_tag(name),
+                                     default_value=name in running,
+                                     callback=self._on_engine_ticked)
+                    dpg.add_text(spec.label, tag=_engine_title_tag(name))
+                    dpg.add_text(f"[{_engine_cost(name)}]", tag=_engine_cost_tag(name),
+                                 color=_BODY_ON)
+                    dpg.add_selectable(label="pastes into your text",
+                                       tag=_engine_paste_tag(name),
+                                       default_value=(name == pasting),
+                                       width=int(160 * self._scale),
+                                       callback=self._on_paste_picked, user_data=name)
+                dpg.add_text(spec.blurb, tag=_engine_blurb_tag(name), color=_BODY_ON,
+                             wrap=int(700 * self._scale))
+                if name == engines.GIGAAM:
+                    self._build_gigaam_fields()
+        dpg.add_spacer(height=8)
+
+    def _build_gigaam_fields(self) -> None:
+        """`gigaam_model_dir`, `gigaam_threads` and the installer, inside that engine's
+        own card rather than in a row of their own beneath the list -- they are settings
+        of one engine and of nothing else, which a row below the cards did not say."""
+        dpg = self._dpg
         with dpg.group(tag=_ENG_GIGAAM_ROW):
-            dpg.add_text("GigaAM v3 (204 MB download, 310 MB on disk)")
+            dpg.add_spacer(height=2)
             with dpg.group(horizontal=True):
-                dpg.add_text("gigaam_model_dir", indent=int(4 * self._scale))
+                dpg.add_text("gigaam_model_dir")
                 dpg.add_input_text(
                     tag=_ENG_GIGAAM_DIR,
                     default_value=self._engine_snapshot["gigaam_model_dir"][0],
-                    width=int(420 * self._scale))
+                    width=int(380 * self._scale))
             with dpg.group(horizontal=True):
-                dpg.add_text("gigaam_threads  ", indent=int(4 * self._scale))
+                dpg.add_text("gigaam_threads  ")
                 dpg.add_input_int(
                     tag=_ENG_GIGAAM_THREADS,
                     default_value=int(self._engine_snapshot["gigaam_threads"][0]),
                     width=int(100 * self._scale), min_value=0, min_clamped=True)
-                dpg.add_text("0 = min(8, cpu count)", color=(150, 150, 150))
+                dpg.add_text("0 = min(8, cpu count)", color=_BODY_ON)
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Install the GigaAM model", tag=_ENG_INSTALL,
                                width=int(200 * self._scale),
                                callback=self._on_install_gigaam_clicked)
-                dpg.add_text("", tag=_ENG_INSTALL_STATUS, color=(150, 150, 150))
-        dpg.add_spacer(height=6)
-        dpg.add_text("", tag=_ENG_SOURCES, color=(150, 150, 150),
-                     wrap=int(780 * self._scale))
-        dpg.add_button(label="Save engines", callback=self._on_engines_save_clicked)
-        dpg.add_text("", tag=_ENG_HINT, color=(150, 150, 150),
-                     wrap=int(780 * self._scale))
-        self._show_engine_sources()
-        self._refresh_install_status()
+                dpg.add_text("", tag=_ENG_INSTALL_STATUS, color=_BODY_ON)
 
     def _ticked_engines(self) -> list[str]:
         return [name for name in engines.NAMES
                 if self._dpg.get_value(_engine_run_tag(name))]
 
-    def _on_engine_ticked(self, sender=None, app_data=None, user_data=None) -> None:
-        """Keep the "pasted" combo offering exactly the engines that are ticked.
+    def _pasting_engine(self) -> str:
+        """Which card is marked "pastes into your text", read back off the selectables.
 
-        The alternative -- let it offer all of them and refuse the impossible combination
+        Derived from the widgets exactly as `_ticked_engines` is, rather than mirrored on
+        the `_Chooser`: one copy of a piece of state cannot disagree with itself.
+        """
+        for name in engines.NAMES:
+            if self._dpg.get_value(_engine_paste_tag(name)):
+                return name
+        return ""
+
+    def _set_pasting_engine(self, pasting: str) -> None:
+        """Exactly one card marked, or none when nothing is ticked at all."""
+        for name in engines.NAMES:
+            self._dpg.set_value(_engine_paste_tag(name), name == pasting)
+
+    def _on_engine_ticked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Keep the "pastes into your text" mark on an engine that actually runs.
+
+        The alternative -- let any card be marked and refuse the impossible combination
         on save -- puts the explanation after the click. `settings.set_engine_override`
         still refuses it, because a caller need not come through this window, but nobody
-        using this window should be able to build the refusal in the first place.
+        using this window should be able to build the refusal in the first place. That
+        was the combo's `items=` list before this tab had cards; it is the same rule,
+        enforced on the same event.
+        """
+        self._sync_engine_cards()
+
+    def _on_paste_picked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Move the paste mark to the card that was clicked.
+
+        A selectable owns its own highlight and nothing ever clears the previous one --
+        the same trap `review.py`'s `_highlight_row` documents -- so the mark is written
+        across every card rather than left to the click. Clicking the card that is
+        already marked is a no-op rather than an unmark: no engine marked is not a state
+        this window may produce while something is ticked, since something has to be
+        pasted.
+        """
+        name = str(user_data or "")
+        if name in self._ticked_engines():
+            self._set_pasting_engine(name)
+        self._sync_engine_cards()
+
+    def _sync_engine_cards(self) -> None:
+        """Repaint everything that is a function of the two choices on this tab.
+
+        Called from `_build_engines_section` and from both callbacks, so the tab has one
+        description of what it should look like rather than one per event. No settings
+        are read or written here -- this is the widgets talking to each other.
         """
         dpg = self._dpg
         ticked = self._ticked_engines()
-        dpg.configure_item(_ENG_PASTE, items=ticked)
-        if dpg.get_value(_ENG_PASTE) not in ticked:
-            dpg.set_value(_ENG_PASTE, ticked[0] if ticked else "")
+        pasting = self._pasting_engine()
+        if pasting not in ticked:
+            pasting = ticked[0] if ticked else ""
+            self._set_pasting_engine(pasting)
+        gigaam_ticked = engines.GIGAAM in ticked
+        for name in engines.NAMES:
+            active = name in ticked
+            lines = _CARD_STRIPE_LINES
+            if name == engines.GIGAAM and gigaam_ticked:
+                lines += _GIGAAM_FIELD_LINES
+            dpg.set_value(_engine_stripe_tag(name), _stripe_text(lines))
+            dpg.configure_item(_engine_stripe_tag(name),
+                               color=_engine_stripe_color(name, active))
+            dpg.configure_item(_engine_title_tag(name),
+                               color=_TITLE_ON if active else _TITLE_OFF)
+            dpg.configure_item(_engine_cost_tag(name),
+                               color=_BODY_ON if active else _BODY_OFF)
+            dpg.configure_item(_engine_blurb_tag(name),
+                               color=_BODY_ON if active else _BODY_OFF)
+            # Disabled rather than hidden on an unticked card: the mark is part of what
+            # that card *is*, and a control that vanishes is one you cannot learn about.
+            dpg.configure_item(_engine_paste_tag(name), enabled=active)
+        # The GigaAM fields follow their own card's checkbox. They used to be shown
+        # unconditionally, which put a model directory and a download button in front of
+        # somebody who had just decided not to run that engine.
+        dpg.configure_item(_ENG_GIGAAM_ROW, show=gigaam_ticked)
+        summary, detail = _engine_summary(ticked, pasting)
+        dpg.set_value(_ENG_SUMMARY, summary)
+        dpg.set_value(_ENG_SUMMARY_DETAIL, detail)
+        warning = _engine_device_warning(ticked)
+        dpg.set_value(_ENG_COLLISION, warning)
+        dpg.configure_item(_ENG_COLLISION, show=bool(warning))
         self._refresh_install_status()
 
     def _refresh_install_status(self) -> None:
@@ -830,20 +1133,29 @@ class _Chooser:
         except ValueError as exc:
             return f"Could not save: {exc}"
         self._refresh_engine_snapshot()
-        return _engine_save_hint(changed)
+        # The hint's second clause is only true once it knows this machine's GigaAM
+        # lifetime -- under the shipped "always" the next load of that model is the next
+        # start of PushToTalk. Read here rather than in `_engine_save_hint`, which stays
+        # pure; a policy that cannot be read costs the clause its detail and nothing more.
+        try:
+            gigaam_policy = settings.effective_gigaam_policy()[0]
+        except Exception:  # noqa: BLE001 -- a hint must not be what takes the window down
+            log.exception("could not read gigaam_policy for the save hint")
+            gigaam_policy = ""
+        return _engine_save_hint(changed, gigaam_policy)
 
     def _on_engines_save_clicked(self, sender=None, app_data=None,
                                  user_data=None) -> None:
         dpg = self._dpg
         hint = self._apply_engine_values(
             self._ticked_engines(),
-            dpg.get_value(_ENG_PASTE),
+            self._pasting_engine(),
             dpg.get_value(_ENG_GIGAAM_DIR),
             dpg.get_value(_ENG_GIGAAM_THREADS),
         )
         dpg.set_value(_ENG_HINT, hint)
         self._show_engine_sources()
-        self._refresh_install_status()
+        self._sync_engine_cards()
 
     # ------------------------------------------------------------------ ASR settings
     def _refresh_asr_snapshot(self) -> None:

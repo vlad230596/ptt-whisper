@@ -306,6 +306,19 @@ them is what keeps "confirmed" and "corrected" meaning what they mean. This matt
 grows as fast as recording a verdict is cheap. See CLAUDE.md's "The reference is usually a
 decode, not a typed correction".
 
+**Update, 2026-09-14 — the reference became the winner, and the record now says which
+answer it was.** Two recognisers running on every dictation made "the correction" the
+wrong shape for what was actually happening: the text worth keeping is usually one of
+several answers already on file, taken as-is or with a word changed. So the review window
+shows every answer for a recording in one list (the engine that pasted, every engine that
+ran beside it, every Run made there, any benchmark transcript) and one right-click keeps
+one as the **winner**. Nothing below changes for *this* item: the winner is still the
+record's `correction`, still written only through `confirm_correct`/`write_correction`
+(now behind `archive.set_winner`), and `verdict`'s three states still classify the corpus
+a regression run would read. What is new for it is provenance — `winner_from` (item 28)
+names the decode or companion the kept text came from, which is the fact a corpus-wide
+"which settings already get this right" count would need and could not have had.
+
 **What is still open is the automated regression run** described under "The regression run"
 further down: a CER sweep across every recorded correction, run as a deliberate check
 before and after a change to `HOTWORDS`, the prompt, VAD or the model, rather than
@@ -1985,7 +1998,9 @@ rather than guessed at. None blocks the workflow.
   PyGui input, which has no per-token colouring, so the pane opposite it draws the whole
   inline diff instead of its own half (`textdiff.side(..., "both")`). It works and nothing
   is hidden, but the editable side is the one place in the window where a change is not
-  colour-coded. A read/edit toggle per pane would fix it and is not built.
+  colour-coded. A read/edit toggle per pane would fix it and is not built. *(Still true
+  2026-09-14, about the **Winner** pane -- the editable buffer is the kept answer now and
+  `My text (editable)` is gone, but it is the same widget with the same limitation.)*
 
 - **Neither pane scrolls in step with the other.** Two long transcripts side by side wrap
   differently, so line 40 on the left is not line 40 on the right, and each child window
@@ -2013,24 +2028,32 @@ rather than guessed at. None blocks the workflow.
   selector, so the click clears its own highlight and prints a hint. If the owner finds
   themselves left-clicking rows expecting something, "show this decode in the right pane"
   is the obvious meaning -- but that is a decision about the window's one-selector rule,
-  not a tidy-up.
+  not a tidy-up. *(2026-09-14: still a selectable that answers a left click with a hint,
+  but the row now carries the choice two cells to its left -- the A and B columns are
+  clickable in their own right, which is what the hint points at, and the spanning
+  selectable is gone so it cannot sit over them.)*
 
 - **The right-click menu is not discoverable.** Nothing on screen advertises it except the
   line above the runs table ("right-click a row to make it the reference..."). A small
   button column per row would be discoverable and would cost horizontal space in a table
   that is already eight columns wide; the hint text was the cheaper half. Worth revisiting
-  if the owner reports not finding it.
+  if the owner reports not finding it. *(2026-09-14: still only the hint line, reworded for
+  the answers table -- "tick A and B to compare two of them; right-click a row to keep it,
+  or to take it and edit it first" -- above a table that is ten columns wide now, so the
+  button column got no cheaper.)*
 
 **Added by the Apply pass (2026-09-07):**
 
-- **Apply is per pane; `Save as Reference` still is not.** The two buttons now sit within
-  an inch of each other and disagree about what "this pane" means: `Apply -> window` takes
-  the pane's own text (the owner's explicit call), `Save as Reference` takes the editable
-  buffer regardless. Both behaviours are right on their own terms -- one changes your
-  document, the other records a decision -- but the asymmetry is now visible on screen.
-  Softened rather than resolved by the row menu (2026-09-07): the case this was really
-  about -- "that attempt is the good one, keep it" -- is now one right-click on the
-  attempt's own row, so the pane no longer has to be the unit of that decision.
+- **Apply is per pane; `Save as Reference` still is not -- resolved, 2026-09-14.** The two
+  buttons sat within an inch of each other and disagreed about what "this pane" means:
+  `Apply -> window` took the pane's own text (the owner's explicit call), `Save as
+  Reference` took the editable buffer regardless. Both behaviours were right on their own
+  terms -- one changes your document, the other records a decision -- but the asymmetry was
+  visible on screen. Softened by the row menu (2026-09-07) and ended by the answers pass:
+  there is no free-floating buffer left to save, so there is no central Save either. Each
+  pane has **Make winner** beside its **Copy** and **Apply -> window**, all three meaning
+  *this pane*, and on the winner's own pane that button means "keep the edits I just made"
+  -- the same write with the provenance left where it was.
 
 - **The applied text is not recorded anywhere.** A repair that was good enough to paste
   into the document is exactly the text a `Save as Reference` would want, and Apply
@@ -2038,6 +2061,34 @@ rather than guessed at. None blocks the workflow.
   action is tempting and was left out on purpose: it would make a paste into somebody's
   editor also a verdict about the archive, and those are separate decisions. Worth
   revisiting only if the owner finds themselves doing both every time.
+
+**Added by the answers pass (2026-09-14):**
+
+- **A winner taken from a benchmark file records no origin, and neither does the Cleanup
+  tab's rewrite.** `winner_from` (item 28) points at an answer that is *in* the record --
+  a decode in `runs`, or an entry in `companions`. A transcript read out of
+  `logs/external/<source>.jsonl` is in neither, by the 2026-09-11 decision that another
+  engine's benchmark stays a file rather than being backfilled into hundreds of the
+  owner's records; so keeping one writes the text and a `null`, the winner's row reads
+  "kept, origin not recorded", and the Kept column falls back to marking every row whose
+  text matches. The Cleanup tab's "Keep as the winner" is the same `null` for a different
+  and more final reason: a language model's rewrite is not one of the answers on file at
+  all, and pointing the record at one would claim it was. Closing the first would take
+  either a third `kind` naming a source file and a line in it -- which makes the record
+  depend on a gitignored file that can be regenerated or deleted under it -- or filing
+  benchmark lines as companions on read, which is exactly the backfill that decision
+  refused. Worth doing only if keeping benchmark answers becomes common enough that
+  counting which source won is a question somebody has.
+
+- **The recordings list cannot tell an engine that ran live from one that was Run here
+  afterwards.** The "Ran" column is built from `archive.latest_companions`, which does not
+  look at `source`, so a recording re-decoded with GigaAM in the review window gains a dim
+  `G` indistinguishable from one where GigaAM ran beside the dictation. The column's
+  question is "is there a second answer to look at?", to which this is a correct *yes* --
+  but "how many of my dictations actually had two engines on them" is a different
+  question and this column would answer it wrongly. The answers table itself is exact
+  (a live companion's Role reads `companion`, a Run's reads `re-run`); only the
+  one-letter summary conflates them.
 
 ---
 
@@ -2695,7 +2746,7 @@ No such application has been seen; there is nowhere to look for one except by us
 
 ---
 
-## 28. The record does not say *which decode* a reference came from
+## 28. The record does not say *which decode* a reference came from -- done, 2026-09-14
 
 Noticed while building the one-click "Make this the reference" flow (2026-09-07), and
 deliberately not patched over at the time.
@@ -2732,6 +2783,44 @@ explicitly scoped to UI affordances over the existing field. The string match is
 for the thing on screen (it marks what *is* the reference text), just not sufficient for
 provenance. Worth doing when something actually wants to count preset wins across the
 archive -- until then, this is a note, not a task.
+
+**Resolved, 2026-09-14, by the schema change this item asked for -- with one difference
+from the sketch above.** The key is `winner_from` rather than `correction_from`, because
+the vocabulary moved with it: the review window has no "reference" any more, it has a list
+of **answers** and a **winner** taken from one of them (CLAUDE.md's entry for the same
+day). Schema **4**, one top-level key beside `correction`, additive exactly the way
+`companions` was:
+
+    "winner_from": null
+                 | {"kind": "decode",    "at": "<that decode's own `at`>"}
+                 | {"kind": "companion", "engine": "<name>", "at": "<its own `at`>"}
+
+`at` and not an index, for the reason this item guessed at: it is already unique per
+attempt, it survives a re-fold into an existing run, and an index would be invalidated by
+the next append. The kind exists because a companion is not in `runs` at all -- that
+second list did not exist when this was written.
+
+What the sketch got right and what it got wrong. Right: no migration, `null` means "typed,
+or from before this existed", the Kept column marks the recorded answer when there is one
+and falls back to the string match when there is not (`review.kept_from`, which is where
+`is_reference`'s "every matching row" behaviour went). Wrong: it is **not** an optional
+keyword the two writers take from their callers by hand. `archive.set_winner` is one front
+door over `confirm_correct`/`write_correction` -- still the only two functions that put
+text in `correction`, still branching between them on whether the text equals what was
+pasted, so `verdict`'s three states keep meaning what they mean -- and it writes the text
+and the provenance in one locked update, so a record cannot be left holding one without
+the other. `set_correction` clears the key when no origin is given, which is what keeps a
+`ptt fix` correction from inheriting the last one.
+
+**What is deliberately still not stored: how far the kept text was edited.** Both texts are
+on file, so the counts are a pure function of two strings (`textdiff.edit_counts`, words
+added/removed/changed with punctuation tallied apart) and are recomputed on read. A stored
+number can drift from the texts it describes; a derived one cannot.
+
+Two origins that still cannot be recorded, both of them honest `null`s rather than gaps in
+the writing path -- a benchmark file's transcript and the Cleanup tab's rewrite are not
+answers *in* the record, so there is nothing for the record to point at. See item 22's
+2026-09-14 bullets.
 
 
 ## 29. The flagging pass points at the right places and at a lot of others (2026-09-08)
@@ -2871,20 +2960,37 @@ is not a trade this project makes. Worth doing if it is ever bumped for another 
 re-decode a handful of `dataset/` recordings through the real `Engine.transcribe` before
 and after, and check the VAD-only path separately.
 
-**d. The review window cannot Run a companion engine.** The repair bench re-decodes with
-Whisper only — presets, per-call overrides, repeats, the runs table, the Ref column, all of
-it is Whisper's. A companion appears as a pane and nothing more. Worth having: "decode this
-recording with GigaAM now" for a recording archived before the engine set included it, and
-for the 530 already in `dataset/`. It is not a small change: a companion has no presets and
-no run identity, so it would need its own row shape rather than joining `runs`, which is
-the same argument that put `companions` in a flat list.
+**d. The review window cannot Run a companion engine -- done, 2026-09-14.** The repair
+bench re-decoded with Whisper only — presets, per-call overrides, repeats, the runs table,
+the Ref column, all of it was Whisper's, and a companion appeared as a pane and nothing
+more. There is a combo beside the Run button now ("Preset ... **with** ... Run"), and
+picking GigaAM decodes the same audio again with the options grid deliberately not
+consulted — that engine has no decoding parameters — which the panel says in so many words
+rather than leaving to be inferred from a panel that has stopped doing anything. This
+paragraph was right that it is not a small change and right about why: the answer is filed
+as a **companion** with `source="review"`, not as an attempt in `runs`, because a run's
+`settings` block is faster-whisper's options and another engine has none. What made it
+affordable in the end is that the whole table became a list of *answers* rather than a
+table of decodes, so a companion already had a row shape; several attempts by one engine
+are separate rows (`[gigaam-v3]`, `[gigaam-v3 #2]`, …) rather than the newest replacing
+the rest. The review process holds its own ~500 MB GigaAM rather than borrowing the app's:
+`reviewipc` serves Whisper decodes and nothing else, and a second IPC surface is not worth
+inventing for a CPU model that size. The 530 recordings archived before the engine set
+existed can now be re-decoded one at a time from the window; doing all of them at once is
+still `tools/` work (item 22's "apply these settings to everything").
 
 **e. The chooser's "Engines" tab has never been on screen in a test.** Its pure helpers
-(`_engine_save_hint`, `_install_status_text`, `_engine_run_tag`) have tests; the tab
-itself, the paste combo re-populating when a checkbox is ticked, and the install button's
-progress line during a real 95 s download have only been read, not watched. This suite
-deliberately never creates a Dear PyGui context, so that gap is structural — it is closed
-by the owner opening the window, not by another test.
+(`_engine_save_hint`, `_install_status_text`, `_engine_run_tag`, and since 2026-09-14
+`_engine_summary`, `_engine_cost`, `_stripe_text`) have tests; the tab itself and the
+install button's progress line during a real 95 s download have only been read, not
+watched. This suite deliberately never creates a Dear PyGui context, so that gap is
+structural — it is closed by the owner opening the window, not by another test. It grew
+rather than shrank on 2026-09-14, when the tab was rebuilt as one card per engine: the
+paste-engine combo this paragraph named is gone (each card carries its own "pastes into
+your text" marker), and what has never been watched now includes the stripe column's
+guessed height (`_CARD_STRIPE_LINES` is a count of glyphs standing in for a laid-out card,
+so a card that lays out taller than the guess shows a stripe that stops short), the marker
+moving between cards, and GigaAM's fields appearing and disappearing with its checkbox.
 
 **f. No GPU provider for GigaAM, on purpose.** onnxruntime has CUDA and DirectML and this
 build ships neither. Beyond the wheel size, putting it on the GPU would give up the reason

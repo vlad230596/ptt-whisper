@@ -227,3 +227,151 @@ def test_marked_pieces_go_through_wrap_unchanged() -> None:
     lines = textdiff.wrap(pieces, 10)
     assert lines and all(kind in (textdiff.SAME, textdiff.MARK)
                          for line in lines for kind, _ in line)
+
+
+# ------------------------------------------------------------------ edit_counts
+#
+# What the review window shows next to the Winner: how much the owner changed after
+# taking one of the answers on file. Counted in words, with a substitution counted once,
+# and with punctuation tallied apart -- the expected numbers are written as literals so
+# that a change to the counting is a failing test rather than a silent drift in a line
+# somebody reads every day.
+
+_MINUS = "−"  # U+2212 MINUS SIGN, what edit_counts_text prints for a removal.
+
+
+def test_identical_text_is_no_edits_at_all() -> None:
+    counts = textdiff.edit_counts("Привет, мир.", "Привет, мир.")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 0, 0, 0)
+    assert counts.total == 0
+    assert not counts.any and not counts
+    assert textdiff.edit_counts_text(counts) == "no edits"
+
+
+def test_one_inserted_word() -> None:
+    counts = textdiff.edit_counts("раз два", "раз новый два")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (1, 0, 0, 0)
+    assert counts.any and bool(counts)
+
+
+def test_one_deleted_word() -> None:
+    counts = textdiff.edit_counts("раз новый два", "раз два")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 1, 0, 0)
+
+
+def test_a_substituted_word_is_one_change_not_a_removal_plus_an_addition() -> None:
+    """The distinction the owner asked for by name: replacing a word is one edit. The
+    coloured diff still renders it as a DEL followed by an INS -- that is what a reader
+    wants to see -- but counting it as two would say this recording was edited twice as
+    much as it was."""
+    counts = textdiff.edit_counts("запусти numpy", "запусти NAMP")
+    assert (counts.added, counts.removed, counts.changed) == (0, 0, 1)
+    assert textdiff.edit_counts_text(counts) == "~1 word"
+
+
+def test_an_uneven_replace_pairs_what_it_can_and_the_surplus_is_added() -> None:
+    """Two words becoming three: two of them are changes and the third is an addition."""
+    counts = textdiff.edit_counts("альфа бета", "гамма дельта эпсилон")
+    assert (counts.added, counts.removed, counts.changed) == (1, 0, 2)
+
+
+def test_an_uneven_replace_the_other_way_round_leaves_a_removal() -> None:
+    counts = textdiff.edit_counts("гамма дельта эпсилон", "альфа бета")
+    assert (counts.added, counts.removed, counts.changed) == (0, 1, 2)
+
+
+def test_a_lost_comma_is_a_mark_and_no_word_at_all() -> None:
+    """Punctuation is kept apart because losing it is this project's signature failure --
+    folding a dropped comma into "changed words" would hide the one thing this line is
+    there to surface."""
+    counts = textdiff.edit_counts("Потом посмотрим, что покажет",
+                                  "Потом посмотрим что покажет")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 0, 0, 1)
+    assert textdiff.edit_counts_text(counts) == "1 mark"
+
+
+def test_a_mark_swapped_for_another_mark_counts_on_both_sides() -> None:
+    """Every punctuation token in a non-equal opcode counts, whichever side it is on, so
+    a comma becoming a full stop is two marks touched. Written down because it is the one
+    place the tally is not symmetric with how the words in the same opcode are paired."""
+    counts = textdiff.edit_counts("готово, дальше", "готово. дальше")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 0, 0, 2)
+
+
+def test_words_and_marks_are_counted_side_by_side() -> None:
+    counts = textdiff.edit_counts("готово, дальше едем", "готово дальше поехали")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 0, 1, 1)
+    assert textdiff.edit_counts_text(counts) == "~1 word · 1 mark"
+
+
+def test_a_real_russian_edit() -> None:
+    """A measured case, not a constructed one: a term inserted, a conjunction dropped and
+    a numeral spelled out. All three kinds at once, one of each."""
+    before = ("Давай закоммитим изменения в git и запустим тесты. Потом посмотрим, что "
+              "покажет doctor, и если всё зелёное, соберём релиз на 3 машинах.")
+    after = ("Давай закоммитим изменения в git и запустим тесты. Потом посмотрим, что "
+             "покажет ptt doctor, если всё зелёное, соберём релиз на трёх машинах.")
+    counts = textdiff.edit_counts(before, after)
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (1, 1, 1, 0)
+    assert counts.total == 3
+    assert textdiff.edit_counts_text(counts) == f"+1 {_MINUS}1 ~1 words"
+
+
+def test_an_empty_before_is_all_additions() -> None:
+    counts = textdiff.edit_counts("", "новый текст")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (2, 0, 0, 0)
+
+
+def test_an_empty_after_is_all_removals() -> None:
+    counts = textdiff.edit_counts("новый текст", "")
+    assert (counts.added, counts.removed, counts.changed, counts.marks) == (0, 2, 0, 0)
+
+
+def test_two_empty_texts_are_no_edits() -> None:
+    assert textdiff.edit_counts("", "").total == 0
+
+
+def test_rewrapping_is_not_an_edit() -> None:
+    """Same rule `word_diff` follows: tokens compare on their text, not on the space in
+    front of them, and the Winner is stored soft-wrapped."""
+    assert not textdiff.edit_counts("one two\nthree", "one   two three")
+
+
+# ------------------------------------------------------------------ edit_counts_text
+
+def test_the_line_omits_a_zero_component() -> None:
+    assert textdiff.edit_counts_text(textdiff.EditCounts(added=1)) == "+1 word"
+    assert textdiff.edit_counts_text(textdiff.EditCounts(removed=1)) == f"{_MINUS}1 word"
+    assert textdiff.edit_counts_text(textdiff.EditCounts(changed=1)) == "~1 word"
+
+
+def test_the_line_carries_all_three_kinds_in_a_fixed_order() -> None:
+    counts = textdiff.EditCounts(added=3, removed=2, changed=4)
+    assert textdiff.edit_counts_text(counts) == f"+3 {_MINUS}2 ~4 words"
+
+
+def test_the_word_is_pluralised_against_the_three_kinds_together() -> None:
+    """One added and one removed is two words edited, even though neither count is 2."""
+    assert textdiff.edit_counts_text(
+        textdiff.EditCounts(added=1, removed=1)) == f"+1 {_MINUS}1 words"
+
+
+def test_marks_are_appended_after_the_words() -> None:
+    counts = textdiff.EditCounts(added=1, marks=2)
+    assert textdiff.edit_counts_text(counts) == "+1 word · 2 marks"
+
+
+def test_marks_alone_stand_on_their_own() -> None:
+    assert textdiff.edit_counts_text(textdiff.EditCounts(marks=1)) == "1 mark"
+    assert textdiff.edit_counts_text(textdiff.EditCounts(marks=2)) == "2 marks"
+
+
+def test_nothing_at_all_says_so_in_words() -> None:
+    assert textdiff.edit_counts_text(textdiff.EditCounts()) == "no edits"
+
+
+def test_the_counts_are_frozen() -> None:
+    """It is handed to the render thread and read once per frame; a mutable one would be
+    a second copy of the same question waiting to disagree with the diff beside it."""
+    with pytest.raises(Exception):
+        textdiff.EditCounts().added = 5  # type: ignore[misc]

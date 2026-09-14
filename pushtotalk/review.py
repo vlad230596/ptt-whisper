@@ -27,36 +27,42 @@ definitions `tools/sweep.py` uses, so a result found here and a sweep arm mean t
 thing.
 
 **Apply closes the loop back into the window the text came out wrong in (2026-09-07).**
-Each pane has an Apply button beside its Copy and "-> mine", and it pastes *that pane's*
-text over the last dictation -- in the window it was pasted into, in place, through the
-running PushToTalk instance (`reviewipc.send_apply`, `app.py`'s
+Each pane has an Apply button beside its Copy and "Make winner", and it pastes *that
+pane's* text over the last dictation -- in the window it was pasted into, in place,
+through the running PushToTalk instance (`reviewipc.send_apply`, `app.py`'s
 `_handle_review_apply`). The target is armed by F2 on the app's side: it re-selects what
 it pasted and verifies it byte for byte before handing this window a description of it
 (see `_absorb_payload`/`apply_hint`). Apply is greyed out, with the reason on screen, when
 there is nothing armed, when the armed window has gone, when this is a standalone
-`ptt review` with no instance to ask, or when the pane is empty. It never writes a
-correction: "Save as Reference" and "Mark correct as-is" remain the only two ways a
-verdict is recorded.
+`ptt review` with no instance to ask, or when the pane is empty. It never records a
+decision: keeping a **winner** is the only way one is written, and pasting a repair into
+somebody's editor is not one.
 
-**The reference is usually a decode, not a typed correction (2026-09-07).** The record's
-`correction` field is what this window calls the reference, and most of the time the text
-that belongs in it is already on file: it came out of a Run under other settings, and
-nobody typed anything. So a decode row's **right-click menu** writes it in one click
-("Make this the reference"), or loads it into the editable buffer and leaves you there
-without writing anything ("Convert to reference and edit"), alongside "Copy text" and
-"Show in the left/right pane". The runs table's **Ref** column marks whichever decode's
-text is what is saved, so the choice stays legible afterwards, and a line beside "Save as
-Reference" says whether the buffer is that text, differs from it, or there is none yet
-(`reference_status`), with "Revert to saved" as the way back. All of it is UI over the one
-existing field -- there is no second store and no schema change; see `is_reference` for
-why several rows can be marked at once.
+**Everything here is an *answer*, and one of them is the winner (2026-09-14).** A
+recording has several texts -- the engine whose answer was pasted, every companion engine
+that ran beside it, every Run made here, whatever a benchmark file in `logs/external/`
+has -- and `build_answers` puts them in one list that the table, the A/B selection and
+both panes all read. The **winner** is the one the owner kept; it is the record's existing
+`correction` field, and `archive.winner_from` (schema 4) records *which answer it was
+taken from*. How far it has been edited since is recomputed from the two texts
+(`textdiff.edit_counts`) rather than stored, because a number written down beside two
+strings can disagree with them and a derived one cannot.
+
+**"My text (editable)" is gone, and that was the owner's call**: *"мой текст вырожденный
+случай ... я редактирую какой-то из вариантов, и тогда, скорее всего, это референс"*.
+Typing a transcript from nothing does not happen; taking the better of two engines'
+answers and fixing two words in it does. So there is no free-floating buffer to save --
+the winner pane edits the winner, a row's menu keeps one in a click ("Make this the
+winner") or hands it over to be edited first ("Take it and edit"), and the **Kept** column
+marks the row it came from so the choice stays legible afterwards.
 
 **This is a GUI front end over the archive, not a second source of truth.**
 `archive.list_entries`/`archive.verdict` classify what is on disk;
-`archive.confirm_correct`/`archive.write_correction` are the only two ways a correction
-gets written, and `cli.py`'s `ptt fix` uses the same two functions. Running a decode never
-records a correction by itself -- "Save correction" and "Mark correct as-is" are separate,
-explicit actions, so a comparison can never be mistaken for a verdict.
+`archive.confirm_correct`/`archive.write_correction` are still the only two functions that
+put text in `correction`, and `archive.set_winner` -- which every route here goes through
+-- is a front door over them that adds the provenance. `cli.py`'s `ptt fix` calls the same
+two directly. Running a decode never records a decision by itself, so a comparison can
+never be mistaken for one.
 
 **Its own window, not a third tab on `micui.py`'s chooser.** Browsing 386-and-growing
 recordings, playing audio and comparing re-runs is a different task from a quick
@@ -79,7 +85,7 @@ interactive). The "decode from the raw capture instead" checkbox is hidden entir
 there is none for the selected stem, resets to unticked on every new selection, and its
 choice is recorded on the resulting decode as `capture_source`
 (`archive.VALID_CAPTURE_SOURCES`) so it stays visible later in the runs table and the pane
-combo (`decode_label`'s trailing `[raw]`) -- not folded into `settings`, which must stay
+combo (the answer's own detail on its row) -- not folded into `settings`, which must stay
 exactly `Engine.effective_options()`'s own output. See `_run_audio_source`.
 
 **The window is hidden, never closed, and one process serves every open.** Building it
@@ -144,6 +150,7 @@ import sounddevice as sd
 from . import archive
 from . import asr
 from . import config as cfg
+from . import engines
 from . import external
 from . import llmclean
 from . import paste
@@ -168,6 +175,19 @@ _open = threading.Lock()
 _close_requested = threading.Event()
 
 _MAIN = "review_main"
+# The two columns. The dictations stay on the left while the right-hand side is the
+# working surface for whichever one is selected -- see `_build_recordings_tab` for why
+# the single scrolling column this replaced was the whole complaint.
+# The dictations rail. Wide enough for a time, a duration, the engine letters and a
+# preview worth reading, and no wider -- the comparison is what the window is for.
+_RAIL_W = 340
+_LEFT_RAIL = "review_left_rail"
+_RIGHT_PANE = "review_right_pane"
+_LIST_COUNT = "review_list_count"
+_SEL_TIME = "review_selected_time"
+_APPLY_BTN = "review_apply_button"
+_TRY_AGAIN = "review_try_again"
+_ENGINES_NOTE = "review_engines_note"
 _SEARCH = "review_search"
 _TABLE_HOST = "review_table_host"
 # The recordings table itself, inside that host. Tagged so the backfill can append rows
@@ -179,7 +199,7 @@ _TABLE = "review_table"
 _SLOW_TABLE_MS = 20.0
 _SELECTED_LABEL = "review_selected_label"
 _RATING_LABEL = "review_rating_label"
-# The one-line answer to "is what I am typing what is on file?" -- see reference_status.
+# The one-line answer to "is what I am typing what is on file?" -- see winner_status.
 _REF_LABEL = "review_reference_label"
 _RUNS_HOST = "review_runs_host"
 _DIFF_SUMMARY = "review_diff_summary"
@@ -199,19 +219,11 @@ _L_DIFF = "review_left_diff"
 _R_DIFF = "review_right_diff"
 _L_MINE = "review_left_mine"
 _R_MINE = "review_right_mine"
-# "Paste this pane over the last dictation, in the window it went into." One per pane
-# rather than one button whose meaning depends on which combo is selected -- the owner's
-# own call ("кнопка рядом с правой панелью"), and the reason is that the two panes are
-# usually a reference and an attempt, so which one is being applied is the whole question.
-_L_APPLY = "review_left_apply"
-_R_APPLY = "review_right_apply"
-
-# The two pane sources that are not a decode. Chosen as literal combo labels because a
-# combo's value *is* its label; `_pane_text` tells them apart from a decode label by
-# identity, and `decode_label` puts a "#" in front of every decode so the three can never
-# collide.
-MY_TEXT = "My text (editable)"
-REFERENCE = "Reference (saved)"
+# There is one Apply button (`_APPLY_BTN`), not one per pane. The per-pane pair was the
+# right answer when a pane's meaning came from a combo and nothing else said which side
+# was which -- the owner's "кнопка рядом с правой панелью". A and B are now on the rows
+# and on the button's own label, so a second button would be a second way to ask one
+# question, which is what this whole layout is an argument against.
 
 # The settings panel. One tag per overridable option, plus the preset combo -- the values
 # are read straight back out of these in `_field_values()`, so the panel and the override
@@ -268,6 +280,11 @@ _RUN_RAW_HINT = "review_run_raw_hint"
 # Try-then-fall-back either way -- unticking it, or no instance being reachable, both
 # just mean "load a local model", the only thing this window has ever done before.
 _RUN_USE_SHARED = "review_run_use_shared_engine"
+# Which recogniser Run hands the audio to. Whisper is the only one with decoding
+# parameters, so this also decides whether the settings panel below means anything --
+# see `_on_run_engine_changed`.
+_RUN_ENGINE = "review_run_engine"
+_RUN_ENGINE_NOTE = "review_run_engine_note"
 
 # (token, button label) for the three ratings, in the order they are offered. The tokens
 # are archive.VALID_RATINGS -- English internal state, Russian-facing labels, the same
@@ -292,13 +309,23 @@ _DIFF_COLORS = {
     textdiff.MARK: (240, 170, 80),
 }
 
-# Fallback when the diff pane has not been laid out yet (before the first frame, and in
-# every test) -- `_pane_width_chars` measures the real width when it can.
-_DIFF_FALLBACK_CHARS = 150
-# Segoe UI 16 px averages a shade under 8 px per character on this machine across mixed
-# Russian and Latin text. Only used to turn a pixel width into a wrap column, where being
-# a character or two conservative costs nothing.
-_DIFF_PX_PER_CHAR = 7.8
+# Fallback when nothing can answer how wide the pane is -- no viewport (tests) and no
+# layout yet. Deliberately narrow: a line that wraps early is a cosmetic loss, and one
+# that wraps late runs off the right edge of the pane, where the words are simply gone.
+_DIFF_FALLBACK_CHARS = 60
+# Measured off a screenshot of the real window rather than guessed: 48 characters of
+# ordinary Russian occupy 410 px in Segoe UI at 16 px x 1.5 DPI scale, i.e. 5.7 px per
+# character per scale unit. The old 7.8 was never wrong in a visible way -- until this
+# was fixed `_pane_width_chars` could not measure the pane at all and returned a
+# 150-character fallback, so every long line was drawn a third wider than the pane and
+# clipped.
+#
+# Close to the measured average on purpose. The safety margin against a line of capitals
+# or Latin technical terms -- both wider than Cyrillic lower case -- is taken **once**,
+# in `_SPLIT_CHROME`, which under-reports the pane by about 4%. Taking it here as well
+# left a quarter of every pane empty, which on a window whose whole job is reading two
+# transcripts side by side is a quarter of the reading room.
+_DIFF_PX_PER_CHAR = 5.9
 
 # The tab bar, and the two tabs. The Cleanup tab is where the experimental second layer
 # lives; entering it loads a language model and leaving or hiding drops it.
@@ -320,6 +347,11 @@ _C_FLAG_PROMPT = "review_c_flag_prompt"
 _C_FIX_NOTE = "review_c_fix_note"
 _C_FLAG_NOTE = "review_c_flag_note"
 _C_SOURCE = "review_c_source"
+# Which dictation and which of its answers the text in the Source box came from. The tab
+# is a working surface on somebody's transcript, and until this existed the text arrived
+# with no way to tell whose it was -- which matters most in the case the tab is for,
+# where the answer being cleaned is one of several for that recording.
+_C_FROM = "review_c_from"
 _C_OUT_COL = "review_c_out_col"
 _C_OUT_HOST = "review_c_out_host"
 _C_OUT_TEXT = "review_c_out_text"
@@ -478,6 +510,35 @@ def stamp_text(entry: archive.Entry) -> str:
     return entry.timestamp.strftime("%Y-%m-%d %H:%M:%S") if entry.timestamp else entry.stem
 
 
+def header_time(entry: archive.Entry) -> str:
+    """The time on its own, for the line above the answers.
+
+    Not `list_stamp`: that one folds the date in for an older recording, which is right
+    in a list where the date is what tells two rows apart and wrong here, where the very
+    next thing on the line is `selected_meta` -- which opens with the date.
+    """
+    stamp = entry.timestamp
+    return entry.stem if stamp is None else stamp.strftime("%H:%M:%S")
+
+
+def list_stamp(entry: archive.Entry) -> str:
+    """The time for a recording made today, the date and time for an older one.
+
+    The full `stamp_text` date is 19 characters of which 10 are the same on every row
+    somebody is actually looking at -- the list is newest-first and the work happens on
+    what was dictated minutes ago. The date comes back the moment it is the thing that
+    tells two rows apart.
+    """
+    stamp = entry.timestamp
+    if stamp is None:
+        return entry.stem
+    from datetime import datetime
+    today = datetime.now().date()
+    if stamp.date() == today:
+        return stamp.strftime("%H:%M:%S")
+    return stamp.strftime("%d %b %H:%M")
+
+
 def preview_text(text: str, limit: int = 90) -> str:
     """The Preview column: whitespace-collapsed, truncated with an ellipsis past
     `limit` characters."""
@@ -538,27 +599,6 @@ def when_text(decode: dict) -> str:
     return raw[:19].replace("T", " ")
 
 
-def decode_label(index: int, decode: dict) -> str:
-    """One decode as a combo entry: `#3  2026-08-25 10:14  sweep pad600 [raw]`.
-
-    The leading `#` is load-bearing -- it is what keeps a decode label from ever colliding
-    with `MY_TEXT` or `REFERENCE`, which share the same combo. The number matches the `#`
-    column of the decodes table, so the two read as one list.
-
-    `[raw]` only appears for a decode explicitly recorded as having come from the raw
-    capture ring rather than the archived mp3 -- the common case (mp3, or unknown/not
-    applicable) adds nothing, the same "only the exception is worth a token" rule
-    `preset` already follows here.
-    """
-    parts = [f"#{index + 1}", when_text(decode), str(decode.get("source") or "?")]
-    preset = decode.get("preset")
-    if preset:
-        parts.append(str(preset))
-    if decode.get("capture_source") == "raw_capture":
-        parts.append("[raw]")
-    return "  ".join(parts)
-
-
 def capture_source_text(decode: dict) -> str:
     """The runs table's Capture column: "raw" for a decode explicitly recorded as coming
     from the raw-capture ring, "mp3" for one explicitly recorded as the archived mp3, an
@@ -574,47 +614,41 @@ def capture_source_text(decode: dict) -> str:
     return "—"
 
 
-def is_reference(decode: dict, reference: str | None) -> bool:
-    """Whether this decode's text *is* the recording's saved reference.
+def kept_from(answers: list[Answer], winner: str | None,
+              winner_from: dict | None) -> set[str]:
+    """Which rows to mark as the one the winner was taken from.
 
-    Exact, after the same strip `archive.set_correction` already applies on the way in --
-    so a decode that produced the reference matches it byte for byte, and one that merely
-    resembles it does not. Anything but a string on either side is "no": a decode with no
-    text and a recording with no reference are both "nothing to match", not a match.
-
-    **Several decodes can match, and all of them are marked.** The record stores the
-    reference as *text*, not as a pointer to the decode it came from (see the note in
-    CLAUDE.md's repair-bench section and BACKLOG item 22), so when two Runs produced the
-    same string there is genuinely no fact on file about which of them was kept. Marking
-    both is the honest answer; picking one would be an invention.
+    Normally exactly one, because the record names it (`archive.winner_from`). The
+    fallback matters and is the old behaviour: a record written before that field existed
+    -- or a correction typed through `ptt fix`, which has no origin to record -- knows
+    only the winner's *text*, so every answer whose text matches is marked. That is the
+    honest answer where there is no fact on file about which was kept; marking one would
+    be an invention. See the note in CLAUDE.md's repair-bench section.
     """
-    if not isinstance(reference, str) or not isinstance(decode.get("text"), str):
-        return False
-    return decode["text"].strip() == reference.strip()
+    origin = find_answer(answers, winner_from)
+    if origin is not None:
+        return {origin.key}
+    kept = (winner or "").strip()
+    if not kept:
+        return set()
+    return {a.key for a in answers
+            if a.kind != KIND_WINNER and a.text.strip() and a.text.strip() == kept}
 
 
-def reference_text(decode: dict, reference: str | None) -> str:
-    """The runs table's Ref column: "ref" for the decode (or decodes) whose text is what
-    is saved as this recording's reference, an em dash for the rest. The one thing that
-    makes "make this the reference" legible afterwards -- without it, one click writes a
-    field nothing on screen reflects."""
-    return "ref" if is_reference(decode, reference) else "—"
+def winner_status(buffer: str, saved: str | None) -> str:
+    """The line beside the button that would change the winner: whether what is in the
+    editable pane is what is on file.
 
-
-def reference_status(buffer: str, reference: str | None) -> str:
-    """The line beside "Save as Reference": whether the editable buffer is what is on
-    file.
-
-    Three states, because they call for three different next actions -- save it, nothing
-    to do, or decide which of the two you meant (that last one is what "Revert to saved"
-    is for). Compared stripped, the same way `is_reference` and `archive.verdict` compare,
-    so a trailing newline typed into the box never reads as an unsaved edit.
+    Three states, because they call for three different next actions -- keep it, nothing
+    to do, or decide which of the two you meant (that last one is what "Revert" is for).
+    Compared stripped, the same way `kept_from` and `archive.verdict` compare, so a
+    trailing newline typed into the box never reads as an unsaved edit.
     """
-    if reference is None:
-        return "no reference saved for this recording yet"
-    if buffer.strip() == reference.strip():
-        return "my text is the saved reference"
-    return "my text differs from the saved reference (unsaved)"
+    if saved is None:
+        return "nothing kept for this recording yet"
+    if buffer.strip() == saved.strip():
+        return "this is the winner on file"
+    return "edited since it was kept -- not saved"
 
 
 def in_time_order(decodes: list[dict]) -> list[dict]:
@@ -658,43 +692,583 @@ def decode_index_at(decodes: list[dict], at: str | None) -> int | None:
     return next((i for i, d in enumerate(decodes) if d.get("at") == at), None)
 
 
-def pane_options(decodes: list[dict], externals: list[str] | None = None) -> list[str]:
-    """Everything either pane can be pointed at, newest decode last.
+# ------------------------------------------------------------------- answers
+# One recording produces several **answers** now, not one transcript with re-runs filed
+# under it: the engine whose text was pasted, every companion engine that ran beside it
+# (CLAUDE.md, "Two recognisers at once"), every Run made in this window afterwards,
+# whatever a benchmark file in `logs/external/` has for this recording -- and the
+# **winner**, the one the owner decided to keep.
+#
+# They are one list on purpose. Before this the window had three parallel ideas of "a
+# text for this recording" -- the decodes table, the pane combo's two fixed entries, and
+# an editable buffer with no provenance at all -- and choosing between them meant knowing
+# which mechanism held which. `Answer` is the single shape everything downstream reads:
+# the table rows, the A/B selection, the pane headers and the diff.
+#
+# **"My text (editable)" is gone, and that was the owner's call rather than a
+# simplification made here**: *"мой текст вырожденный случай... я редактирую какой-то из
+# вариантов, и тогда, скорее всего, это референс"*. Typing a transcript from nothing is
+# not a thing that happens; taking the better of two engines' answers and fixing two
+# words in it is. So the winner is always taken *from* an answer, the record remembers
+# which one (`archive.winner_from`), and the row says how far it has since been edited.
 
-    `MY_TEXT` and `REFERENCE` come first because they are the fixed entries: their labels
-    do not move when a Run appends a decode, so the combo does not reshuffle underneath a
-    selection that is still valid. `externals` (see `external.labels_for`) sit with them
-    for the same reason -- one per engine benchmarked over this archive, fixed for the
-    recording and unaffected by anything a Run does.
+KIND_DECODE = "decode"
+KIND_COMPANION = "companion"
+KIND_EXTERNAL = "external"
+KIND_WINNER = "winner"
+
+# What an answer *was* to this recording, which is a different question from which engine
+# produced it. "pasted" is the one that reached the caret; "companion" ran beside the
+# dictation and did not (see `archive.store`'s `paste_engine`); "re-run" was made here
+# afterwards; "benchmark" came from a file; "kept" is the winner.
+ROLE_PASTED = "pasted"
+ROLE_COMPANION = "companion"
+ROLE_RERUN = "re-run"
+ROLE_BENCH = "benchmark"
+ROLE_KEPT = "kept"
+
+# The fixed key of the winner row. Kept apart from every other key by construction, the
+# same rule the old fixed entries followed: a decode's key starts with "#" and an
+# engine's is bracketed, so a transcript whose text happens to read "Winner" is still a
+# distinct entry. There is a test for that collision.
+WINNER = "Winner"
+
+# An engine keeps one colour everywhere -- the recordings list, the answer rows, the pane
+# headers, the settings tab. Indigo and teal rather than two blues because at a 3 px
+# stripe hue is all there is to tell them apart, and the two have to be told apart at a
+# glance while reading a diff between them. The winner is gold (it is not an engine), and
+# anything without an engine is the neutral grey every other inactive mark in this window
+# already uses.
+ENGINE_COLORS: dict[str, tuple[int, int, int]] = {
+    engines.WHISPER: (143, 155, 245),
+    engines.GIGAAM: (98, 200, 184),
+}
+WINNER_COLOR = (232, 201, 138)
+NEUTRAL_COLOR = (120, 120, 124)
+
+# What a benchmark file's label gets when an engine of the same name also ran live on this
+# recording. The collision is real and not hypothetical: `logs/external/gigaam-v3.jsonl`
+# is the benchmark of the very engine that now runs beside every dictation, so one name
+# can carry two different answers -- decoded from different bytes by different builds.
+# The *live* one keeps the plain name here (it is this recording's own, and the one the
+# window is about), and the file gets the suffix; `external.LIVE_SUFFIX` marked the
+# opposite one, back when the live companion was the newcomer.
+BENCH_SUFFIX = " (bench)"
+
+
+@dataclass(frozen=True)
+class Answer:
+    """One text for one recording, whatever produced it.
+
+    `key` is the identity: what the A/B selection stores, what a row is tagged with, and
+    what a pane is pointed at. It is stable across a Run appending another answer, which
+    is what lets a comparison survive one -- see `in_time_order` for why a decode's number
+    cannot shift.
     """
-    return [MY_TEXT, REFERENCE, *(externals or []),
-            *(decode_label(i, d) for i, d in enumerate(decodes))]
+
+    key: str
+    kind: str
+    text: str
+    engine: str = ""
+    role: str = ""
+    # "· preset pad600", "· from the raw capture", "· from #4 whisper" -- whatever
+    # distinguishes this answer from its siblings, already prefixed for display.
+    detail: str = ""
+    at: str | None = None
+    asr_ms: float | None = None
+    # The Notes column: at most one phrase, and never a verdict. See `answer_note`.
+    note: str = ""
+    # The record entry this answer was built from -- a decode or a companion -- kept so
+    # that keeping it as the winner can record *which* one without rebuilding the shape
+    # `archive.winner_origin` owns. None for a benchmark file and for the winner: neither
+    # is in the record, so neither is something the record can point at.
+    source: dict | None = None
+
+    @property
+    def decode(self) -> dict | None:
+        """The underlying Whisper decode, for the settings column and the row menu.
+
+        None for a companion, which has no decoding parameters at all -- which is exactly
+        why `archive`'s `companions` is a flat list beside `runs` rather than a kind of
+        run, and why the settings column has to have an answer for "this row has none".
+        """
+        return self.source if self.kind == KIND_DECODE else None
+
+    @property
+    def color(self) -> tuple[int, int, int]:
+        if self.kind == KIND_WINNER:
+            return WINNER_COLOR
+        return ENGINE_COLORS.get(self.engine, NEUTRAL_COLOR)
+
+    @property
+    def empty(self) -> bool:
+        return not self.text.strip()
 
 
-def default_panes(decodes: list[dict], externals: list[str] | None = None, *,
-                  has_reference: bool = False) -> tuple[str, str]:
-    """What the two panes show on a fresh selection: our best answer against the one
-    worth comparing it to.
+def engine_color(engine: str) -> tuple[int, int, int]:
+    """The stripe colour for `engine`, neutral for one this build does not know.
 
-    Left is **the reference when one is saved**, and the live decode otherwise -- "the
-    best transcription we have, or the only one there is". Right is the first external
-    source that has this recording, and the newest attempt when there is none. So with a
-    benchmarked engine on disk, paging through the archive is a straight comparison with
-    no clicks; with none, this is the original behaviour exactly (live decode against the
-    newest attempt -- "what came out when I dictated it" against "what I last tried"),
-    which is also what the repair loop wants: keep the reference on the left, keep trying
-    on the right.
-
-    With nothing decoded at all both fall back to the editable box, which is still
-    something to type into rather than an empty window.
+    A name from a newer build's settings.json is a legitimate thing to meet (see
+    `settings.effective_engines`, which drops one rather than failing), and it must read
+    as "an engine we have no colour for" rather than borrowing another engine's.
     """
-    externals = externals or []
-    if not decodes:
-        return (MY_TEXT, externals[0]) if externals else (MY_TEXT, MY_TEXT)
-    options = pane_options(decodes, externals)
-    live = next((i for i, d in enumerate(decodes) if d.get("source") == "live"), 0)
-    left = REFERENCE if has_reference else decode_label(live, decodes[live])
-    return left, externals[0] if externals else options[-1]
+    return ENGINE_COLORS.get(engine, NEUTRAL_COLOR)
+
+
+def answer_note(text: str) -> str:
+    """The Notes column: one thing that stood out about this answer, or nothing.
+
+    Deliberately at most one phrase and never a verdict -- it exists to catch the eye
+    while scanning a column of answers, and `archive.looks_unpunctuated` is a heuristic
+    that a legitimately short utterance can trip (see its own docstring). An empty cell
+    means nothing stood out, not that the answer is good.
+    """
+    if not text.strip():
+        return ""
+    return "no sentence punctuation" if archive.looks_unpunctuated(text) else ""
+
+
+def engine_letter(engine: str) -> str:
+    """One character for an engine, for the recordings list, where a column of names
+    would cost more width than the preview it would be taking it from."""
+    return (engine or "?")[0].upper()
+
+
+def _dim(color: tuple[int, int, int], factor: float = 0.5) -> tuple[int, int, int]:
+    return tuple(max(0, min(255, int(c * factor))) for c in color)
+
+
+def engine_marks(record: dict | None) -> list[tuple[str, tuple[int, int, int]]]:
+    """One mark per engine that produced an answer for this recording, the pasted one
+    first and brightest.
+
+    This is the whole of what the recordings list says about the multi-engine set, and it
+    answers the question that decides whether there is any point opening a recording at
+    all: *is there a second answer to look at?* Dim rather than a second glyph for a
+    companion, because the column is one character wide per engine and hue plus brightness
+    is all there is room for -- the same argument the update badge's colour rests on.
+    """
+    record = record or {}
+    pasted = record.get("paste_engine") or engines.WHISPER
+    produced: list[str] = []
+    if archive.iter_decodes(record):
+        produced.append(engines.WHISPER)
+    for engine in archive.latest_companions(record):
+        if engine not in produced:
+            produced.append(engine)
+    if pasted in produced:
+        produced.remove(pasted)
+        produced.insert(0, pasted)
+    return [(engine_letter(name),
+             engine_color(name) if name == pasted else _dim(engine_color(name)))
+            for name in produced]
+
+
+def answer_provenance(answer: Answer | None) -> dict | None:
+    """What the record should store to say the winner was taken from `answer`.
+
+    **The engine name is passed only for a companion, and that is the whole of this
+    function.** `archive.winner_origin` decides which of the two kinds it is writing from
+    whether it was given one -- its own docstring says a decode must be recorded without
+    an engine name -- and every decode `Answer` carries `engine="whisper"` because that
+    is true and useful everywhere else on screen. Handing it over filed every Whisper
+    decode as a companion, so `archive.resolve_winner_origin` went looking in
+    `companions`, found nothing, and the winner's own row said "taken from an answer no
+    longer on file" about an answer sitting two rows above it. Found by porting the tests
+    rather than by reading the code.
+
+    None for a benchmark file and for the winner itself: neither is in the record, so
+    there is nothing for the record to point at.
+    """
+    if answer is None or answer.source is None:
+        return None
+    engine = answer.engine if answer.kind == KIND_COMPANION else None
+    try:
+        return archive.winner_origin(answer.source, engine=engine)
+    except ValueError:
+        # An answer with no usable `at` -- a migrated record's single decode. Its text can
+        # still be kept; what cannot be recorded is which answer it came from.
+        return None
+
+
+# What a role is, in colour. Deliberately the engine-free part of the vocabulary: the
+# stripe already says which engine, and repeating that here would leave the column saying
+# nothing the row does not.
+_ROLE_COLORS = {
+    ROLE_PASTED: (154, 212, 255),
+    ROLE_COMPANION: (143, 224, 209),
+    ROLE_RERUN: (194, 194, 200),
+    ROLE_BENCH: (150, 150, 150),
+    ROLE_KEPT: WINNER_COLOR,
+}
+
+
+def note_text(answer: Answer, varying: list[str], kept: bool) -> str:
+    """The one Notes cell: that the winner came from here, what stood out about the text,
+    and what this Run changed.
+
+    One column rather than three, because on most rows all three are empty and three
+    mostly-empty columns are what made the previous table too wide to put anything beside.
+
+    The last two are **joined**, not ranked, and that is a correction rather than a
+    detail: they answer different questions -- the setting is what this row *is* in a
+    sweep, the flag is how its text turned out -- and ranking them meant the one row whose
+    decode came back unpunctuated was also the one row that would not say which arm
+    produced it, which is the whole question a sweep is asking. "Kept" still wins alone,
+    because it is about the winner and not about this row.
+    """
+    if kept:
+        return "the winner came from this"
+    parts = [answer.note]
+    if answer.decode is not None and varying:
+        parts.append(settings_summary(answer.decode.get("settings"), varying))
+    return " · ".join(p for p in parts if p)
+
+
+def _note_color(answer: Answer) -> tuple[int, int, int]:
+    if answer.note and "punctuation" in answer.note:
+        return 240, 170, 80
+    if answer.note.startswith("failed"):
+        return 240, 169, 169
+    return 150, 150, 150
+
+
+def selected_meta(entry: archive.Entry, record: dict | None,
+                  winner: str | None) -> str:
+    """The grey line beside the selected recording's time.
+
+    Date, length, how many engines answered, and whether anything has been kept -- the
+    four facts that decide what to do next, where the nine-column table used to put them
+    on every row of a list nobody was reading them from.
+    """
+    parts = []
+    if entry.timestamp is not None:
+        parts.append(entry.timestamp.strftime("%d %b"))
+    parts.append(duration_text(entry))
+    marks = engine_marks(record)
+    if marks:
+        parts.append(f"{len(marks)} engine" + ("s" if len(marks) != 1 else ""))
+    parts.append("kept" if (winner or "").strip() else "no winner yet")
+    return " · ".join(p for p in parts if p and p != "—")
+
+
+def engines_note(record: dict | None) -> str:
+    """The sentence under the window: which engines answered this dictation and where.
+
+    It exists because the multi-engine set is invisible the moment both answers look
+    alike -- two rows and two times say *that* they ran, and this says what that cost and
+    on what. Empty when only one engine answered, since there is then nothing to explain.
+    """
+    record = record or {}
+    names = [name for name in (
+        [engines.WHISPER] if archive.iter_decodes(record) else []) + [
+        c.get("engine") for c in archive.iter_companions(record)]
+        if isinstance(name, str) and name]
+    seen: list[str] = []
+    for name in names:
+        if name not in seen:
+            seen.append(name)
+    if len(seen) < 2:
+        return ""
+    where = ", ".join(
+        f"{name} on the {engines.SPECS[name].device.upper()}"
+        if engines.is_known(name) else name for name in seen)
+    return f"Both ran on this dictation at the same time -- {where}."
+
+
+def difference_text(left: str, right: str) -> str:
+    """How far apart the two panes are, in the same vocabulary the winner's own row uses.
+
+    `textdiff.summary`'s "+9 / -8 of 101 tokens (83% unchanged)" is the older phrasing and
+    is still right for a settings sweep, where the question is how much moved. Here the
+    question is what somebody has to read, and "12 words and 9 punctuation marks differ"
+    answers it in the units the rest of this window now counts in -- with punctuation
+    named separately, for the reason it is counted separately everywhere else.
+    """
+    counts = textdiff.edit_counts(left, right)
+    if not counts:
+        return "identical"
+    words = counts.added + counts.removed + counts.changed
+    parts = []
+    if words:
+        parts.append(f"{words} word" + ("s" if words != 1 else ""))
+    if counts.marks:
+        parts.append(f"{counts.marks} punctuation mark"
+                     + ("s" if counts.marks != 1 else ""))
+    # "1 word differs", "1 word and 2 punctuation marks differ": the verb agrees with the
+    # whole subject, so it is singular only when there is one thing and one of it. Worth
+    # the two lines -- this sentence is the first thing read about every comparison.
+    plural = len(parts) > 1 or words > 1 or counts.marks > 1
+    return " and ".join(parts) + (" differ" if plural else " differs")
+
+
+def answer_caption(answer: Answer) -> str:
+    """An answer named in running text -- a pane header, the diff summary, a status line.
+
+    The key plus whatever the key does not already say: a decode's key is a bare number
+    so it needs its engine, while an engine's key already carries the name. The detail is
+    appended as-is because it is already prefixed for display.
+    """
+    parts = [answer.key]
+    if answer.kind == KIND_DECODE and answer.engine:
+        parts.append(answer.engine)
+    if answer.detail:
+        parts.append(answer.detail)
+    return " ".join(parts)
+
+
+def _decode_detail(decode: dict) -> str:
+    """What tells one Whisper decode from another on its row: the preset it was run
+    under, and the raw capture when that is where its bytes came from. Both are the
+    exception rather than the rule, so the common case adds nothing -- the same
+    "only the exception is worth a token" rule the answer keys already follow."""
+    parts = []
+    preset = decode.get("preset")
+    if preset:
+        parts.append(f"preset {preset}")
+    if decode.get("capture_source") == "raw_capture":
+        parts.append("from the raw capture")
+    return f"· {', '.join(parts)}" if parts else ""
+
+
+def _companion_error(companion: dict) -> str:
+    """A failed companion's reason, short enough for the Notes column.
+
+    `archive.make_companion` records the reason precisely so that a companion whose
+    engine could not run is distinguishable from one that was never enabled -- and that
+    distinction only pays if it reaches the screen. Trimmed to the first line and capped,
+    because a traceback's first line is the useful part and the column is not a log
+    viewer; the whole thing is in the record and in `logs/review.log`.
+    """
+    reason = companion.get("error")
+    if not isinstance(reason, str) or not reason.strip():
+        return ""
+    first = reason.strip().splitlines()[0]
+    return f"failed — {first[:60]}"
+
+
+def build_answers(
+    record: dict | None,
+    *,
+    winner: str | None = None,
+    winner_from: dict | None = None,
+    externals: list[tuple[str, str, float | None]] | None = None,
+) -> list[Answer]:
+    """Every answer for one recording, in the order the window shows them.
+
+    Pasted first, because it is the one that came out wrong and the reason the window is
+    open; then the companions that ran beside the dictation; then the re-runs, oldest
+    first (`in_time_order`); then benchmark files; then the winner, always last and always
+    present even when nothing has been kept, so the row that says "nothing kept yet" is in
+    the place the kept answer will appear.
+
+    `externals` is `(name, text, asr_ms)` already resolved for this recording by the
+    caller -- this function does no file reading, which is what keeps it testable with no
+    archive on disk.
+    """
+    record = record or {}
+    paste_engine = record.get("paste_engine") or engines.WHISPER
+    decodes = in_time_order(archive.iter_decodes(record))
+
+    pasted: list[Answer] = []
+    beside: list[Answer] = []
+    reruns: list[Answer] = []
+
+    for index, decode in enumerate(decodes):
+        live = decode.get("source") == "live"
+        role = ROLE_RERUN
+        if live:
+            role = ROLE_PASTED if paste_engine == engines.WHISPER else ROLE_COMPANION
+        text = str(decode.get("text") or "")
+        answer = Answer(
+            key=f"#{index + 1}",
+            kind=KIND_DECODE,
+            text=text,
+            engine=engines.WHISPER,
+            role=role,
+            detail=_decode_detail(decode),
+            note=answer_note(text),
+            at=decode.get("at") if isinstance(decode.get("at"), str) else None,
+            asr_ms=decode.get("asr_ms") if isinstance(
+                decode.get("asr_ms"), (int, float)) else None,
+            source=decode,
+        )
+        (pasted if role == ROLE_PASTED else
+         beside if role == ROLE_COMPANION else reruns).append(answer)
+
+    # Every companion, in append order, not just the newest per engine. That distinction
+    # only started mattering when this window learned to *re-run* an engine: a second
+    # GigaAM attempt would otherwise have replaced the first on screen while both sat in
+    # the record, which is exactly the shape of the 2026-09-10 bug ("the rows just
+    # stopped") one layer along. Append order never reorders, so a key, once given, keeps
+    # naming the answer it named -- the same property the decode numbers rest on.
+    attempts: dict[str, int] = {}
+    for companion in archive.iter_companions(record):
+        engine = companion.get("engine")
+        if not isinstance(engine, str) or not engine.strip():
+            continue
+        engine = engine.strip()
+        attempts[engine] = attempts.get(engine, 0) + 1
+        nth = attempts[engine]
+        text = companion.get("text")
+        if not isinstance(text, str) or not text.strip():
+            # A companion that failed carries its reason and no text (`make_companion`).
+            # It is still a row -- "the second engine did not answer" is worth saying, and
+            # saying nothing would read as "it was never configured" -- but it can never
+            # be pointed at by a pane, which `Answer.empty` is what stops.
+            text = ""
+        live = companion.get("source") == "live"
+        if live:
+            role = ROLE_PASTED if engine == paste_engine else ROLE_COMPANION
+        else:
+            role = ROLE_RERUN
+        answer = Answer(
+            key=f"[{engine}]" if nth == 1 else f"[{engine} #{nth}]",
+            kind=KIND_COMPANION,
+            text=text,
+            engine=engine,
+            role=role,
+            note=answer_note(text) or _companion_error(companion),
+            at=companion.get("at") if isinstance(companion.get("at"), str) else None,
+            asr_ms=companion.get("asr_ms") if isinstance(
+                companion.get("asr_ms"), (int, float)) else None,
+            source=companion,
+        )
+        (pasted if role == ROLE_PASTED else
+         beside if role == ROLE_COMPANION else reruns).append(answer)
+
+    live_engines = {a.engine for a in (*pasted, *beside, *reruns) if a.engine}
+    bench = [
+        Answer(
+            key=f"[{name}{BENCH_SUFFIX if name in live_engines else ''}]",
+            kind=KIND_EXTERNAL,
+            text=text,
+            engine=name,
+            role=ROLE_BENCH,
+            note=answer_note(text),
+            asr_ms=ms,
+        )
+        for name, text, ms in (externals or [])
+    ]
+
+    answers = [*pasted, *beside, *reruns, *bench]
+    answers.append(_winner_answer(answers, winner, winner_from))
+    return answers
+
+
+def _winner_answer(answers: list[Answer], winner: str | None,
+                   winner_from: dict | None) -> Answer:
+    """The winner row, whether or not anything has been kept.
+
+    Its `detail` names the answer it was taken from and its note says how far it has been
+    edited since -- the two things the record could not answer before `winner_from`
+    existed. The counts are **derived**, never stored: both texts are on file, so a number
+    read off them cannot disagree with them, whereas a number written down beside them
+    can.
+    """
+    text = winner or ""
+    if not text.strip():
+        return Answer(key=WINNER, kind=KIND_WINNER, text="", role="",
+                      note="nothing kept yet")
+    origin = find_answer(answers, winner_from)
+    if origin is not None:
+        detail = f"· from {origin.key} {origin.engine}".rstrip()
+    elif winner_from:
+        detail = "· taken from an answer no longer on file"
+    else:
+        detail = ""
+    return Answer(key=WINNER, kind=KIND_WINNER, text=text, role=ROLE_KEPT,
+                  detail=detail, note=winner_edits_text(origin, text))
+
+
+def find_answer(answers: list[Answer], winner_from: dict | None) -> Answer | None:
+    """The answer `winner_from` points at, or None.
+
+    None covers three different real states and the window says which: nothing has been
+    kept, the winner was typed rather than taken (no provenance was recorded), or the
+    answer it names is not in the record any more. Guessing between them would be an
+    invention -- the same reasoning that makes `kept_from` mark every answer whose text
+    matches rather than picking one.
+    """
+    if not isinstance(winner_from, dict):
+        return None
+    at = winner_from.get("at")
+    if not isinstance(at, str) or not at:
+        return None
+    kind = winner_from.get("kind")
+    engine = winner_from.get("engine")
+    for answer in answers:
+        if answer.at != at:
+            continue
+        if kind == KIND_COMPANION and answer.kind != KIND_COMPANION:
+            continue
+        if kind == KIND_DECODE and answer.kind != KIND_DECODE:
+            continue
+        if engine and answer.engine != engine:
+            continue
+        return answer
+    return None
+
+
+def winner_edits_text(origin: Answer | None, winner: str) -> str:
+    """How far the winner has been edited away from the answer it was taken from.
+
+    Counted in **words**, with added, removed and changed kept apart -- the owner's own
+    ask, and the reason a word swapped for another is one *change* rather than a removal
+    plus an addition: *"отдельно, наверное, стоит считать удаление, добавление и смену.
+    Но я думаю, справедливее по словам делать."* With no origin on file there is nothing
+    to count against, which is a different thing from counting zero edits, so it says so.
+    """
+    if origin is None:
+        return "kept, origin not recorded"
+    counts = textdiff.edit_counts(origin.text, winner)
+    return textdiff.edit_counts_text(counts)
+
+
+def pane_options(answers: list[Answer]) -> list[str]:
+    """Everything either pane can be pointed at, in the order the table shows them.
+
+    The keys themselves, deliberately terse (`#3`, `[gigaam-v3]`, `Winner`) rather than
+    the long "#3  2026-08-25 10:14  sweep pad600" the combo used to carry: the row and
+    the pane header say which engine and which settings, in colour, and the same fact
+    printed twice in two formats is how the two come to disagree.
+    """
+    return [a.key for a in answers]
+
+
+def default_panes(answers: list[Answer]) -> tuple[str, str]:
+    """What the two panes show on a fresh selection, with no clicks.
+
+    Left is **the winner when one is kept** and the answer that was pasted otherwise --
+    "what I settled on, or what actually went into the document". Right is the first
+    answer from a *different engine*, which is the comparison the multi-engine set exists
+    to make and the reason the window is usually open: the paste came out wrong and the
+    other engine has been sitting there with its own answer since before F2 was pressed.
+    With only one engine's answers on file it falls back to the newest of them, which is
+    the repair loop's own pairing -- keep the good one on the left, keep trying on the
+    right.
+
+    Empty answers are never offered: a failed companion is a row worth seeing and a pane
+    that cannot say why it is blank is not (the rule `external.load` already applies to a
+    file with no usable line).
+    """
+    usable = [a for a in answers if not a.empty]
+    if not usable:
+        return WINNER, WINNER
+    left = (next((a for a in usable if a.kind == KIND_WINNER), None)
+            or next((a for a in usable if a.role == ROLE_PASTED), None)
+            or usable[0])
+    others = [a for a in usable if a.key != left.key]
+    if not others:
+        return left.key, left.key
+    # The winner has no engine of its own, so "a different engine" has to be measured
+    # against the engine that pasted -- otherwise, in exactly the case where something
+    # has been kept, "different from nothing" matches the pasted answer and the other
+    # engine is never offered.
+    reference = left.engine or next(
+        (a.engine for a in usable if a.role == ROLE_PASTED), "")
+    beside = next((a for a in others if a.engine and a.engine != reference), None)
+    return left.key, (beside or others[-1]).key
 
 
 def progress_overlay(phase: str, elapsed: float, fraction: float | None) -> str:
@@ -1045,9 +1619,14 @@ class _Run:
     error: BaseException | None = None
     text: str | None = None
     asr_ms: float | None = None
-    # `at` of the decode this run appended to the record -- how `_poll_run` finds the row
+    # `at` of the answer this run appended to the record -- how `_poll_run` finds the row
     # it produced without assuming where the record filed it (see `in_time_order`).
     decode_at: str | None = None
+    # Which engine to decode with. Whisper files a decode under `runs`; anything else
+    # files a companion, because a run's `settings` block *is* faster-whisper's options
+    # and another engine has none -- the same argument that made `companions` a flat list
+    # beside `runs` rather than a kind of run (CLAUDE.md, schema 3).
+    engine: str = engines.WHISPER
 
     # Short of 100% so the bar never claims to finish before the decode does -- the same
     # number and the same reasoning as `app.py._ProgressTicker._ESTIMATE_CAP`.
@@ -1168,13 +1747,11 @@ class _Review:
         # the window was open, which matters because this window is never closed.
         self._external_dir = Path(cfg.EXTERNAL_DIR)
         self._external: dict[str, dict[str, external.Entry]] = {}
-        # `_external` plus the selected recording's own live companion transcripts --
-        # rebuilt per selection by `_load_decodes`, because a companion belongs to one
-        # record while the benchmark files cover the whole archive. Everything that reads
-        # a pane goes through this, never through `_external` directly, so a live
-        # companion and a benchmarked one of the same engine are both reachable (see
-        # `external.overlay`).
-        self._sources: dict[str, dict[str, external.Entry]] = {}
+        # The benchmark files are the whole of `_external`; a recording's own live
+        # companions come out of its record instead and are folded in by `build_answers`,
+        # which is also where a benchmark file of the same name as a live engine gets its
+        # `(bench)` suffix. Nothing reads `_external` for a pane any more -- everything
+        # goes through `_answers`.
         self._rows: list[tuple[archive.Entry, str]] = []
         self._visible: list[tuple[archive.Entry, str]] = []
         # What the last directory scan saw (stem -> archive.Signature), and the loaded
@@ -1200,28 +1777,48 @@ class _Review:
         # _refresh_raw_capture_option. Most stems have none (raw_capture_keep defaults to
         # a small ring), so this is False far more often than True.
         self._raw_capture_available = False
-        # The selected recording's decodes, flattened out of its record and put in time
-        # order (see `in_time_order`, which is also where the storage order's own bug is
-        # written down) -- the rows of the runs table, and what A/B index into.
-        self._decodes: list[dict] = []
-        # What the two panes are pointed at (a `pane_options` label each), and the live
-        # editable buffer `MY_TEXT` shows. `_my_text` is state rather than "whatever is in
-        # the widget" because the same text is shown by two widgets, one per pane, and
-        # only ever one of them at a time.
-        self._left = MY_TEXT
-        self._right = MY_TEXT
-        self._my_text = ""
-        # The selected recording's saved reference (its record's `correction`), or None.
-        # Cached rather than re-read, because `reference_status` is recomputed on every
-        # keystroke in "My text" and `archive.entry_correction` stats a legacy sidecar.
-        # Every write goes through `_after_reference_write`, which refreshes both this
-        # and the `Entry` it came from.
-        self._reference: str | None = None
+        # Every answer for the selected recording, in screen order, and the same list
+        # keyed for lookup -- see `build_answers`. The rows of the answers table, what A
+        # and B name, and what every pane reads. Rebuilt per selection and after every
+        # Run; the record it was built from is kept beside it because the row menu and the
+        # settings column need the underlying decode.
+        # The theme that makes a chosen A/B cell readable -- built with the window, so it
+        # is None until then and every use is guarded (the tests never build one).
+        self._ab_theme = None
+        # Half the split, in pixels, kept by `_relayout` -- the panes cannot measure
+        # themselves on the frame they are filled.
+        self._pane_px = 0
+        # Makes the selected row in the dictations list readable -- see the theme itself.
+        self._row_theme = None
+        self._answers: list[Answer] = []
+        self._by_key: dict[str, Answer] = {}
+        self._record: dict | None = None
+        # What the two panes are pointed at -- an answer key each.
+        self._left = WINNER
+        self._right = WINNER
+        # The winner, live: the buffer the winner pane edits. State rather than "whatever
+        # is in the widget" because the same text is shown by two widgets, one per pane,
+        # and only ever one at a time.
+        self._winner = ""
+        # What is actually on file for it (the record's `correction`) and which answer it
+        # was taken from (`winner_from`). Cached rather than re-read because the "unsaved"
+        # indicator and the edit counts are recomputed on every keystroke, and
+        # `archive.entry_correction` stats a legacy sidecar. Every write goes through
+        # `_after_winner_write`, which refreshes both and the `Entry` they came from.
+        self._winner_saved: str | None = None
+        self._winner_from: dict | None = None
         # (popup window, item-handler registry) per decode row -- see _build_run_menu.
         # Neither is a child of the row, so neither goes when the runs table is rebuilt,
         # and the runs table is rebuilt on every selection.
         self._run_menus: list[tuple] = []
+        # What the Cleanup tab's Source box is a copy of, in words -- see
+        # `set_cleanup_source`. Empty means it did not come from a recording.
+        self._llm_from = ""
         self._engine = None  # asr.Engine, constructed lazily on the first Run
+        # The other recognisers, one per name, constructed lazily on the first Run that
+        # asks for one and then kept for the life of the process -- the same bargain the
+        # Whisper engine above makes, at a twentieth of the memory.
+        self._companion_engines: dict[str, object] = {}
         # An in-flight Run. The decode happens off the render thread so the window keeps
         # painting a progress bar; `_run` is the only thing the two threads share, and the
         # worker never touches Dear PyGui. See `_run_worker`/`_poll_run`.
@@ -1592,6 +2189,25 @@ class _Review:
         )
         dpg.setup_dearpygui()
         self._load_font()
+        with dpg.theme() as self._row_theme:
+            with dpg.theme_component(dpg.mvAll):
+                # The list is paged with the arrow keys, so which row is selected has to
+                # be readable at a glance and from the far side of the window. The stock
+                # Header colour sits a few values off the row background -- fine for a
+                # row you have just clicked, invisible for one the keyboard moved to.
+                dpg.add_theme_color(dpg.mvThemeCol_Header, (29, 151, 236, 110))
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (29, 151, 236, 70))
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderActive, (29, 151, 236, 150))
+        with dpg.theme() as self._ab_theme:
+            with dpg.theme_component(dpg.mvAll):
+                # A selectable's "on" state is `mvThemeCol_Header`, whose default here
+                # sits a few values off the row background -- fine for a row you have
+                # just clicked, useless for a mark you are meant to read across a table.
+                # A and B are the only state in this window with no other indication of
+                # themselves, so they get a colour that cannot be mistaken for striping.
+                dpg.add_theme_color(dpg.mvThemeCol_Header, (29, 151, 236, 190))
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderHovered, (29, 151, 236, 110))
+                dpg.add_theme_color(dpg.mvThemeCol_HeaderActive, (29, 151, 236, 220))
         with dpg.theme() as self._tight:
             with dpg.theme_component(dpg.mvAll):
                 # The diff draws one add_text per coloured run, and the spacing between
@@ -1620,7 +2236,16 @@ class _Review:
             dpg.add_key_press_handler(dpg.mvKey_Down, callback=self._on_next_recording)
 
         dpg.set_primary_window(_MAIN, True)
+        # The panes are the one part that should take whatever room is left, and Dear
+        # PyGui has no "fill the rest" for a child window inside a table cell -- the cell
+        # sizes to its content, so a `height=-1` there collapses. So the height is
+        # computed from the viewport and recomputed when it changes.
+        try:
+            dpg.set_viewport_resize_callback(self._on_viewport_resize)
+        except Exception:  # noqa: BLE001 -- an older build, or the fake dpg in tests
+            log.debug("no viewport resize callback available")
         dpg.show_viewport()
+        self._relayout()
         self._install_close_hook()
         self._set_fields(default_field_values())
         self._populate_table()
@@ -1645,82 +2270,155 @@ class _Review:
         self._refresh_apply()
 
     def _build_recordings_tab(self) -> None:
-        """The original review screen, unchanged, now the first tab."""
+        """Two columns: the dictations on the left, the one being worked on to the right.
+
+        **The stacked layout this replaced was the whole complaint.** Everything lived in
+        one scroll -- search, a nine-column table of every recording, the answers, the
+        panes, the settings -- so the list you pick from and the thing you picked were
+        never on screen at the same time, and the window opened on a wall of grey text.
+        The split is what makes the right-hand side a working surface: the list stays put
+        while you page through it with Up/Down, and nothing below the fold moves.
+        """
         dpg = self._dpg
+        scale = self._scale
         with dpg.group(horizontal=True):
-            dpg.add_text("Search")
-            dpg.add_input_text(tag=_SEARCH, width=int(400 * self._scale),
+            with dpg.child_window(tag=_LEFT_RAIL, width=int(_RAIL_W * scale), height=-1,
+                                  border=False):
+                self._build_left_rail()
+            with dpg.child_window(tag=_RIGHT_PANE, width=-1, height=-1, border=False):
+                self._build_right_pane()
+
+    def _build_left_rail(self) -> None:
+        """Search, the legend for the engine letters, and the list itself."""
+        dpg = self._dpg
+        scale = self._scale
+        with dpg.group(horizontal=True):
+            dpg.add_input_text(tag=_SEARCH, width=int(200 * scale),
+                               hint="Search transcripts",
                                callback=self._on_search_changed)
             dpg.add_button(label="Rescan", callback=self._on_rescan_clicked)
             # "Hide", not "Close": this window is kept alive and reused, and so are
-            # Escape and the title bar's X. Nothing in the UI ends the process any
-            # more -- it goes when PushToTalk does.
+            # Escape and the title bar's X. Nothing in the UI ends the process any more
+            # -- it goes when PushToTalk does.
             dpg.add_button(label="Hide", callback=self._on_hide_clicked)
-        dpg.add_spacer(height=6)
-        with dpg.child_window(tag=_TABLE_HOST, height=int(210 * self._scale)):
+        # The legend for the two letters each row carries. Built once, its count updated
+        # per scan: without it `W G` is two letters nobody has been told the meaning of,
+        # and the meaning (which engine pasted) is the one thing the column is for.
+        with dpg.group(horizontal=True):
+            dpg.add_text("", tag=_LIST_COUNT, color=(150, 150, 150))
+            dpg.add_text(engine_letter(engines.WHISPER),
+                         color=engine_color(engines.WHISPER))
+            dpg.add_text("pasted", color=(150, 150, 150))
+            dpg.add_text(engine_letter(engines.GIGAAM),
+                         color=_dim(engine_color(engines.GIGAAM)))
+            dpg.add_text("ran beside it", color=(150, 150, 150))
+        with dpg.child_window(tag=_TABLE_HOST, width=-1, height=-1):
             pass
 
-        dpg.add_spacer(height=6)
-        dpg.add_separator()
+    def _build_right_pane(self) -> None:
+        """Everything about the one recording that is selected, top to bottom."""
+        dpg = self._dpg
+        scale = self._scale
         with dpg.group(horizontal=True):
+            dpg.add_text("", tag=_SEL_TIME)
             dpg.add_text("", tag=_SELECTED_LABEL, color=(150, 150, 150))
             dpg.add_button(label="Play", callback=self._on_play_clicked)
             dpg.add_button(label="Stop", callback=self._on_stop_clicked)
-            # Rating lives here now rather than in a popup over the last dictation:
-            # this is the one screen where the recording can be replayed and
-            # re-decoded before it is judged. Writes through archive.write_rating,
-            # the same single path everything else uses.
-            dpg.add_text("Rating:", color=(150, 150, 150))
+            # Rating lives here rather than in a popup over the last dictation: this is
+            # the one screen where the recording can be replayed and re-decoded before it
+            # is judged. Writes through `archive.write_rating`, the single path.
+            dpg.add_text("Rating", color=(150, 150, 150))
             dpg.add_text("", tag=_RATING_LABEL)
             for token, label in RATING_BUTTONS:
                 dpg.add_button(label=label, user_data=token,
                                callback=self._on_rating_clicked)
-        dpg.add_text("Decodes -- right-click a row to make it the reference, or to "
-                     "load it into My text and edit it first",
-                     color=(150, 150, 150))
-        dpg.add_text(
-            "Ref marks the decode whose text is what is saved as this recording's "
-            "reference. Capture = which file this decode read (archived mp3 vs the "
-            "raw-capture ring) -- separate from the Settings column's audio_source, "
-            "which review always forces to \"raw\" preprocessing and so never appears "
-            "there.",
-            color=(150, 150, 150), wrap=int(1100 * self._scale))
-        with dpg.child_window(tag=_RUNS_HOST, height=int(150 * self._scale)):
+
+        with dpg.group(horizontal=True):
+            dpg.add_text("Answers")
+            dpg.add_text("every text this recording has -- compare two, keep one as the "
+                         "winner; right-click a row for what else it can do",
+                         color=(150, 150, 150))
+        with dpg.child_window(tag=_RUNS_HOST, width=-1, height=int(150 * scale)):
             pass
 
-        dpg.add_spacer(height=4)
         dpg.add_text("", tag=_DIFF_SUMMARY, color=(150, 150, 150))
-        # Above the panes because the Apply buttons are in their header rows, and because
-        # a button that is greyed out has to say why somewhere a click cannot reach.
-        dpg.add_text("", tag=_APPLY_HINT, color=(150, 150, 150),
-                     wrap=int(1100 * self._scale))
         self._build_panes()
-        with dpg.group(horizontal=True):
-            dpg.add_button(label="Save as Reference",
-                           callback=self._on_save_reference_clicked)
-            # The way back. "My text" is seeded from the reference and then overwritten
-            # by typing, by "-> mine" and by the row menu's "Convert to reference and
-            # edit"; before this the only undo was reselecting the recording, which
-            # throws away the rest of the screen with it.
-            dpg.add_button(label="Revert to saved",
-                           callback=self._on_revert_reference_clicked)
-            dpg.add_button(label="Mark correct as-is",
-                           callback=self._on_mark_correct_clicked)
-            # Which of the three states the buffer is in, next to the button that would
-            # change it -- so "did I save that?" is answered on screen rather than by
-            # pressing Save again. See reference_status.
-            dpg.add_text("", tag=_REF_LABEL, color=(150, 150, 150))
-            # Explicit rather than clever: the Cleanup tab can pull the selection
-            # itself, but the direction people actually want is "I am looking at this
-            # phrase, take it there".
-            dpg.add_button(label="Send to Cleanup ->",
-                           callback=self._on_send_to_cleanup_clicked)
 
-        dpg.add_spacer(height=4)
-        dpg.add_separator()
-        self._build_settings_panel()
+        with dpg.group(horizontal=True):
+            # One Apply, naming the side it applies -- the canvas's own arrangement, and
+            # it still answers the question the per-pane buttons existed for ("which one
+            # is being applied"), because the label says B and swapping the sides is one
+            # click on the rows above. Keeping an answer stays per pane, where the text
+            # is.
+            dpg.add_button(label="Apply B -> window", tag=_APPLY_BTN, enabled=False,
+                           callback=self._on_apply_clicked, user_data="right")
+            dpg.add_button(label="Send B to Cleanup ->",
+                           callback=self._on_send_to_cleanup_clicked)
+            # The way back: the winner pane is seeded from the record and then overwritten
+            # by typing and by the row menu's "take it and edit", and before this existed
+            # the only undo was reselecting the recording, which throws the rest of the
+            # screen away with it.
+            dpg.add_button(label="Revert to what is kept",
+                           callback=self._on_revert_winner_clicked)
+            dpg.add_text("", tag=_REF_LABEL, color=(150, 150, 150))
+        # Its own line, wrapped: the reason Apply is greyed out is a sentence, and on the
+        # button row it ran off the right edge of the window -- where a disabled button's
+        # explanation is the one thing that must be readable.
+        dpg.add_text("", tag=_APPLY_HINT, color=(150, 150, 150),
+                     wrap=int(900 * scale))
+
+        # Folded, because it is the *second* thing this window is for. Open it and the
+        # panes give up the room; leave it shut and the comparison has the screen.
+        with dpg.collapsing_header(label="Try again -- decode this recording once more",
+                                   tag=_TRY_AGAIN, default_open=False):
+            self._build_settings_panel()
         dpg.add_text("", tag=_STATUS, color=(150, 150, 150),
-                     wrap=int(1100 * self._scale))
+                     wrap=int(900 * scale))
+        dpg.add_text("", tag=_ENGINES_NOTE, color=(150, 150, 150),
+                     wrap=int(900 * scale))
+
+    # What the right-hand column spends on everything that is not the panes: the header,
+    # the answers table, the summary, the action bar, the fold and the two status lines.
+    # Measured off the built window rather than added up from the widgets, because Dear
+    # PyGui's own padding between items is part of it.
+    _PANE_CHROME = 430
+    _PANE_MIN = 140
+    # What the table, the two child windows and their borders take between them, so that
+    # what is left divides in two as the panes' width. Measured off the built window the
+    # same way `_PANE_CHROME` was.
+    _SPLIT_CHROME = 118
+
+    def _on_viewport_resize(self, sender=None, app_data=None) -> None:
+        self._relayout()
+
+    def _relayout(self) -> None:
+        """Give the panes whatever height the window has left."""
+        dpg = self._dpg
+        if dpg is None or not dpg.does_item_exist(_L_HOST):
+            return
+        try:
+            available = int(dpg.get_viewport_client_height())
+        except Exception:  # noqa: BLE001 -- no viewport (tests)
+            return
+        height = max(int(self._PANE_MIN * self._scale),
+                     available - int(self._PANE_CHROME * self._scale))
+        for host, mine in ((_L_HOST, _L_MINE), (_R_HOST, _R_MINE)):
+            dpg.configure_item(host, height=height)
+            dpg.configure_item(mine, height=height - int(16 * self._scale))
+        try:
+            client = int(dpg.get_viewport_client_width())
+        except Exception:  # noqa: BLE001 -- no viewport (tests)
+            return
+        # Half of what is left after the rail and the padding the table, the two child
+        # windows and their borders take between them. Derived rather than measured,
+        # because the pane's own rect is 0 until it has been drawn -- one frame too late
+        # for the render that fills it.
+        pane = (client - int((_RAIL_W + self._SPLIT_CHROME) * self._scale)) // 2
+        pane = max(int(self._PANE_MIN * self._scale), pane)
+        if pane != self._pane_px:
+            self._pane_px = pane
+            if self._answers:
+                self._render_panes()
 
     def _build_panes(self) -> None:
         """The two comparison panes, side by side, each with its own source combo.
@@ -1746,35 +2444,35 @@ class _Review:
             dpg.add_table_column(init_width_or_weight=1)
             dpg.add_table_column(init_width_or_weight=1)
             with dpg.table_row():
-                for source_tag, host_tag, diff_tag, mine_tag, apply_tag, side in (
-                    (_L_SOURCE, _L_HOST, _L_DIFF, _L_MINE, _L_APPLY, "left"),
-                    (_R_SOURCE, _R_HOST, _R_DIFF, _R_MINE, _R_APPLY, "right"),
+                for source_tag, host_tag, diff_tag, mine_tag, side in (
+                    (_L_SOURCE, _L_HOST, _L_DIFF, _L_MINE, "left"),
+                    (_R_SOURCE, _R_HOST, _R_DIFF, _R_MINE, "right"),
                 ):
                     with dpg.group():
                         with dpg.group(horizontal=True):
-                            dpg.add_combo(tag=source_tag, items=[MY_TEXT, REFERENCE],
-                                          default_value=MY_TEXT,
-                                          width=int(300 * self._scale),
+                            # The combo is a second way of saying what A and B already
+                            # say on the rows -- kept because it names what the pane is
+                            # showing, which a highlight two tables up does not, and
+                            # because it is where the keyboard can reach the choice.
+                            dpg.add_combo(tag=source_tag, items=[WINNER],
+                                          default_value=WINNER,
+                                          width=int(240 * self._scale),
                                           callback=self._on_pane_source_changed,
                                           user_data=side)
                             dpg.add_button(label="Copy", callback=self._on_copy_clicked,
                                            user_data=side)
-                            dpg.add_button(label="-> mine",
-                                           callback=self._on_use_as_mine_clicked,
-                                           user_data=side)
-                            # Disabled until the app says something is armed -- see
-                            # _refresh_apply. The label says where it goes, because
-                            # "Apply" alone next to Copy reads like it applies something
-                            # to this window.
-                            dpg.add_button(label="Apply -> window", tag=apply_tag,
-                                           enabled=False,
-                                           callback=self._on_apply_clicked,
+                            # One click from "this one is better" to it being the kept
+                            # answer -- the step the old "-> mine" plus "Save as
+                            # Reference" took two of, for what the owner says is the
+                            # normal case.
+                            dpg.add_button(label="Make winner",
+                                           callback=self._on_make_winner_clicked,
                                            user_data=side)
                         with dpg.child_window(tag=host_tag, height=height):
                             dpg.add_input_text(tag=mine_tag, multiline=True, width=-1,
                                                height=height - int(16 * self._scale),
                                                show=False,
-                                               callback=self._on_my_text_changed,
+                                               callback=self._on_winner_changed,
                                                user_data=side)
                             dpg.add_group(tag=diff_tag)
 
@@ -1792,11 +2490,21 @@ class _Review:
             dpg.add_combo(tag=_F_PRESET, items=[CUSTOM, *presets.NAMES],
                           default_value=CUSTOM, width=int(160 * scale),
                           callback=self._on_preset_changed)
+            dpg.add_text("with")
+            dpg.add_combo(tag=_RUN_ENGINE, items=list(engines.NAMES),
+                          default_value=engines.WHISPER,
+                          width=int(130 * scale),
+                          callback=self._on_run_engine_changed)
             dpg.add_button(label="Run", callback=self._on_run_clicked)
             dpg.add_progress_bar(tag=_PROGRESS, width=int(260 * scale), overlay="",
                                  show=False)
             dpg.add_text("(decodes the selected recording and appends the result)",
                          color=(150, 150, 150))
+        # Said once, where the fields are, rather than left to be inferred from a panel
+        # that stops doing anything: GigaAM has no decoding parameters at all, so Run with
+        # it selected decodes the same audio again and the grid below is not consulted.
+        dpg.add_text("", tag=_RUN_ENGINE_NOTE, color=(150, 150, 150),
+                     show=False, wrap=int(1100 * scale))
         with dpg.group(horizontal=True):
             dpg.add_checkbox(tag=_RUN_USE_SHARED,
                              label="use the running PushToTalk's model when available",
@@ -1930,6 +2638,10 @@ class _Review:
         before = len(self._visible)
         self._rows.extend(rows)
         self._visible.extend(filter_rows(rows, self._query))
+        # The legend counts what is in the list, and the backfill is most of it -- left
+        # to the first page it would sit at 60 for the life of the window.
+        if self._dpg is not None and self._dpg.does_item_exist(_LIST_COUNT):
+            self._dpg.set_value(_LIST_COUNT, self._list_count_text())
         return len(self._visible) - before
 
     def _apply_filter(self) -> None:
@@ -2042,97 +2754,95 @@ class _Review:
 
     # ------------------------------------------------------------------ recordings table
     def _populate_table(self) -> None:
-        """A real `dpg.table` (same shape as `micui.py`'s device table), not one
-        `add_selectable` per row -- Date/Preview/Verdict/Rating/Runs/Chars/Duration/ASR/
-        Flag is more than fits in one hand-formatted label string. The first column's
-        selectable spans the whole row (`span_columns=True`, same as the device table),
-        so clicking anywhere in a row still selects it."""
-        watch = _Stopwatch()
+        """The dictations, two lines each: when it was, and what it said.
+
+        Not the nine-column table this replaced. That table answered questions about a
+        recording you had not selected yet -- verdict, rating, chars, duration, ASR -- in
+        the space where the only question is *which one do I want*, and it was wide enough
+        to leave no room beside it for the thing you picked. What survives is the part
+        that decides whether a row is worth opening: when, roughly what it said, whether
+        something was kept, whether it looks run-on, and which engines answered.
+        """
         dpg = self._dpg
+        watch = _Stopwatch()
         dpg.delete_item(_TABLE_HOST, children_only=True)
+        dpg.set_value(_LIST_COUNT, self._list_count_text())
         if not self._visible:
             message = ("No recordings match." if self._rows
                        else f"No recordings in {self._data_dir}.")
             dpg.add_text(message, parent=_TABLE_HOST, color=(150, 150, 150))
             return
-        with dpg.table(tag=_TABLE, parent=_TABLE_HOST, header_row=True,
-                       row_background=True,
-                       policy=dpg.mvTable_SizingStretchProp, resizable=True):
-            dpg.add_table_column(label="Date", width_fixed=True,
-                                 init_width_or_weight=int(150 * self._scale))
-            dpg.add_table_column(label="Preview")
-            dpg.add_table_column(label="Verdict", width_fixed=True,
-                                 init_width_or_weight=int(90 * self._scale))
-            dpg.add_table_column(label="Rating", width_fixed=True,
-                                 init_width_or_weight=int(70 * self._scale))
-            dpg.add_table_column(label="Runs", width_fixed=True,
-                                 init_width_or_weight=int(50 * self._scale))
-            dpg.add_table_column(label="Chars", width_fixed=True,
-                                 init_width_or_weight=int(60 * self._scale))
-            dpg.add_table_column(label="Duration", width_fixed=True,
-                                 init_width_or_weight=int(75 * self._scale))
-            dpg.add_table_column(label="ASR", width_fixed=True,
-                                 init_width_or_weight=int(65 * self._scale))
-            dpg.add_table_column(label="Flag", width_fixed=True,
-                                 init_width_or_weight=int(55 * self._scale))
+        with dpg.table(parent=_TABLE_HOST, tag=_TABLE, header_row=False,
+                       row_background=True, policy=dpg.mvTable_SizingStretchProp):
+            dpg.add_table_column()
+            dpg.add_table_column(width_fixed=True,
+                                 init_width_or_weight=int(38 * self._scale))
             for index, (entry, text) in enumerate(self._visible):
                 self._add_table_row(index, entry, text)
-        # Quiet unless it is worth knowing: this runs on every search keystroke, and
-        # what the log is for here is the open, where hundreds of rows are drawn at once.
         drawing = watch.total_ms
         if drawing >= _SLOW_TABLE_MS:
             log.info("review: drew %d rows in %.0f ms", len(self._visible), drawing)
 
-    def _add_table_row(self, index: int, entry: archive.Entry, text: str) -> None:
-        """One row of the recordings table.
+    def _list_count_text(self) -> str:
+        if self._query and len(self._visible) != len(self._rows):
+            return f"{len(self._visible)} of {len(self._rows)} match"
+        return f"{len(self._rows)} dictations"
 
-        Split out of `_populate_table` so the backfill can *append* rows to the table
-        that is already on screen rather than rebuilding it -- see `_poll_backfill`.
-        `parent` is explicit for that reason; inside `_populate_table`'s own `with`
-        block it names the table that was just opened, which is the same thing.
+    def _add_table_row(self, index: int, entry: archive.Entry, text: str) -> None:
+        """One row of the dictations list.
+
+        Split out of `_populate_table` so the backfill can *append* rows to the table that
+        is already on screen rather than rebuilding it -- see `_poll_backfill`. `parent` is
+        explicit for that reason; inside `_populate_table`'s own `with` block it names the
+        table that was just opened, which is the same thing.
+
+        The clickable part is the top line. A two-line `add_selectable` would make the
+        whole block the hover target, but a selectable carries one label in one colour,
+        and the time and the preview are deliberately not the same colour -- the preview
+        is what you skim and the time is what you aim at.
         """
         dpg = self._dpg
+        record = archive.entry_record(entry)
         with dpg.table_row(parent=_TABLE):
-            dpg.add_selectable(
-                label=stamp_text(entry), tag=self._row_tag(index),
-                span_columns=True, callback=self._on_row_clicked,
-                user_data=index,
-            )
-            dpg.add_text(preview_text(text))
-            # Tagged for the same reason the Rating cell below it is: making a
-            # decode the reference changes this recording's verdict, and
-            # repopulating a table of hundreds of rows to show it would reset the
-            # selection and whatever is in "My text".
-            dpg.add_text(archive.verdict(entry), tag=self._verdict_cell_tag(index))
-            # Tagged so a rating saved from the buttons above can update this one
-            # cell, rather than repopulating a table of hundreds of rows (which
-            # would also reset the selection and the editable text).
-            dpg.add_text(rating_text(entry), tag=self._rating_cell_tag(index))
-            dpg.add_text(str(len(archive.iter_decodes(archive.entry_record(entry)))))
-            dpg.add_text(str(len(text)))
-            dpg.add_text(duration_text(entry))
-            dpg.add_text(asr_text(entry))
-            dpg.add_text(flag_text(entry, text))
+            with dpg.group():
+                with dpg.group(horizontal=True):
+                    # No explicit width: it would win over `span_columns`, and the
+                    # highlight would be a box around the time rather than the row --
+                    # which reads as "nothing is selected" on a list you page through
+                    # with the arrow keys.
+                    dpg.add_selectable(label=list_stamp(entry),
+                                       tag=self._row_tag(index), span_columns=True,
+                                       callback=self._on_row_clicked, user_data=index)
+                    if self._row_theme is not None:
+                        dpg.bind_item_theme(self._row_tag(index), self._row_theme)
+                    dpg.add_text(duration_text(entry), color=(150, 150, 150))
+                    flag = flag_text(entry, text)
+                    if flag and flag != "—":
+                        dpg.add_text(flag, color=(240, 170, 80))
+                    dpg.add_text("winner" if archive.entry_correction(entry) else "",
+                                 tag=self._winner_badge_tag(index), color=WINNER_COLOR)
+                dpg.add_text(preview_text(text, 44), color=(150, 150, 150))
+            with dpg.group(horizontal=True):
+                for letter, color in engine_marks(record):
+                    dpg.add_text(letter, color=color)
+
+    @staticmethod
+    def _winner_badge_tag(index: int) -> str:
+        return f"review_row_winner_{index}"
 
     @staticmethod
     def _row_tag(index: int) -> str:
         return f"review_row_{index}"
 
-    @staticmethod
-    def _rating_cell_tag(index: int) -> str:
-        return f"review_row_rating_{index}"
-
-    @staticmethod
-    def _verdict_cell_tag(index: int) -> str:
-        return f"review_row_verdict_{index}"
+    # There is no Rating or Verdict cell in the rail any more. Both were columns of the
+    # nine-column table this replaced; a rating is a judgement about a recording you are
+    # looking at, not something to scan a list for, and the verdict became the winner
+    # badge above -- which says the same thing in the vocabulary the rest of the window
+    # now uses.
 
     @staticmethod
     def _run_row_tag(index: int) -> str:
         return f"review_run_row_{index}"
-
-    @staticmethod
-    def _run_ref_cell_tag(index: int) -> str:
-        return f"review_run_ref_{index}"
 
     def _highlight_row(self, index: int) -> None:
         """Light up row `index` and clear whichever row was lit before it.
@@ -2156,18 +2866,21 @@ class _Review:
         self._selected = entry
         self._selected_index = index
         self._selected_audio = None  # decoded lazily by Play / Run
-        dpg.set_value(_SELECTED_LABEL, f"{entry.stem}   ({archive.verdict(entry)})")
+        dpg.set_value(_SEL_TIME, header_time(entry))
         dpg.set_value(_RATING_LABEL, rating_text(entry))
-        # The editable box starts from the recorded correction, or from the transcript if
-        # there is none: the common case is "this is nearly right, fix a word", not "type
-        # it out again".
-        self._reference = archive.entry_correction(entry)
-        self._my_text = self._reference or text
+        # The winner starts as whatever is on file, and **empty** when nothing has been
+        # kept -- deliberately not seeded from the transcript. Seeding it is what made the
+        # old "My text" read as an editable copy of the transcript; the winner is a
+        # decision somebody made, and having made none is a state worth showing rather
+        # than hiding behind a pre-filled box.
+        self._winner_saved = archive.entry_correction(entry)
+        self._winner = self._winner_saved or ""
         dpg.set_value(_STATUS, "")
-        self._set_reference_status()
         self._refresh_raw_capture_option()
-        # After `_reference`: `_populate_runs` marks the Ref column from it.
-        self._load_decodes(reset_panes=True)
+        # After the winner fields: `_populate_answers` marks the row it was taken from,
+        # and `_load_answers` reads `winner_from` off the same record it builds from.
+        self._load_answers(reset_panes=True)
+        self._set_winner_status()
 
     # Every text box in this window. An arrow key inside one of them is a caret move, and
     # "which widget has the keyboard right now" is the only thing that can tell that apart
@@ -2247,51 +2960,60 @@ class _Review:
         elif top + row_height > current + visible:
             dpg.set_y_scroll(_TABLE_HOST, min(limit, top + row_height - visible))
 
-    def _set_reference_status(self) -> None:
-        """Repaint the one line that says whether "My text" is what is saved. Called from
-        everywhere the buffer or the saved reference can move -- selection, typing,
-        "-> mine", a save, a revert -- because an indicator that is only sometimes right
-        is worse than none."""
+    def _set_winner_status(self) -> None:
+        """Repaint the one line that says whether the winner pane is what is on file.
+        Called from everywhere the buffer or the saved winner can move -- selection,
+        typing, "make winner", a revert -- because an indicator that is only sometimes
+        right is worse than none."""
         self._dpg.set_value(_REF_LABEL,
-                            reference_status(self._my_text, self._reference))
+                            winner_status(self._winner, self._winner_saved))
 
-    def _after_reference_write(self, index: int | None = None) -> None:
-        """Repaint exactly what a newly saved reference changed, and nothing else.
+    def _after_winner_write(self, origin: Answer | None = None) -> None:
+        """Repaint exactly what keeping a winner changed, and nothing else.
 
         Not `_reload_keeping_selection()`: that rebuilds a table of hundreds of rows and
-        goes back through `_select`, which resets "My text" -- the same reason the rating
-        buttons repaint one cell through `_rating_cell_tag` instead. What actually moved
-        is this recording's `correction`, so: the `Entry`'s cached record (it is a
-        snapshot taken when the row was loaded, so `entry_correction` on the old object
-        would keep answering with the pre-write value), the Ref column on *every* decode
-        row (the previous reference row loses its mark as the new one gains it), this
-        recording's verdict in two places, the status line, and any pane pointed at
-        `Reference (saved)`.
-
-        `index`, when given, is the decode the reference was taken from -- used only to
-        say so in the log.
+        goes back through `_select`, which would throw the winner buffer away. What
+        actually moved is this recording's `correction` and `winner_from`, so: the
+        `Entry`'s cached record (a snapshot taken when the row was loaded, so
+        `entry_correction` on the old object would keep answering with the pre-write
+        value), the "kept" note on every answer row (the previous origin loses it as the
+        new one gains it), the winner badge on this recording's row in the rail, the
+        header line, the indicator, and any pane showing the winner.
         """
         dpg = self._dpg
         self._refresh_selected_entry()
-        self._reference = (None if self._selected is None
-                           else archive.entry_correction(self._selected))
-        for row, decode in enumerate(self._decodes):
-            tag = self._run_ref_cell_tag(row)
-            if dpg.does_item_exist(tag):
-                dpg.set_value(tag, reference_text(decode, self._reference))
+        self._winner_saved = (None if self._selected is None
+                              else archive.entry_correction(self._selected))
+        self._winner_from = archive.read_winner_from(
+            None if self._selected is None
+            else archive.entry_record(self._selected))
+        self._paint_kept_marks()
+        self._refresh_winner_row()
         if self._selected is not None:
-            verdict = archive.verdict(self._selected)
-            dpg.set_value(_SELECTED_LABEL, f"{self._selected.stem}   ({verdict})")
+            self._paint_header()
             if self._selected_index is not None:
-                tag = self._verdict_cell_tag(self._selected_index)
+                tag = self._winner_badge_tag(self._selected_index)
                 if dpg.does_item_exist(tag):
-                    dpg.set_value(tag, verdict)
-            log.info("review: reference for %s is now %s (%d chars)",
+                    dpg.set_value(tag, "winner" if self._winner_saved else "")
+            log.info("review: the winner for %s is now %s (%d chars)",
                      self._selected.stem,
-                     "decode #%d" % (index + 1) if index is not None else "my text",
-                     len(self._reference or ""))
-        self._set_reference_status()
+                     answer_caption(origin) if origin is not None else "an edit",
+                     len(self._winner_saved or ""))
         self._render_panes()
+
+    def _paint_kept_marks(self) -> None:
+        """Repaint the Notes cell on every answer row from the record's own provenance.
+
+        One cell per row rather than a table rebuild, for the reason `_after_winner_write`
+        gives: rebuilding takes the A/B selection and the scroll with it.
+        """
+        dpg = self._dpg
+        kept = kept_from(self._answers, self._winner_saved, self._winner_from)
+        keys = self._varying_keys()
+        for row, answer in enumerate(self._answers):
+            tag = self._cell_tag("note", row)
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, note_text(answer, keys, answer.key in kept))
 
     def _refresh_selected_entry(self) -> None:
         """Re-read the selected recording's `Entry` in place, so its cached record
@@ -2335,146 +3057,298 @@ class _Review:
         )
 
     # ------------------------------------------------------------------ runs table + diff
-    def _load_decodes(self, *, reset_panes: bool = False) -> None:
-        """Re-read the selected recording's decodes and repaint everything that depends
-        on them: the decodes table, both pane combos, and the comparison itself.
+    def _load_answers(self, *, reset_panes: bool = False) -> None:
+        """Re-read the selected recording's answers and repaint everything that depends
+        on them: the answers table, both pane combos, and the comparison itself.
 
         `reset_panes` on a new selection only. A Run must *not* reset them -- it points
-        the right pane at the decode it just produced and leaves the left one wherever the
-        comparison was being made from, which is the whole loop: keep the reference on the
+        the right pane at the answer it just produced and leaves the left one wherever the
+        comparison was being made from, which is the whole loop: keep the good one on the
         left, keep trying on the right.
         """
         if self._selected is None:
-            self._decodes = []
-            self._sources = self._external
+            self._record = None
+            self._answers = []
         else:
             # `legacy_record` for an entry that has never been migrated: it rebuilds the
             # one live decode from the sidecars, read-only, so an un-migrated recording
             # shows a row and can be compared against a fresh Run instead of appearing to
-            # have no decodes at all.
-            record = (archive.read_record(self._data_dir, self._selected.stem)
-                      or archive.legacy_record(self._data_dir, self._selected.stem))
-            self._decodes = in_time_order(archive.iter_decodes(record))
-            self._sources = external.overlay(
-                self._external, self._selected.stem,
-                archive.latest_companions(record))
-        externals = self._external_labels()
-        options = pane_options(self._decodes, externals)
+            # have no answers at all.
+            self._record = (archive.read_record(self._data_dir, self._selected.stem)
+                            or archive.legacy_record(self._data_dir, self._selected.stem))
+            # From the same record the answers are built from, so the origin can never
+            # name an answer this list was not built with.
+            self._winner_from = archive.read_winner_from(self._record)
+            self._answers = build_answers(
+                self._record, winner=self._winner, winner_from=self._winner_from,
+                externals=self._external_rows())
+        self._by_key = {a.key: a for a in self._answers}
+        options = pane_options(self._answers)
         if reset_panes:
-            self._left, self._right = default_panes(
-                self._decodes, externals, has_reference=bool(self._reference))
+            self._left, self._right = default_panes(self._answers)
         else:
-            # In time order a new decode really is appended, so an existing label keeps
-            # naming the decode it named -- which is not true of the storage order this
-            # used to show (see `in_time_order`). A pane pointed at a decode that is
-            # somehow gone anyway must not be left naming a row that is not there.
-            self._left = self._left if self._left in options else MY_TEXT
-            self._right = self._right if self._right in options else MY_TEXT
-        self._populate_runs()
+            # A decode's key is its position in time order, where appending is always at
+            # the end, so an existing key keeps naming the answer it named -- which was
+            # not true of the storage order this window used to show (see
+            # `in_time_order`). A pane pointed at an answer that is gone anyway must not
+            # be left naming a row that is not there.
+            self._left = self._left if self._left in options else WINNER
+            self._right = self._right if self._right in options else WINNER
+        self._populate_answers()
         self._sync_pane_combos(options)
         self._render_panes()
+        self._paint_header()
+
+    def _paint_header(self) -> None:
+        """The two lines that describe the selection rather than any one answer."""
+        dpg = self._dpg
+        if self._selected is None:
+            dpg.set_value(_SELECTED_LABEL, "")
+            dpg.set_value(_ENGINES_NOTE, "")
+            return
+        dpg.set_value(_SELECTED_LABEL,
+                      selected_meta(self._selected, self._record, self._winner_saved))
+        dpg.set_value(_ENGINES_NOTE, engines_note(self._record))
+
+    def _external_rows(self) -> list[tuple[str, str, float | None]]:
+        """This recording's benchmark answers as `build_answers` wants them.
+
+        The file sources only -- the record's own companions are read straight from it,
+        so there is exactly one place a companion comes from and no chance of the same
+        engine's live answer arriving down two paths.
+        """
+        stem = self._stem()
+        if not stem:
+            return []
+        rows = []
+        for name in external.source_names(self._external):
+            entry = self._external[name].get(stem)
+            if entry is not None:
+                rows.append((name, entry.text, entry.ms))
+        return rows
 
     def _sync_pane_combos(self, options: list[str]) -> None:
         for tag, value in ((_L_SOURCE, self._left), (_R_SOURCE, self._right)):
             self._dpg.configure_item(tag, items=options)
             self._dpg.set_value(tag, value)
 
-    def _populate_runs(self) -> None:
+    # A glyph rather than a drawlist: a 3 px rule down the left of a row is a
+    # `draw_rectangle` in its own drawing surface in Dear PyGui, which is a whole widget
+    # per row for two pixels of colour, and an `add_text` takes the colour directly.
+    #
+    # **ASCII, and that is a measurement rather than a preference.** The first version
+    # used U+258C -- a left half block, exactly the mark the design asks for -- on the
+    # reasoning that Segoe UI contains it. It does; the *atlas Dear PyGui builds from it*
+    # does not, so every row drew the missing-glyph diamond in the right colour. Visible
+    # in the first screenshot of the real window and in nothing before it, which is the
+    # whole argument for taking one. `micui.py` reached the same answer independently for
+    # the engine cards (`_STRIPE_GLYPH`), so the two files use the same character.
+    STRIPE = "|"
+
+    @staticmethod
+    def _cell_tag(kind: str, index: int) -> str:
+        return f"review_ans_{kind}_{index}"
+
+    def _ab_tag(self, side: str, index: int) -> str:
+        return self._cell_tag(side, index)
+
+    def _varying_keys(self) -> list[str]:
+        """The settings that actually differ between this recording's own decodes.
+
+        `audio_source` excluded on purpose: `overrides_from_fields` always forces it to
+        "raw" here (it is not an editable field at all), so its only way of "varying" is
+        against the live decode's "mp3" -- noise, and the same two words the capture
+        detail uses for the unrelated question of which *file* supplied the bytes.
+        """
+        return [k for k in varying_keys(
+            [a.decode.get("settings") for a in self._answers if a.decode is not None])
+            if k != "audio_source"]
+
+    def _populate_answers(self) -> None:
+        """The answers table: one row per answer, A and B picked on it.
+
+        This replaced the decodes table *and* the two pane combos. They were two
+        mechanisms for one choice -- the table listed the decodes and the combos chose
+        between them, and the combos also carried entries the table had no rows for
+        ("My text", "Reference", a benchmark file). Everything is a row now and the row is
+        where it is chosen, which is also what makes the comparison legible: the two
+        things being diffed are lit in the list they came from.
+        """
         dpg = self._dpg
         dpg.delete_item(_RUNS_HOST, children_only=True)
         self._delete_run_menus()
-        if not self._decodes:
-            dpg.add_text("No decodes recorded for this recording.",
+        if not self._answers:
+            dpg.add_text("Nothing recorded for this recording.",
                          parent=_RUNS_HOST, color=(150, 150, 150))
             return
-        # audio_source excluded on purpose: review.py's overrides_from_fields() always
-        # forces it to "raw" (it is not an editable field at all here), so its only way
-        # of "varying" is against the live decode's "mp3" -- noise in this column, and
-        # exactly the same word ("raw"/"mp3") the Capture column below uses for the
-        # unrelated question of which *file* supplied the bytes. See the static text
-        # above the runs table.
-        keys = [k for k in varying_keys([d.get("settings") for d in self._decodes])
-               if k != "audio_source"]
+        # audio_source excluded on purpose: `overrides_from_fields` always forces it to
+        # "raw" here (it is not an editable field at all), so its only way of "varying" is
+        # against the live decode's "mp3" -- noise in this column, and the same two words
+        # the Capture detail uses for the unrelated question of which *file* supplied the
+        # bytes.
+        keys = self._varying_keys()
+        kept = kept_from(self._answers, self._winner_saved, self._winner_from)
+        scale = self._scale
         with dpg.table(parent=_RUNS_HOST, header_row=True, row_background=True,
                        policy=dpg.mvTable_SizingStretchProp, resizable=True):
-            dpg.add_table_column(label="#", width_fixed=True,
-                                 init_width_or_weight=int(40 * self._scale))
-            dpg.add_table_column(label="When", width_fixed=True,
-                                 init_width_or_weight=int(145 * self._scale))
-            dpg.add_table_column(label="Source", width_fixed=True,
-                                 init_width_or_weight=int(60 * self._scale))
-            dpg.add_table_column(label="Preset", width_fixed=True,
-                                 init_width_or_weight=int(95 * self._scale))
-            dpg.add_table_column(label="Capture", width_fixed=True,
-                                 init_width_or_weight=int(60 * self._scale))
-            dpg.add_table_column(label="Settings that differ here")
-            dpg.add_table_column(label="ASR", width_fixed=True,
-                                 init_width_or_weight=int(60 * self._scale))
+            dpg.add_table_column(label="A", width_fixed=True,
+                                 init_width_or_weight=int(24 * scale))
+            dpg.add_table_column(label="B", width_fixed=True,
+                                 init_width_or_weight=int(24 * scale))
+            dpg.add_table_column(label="", width_fixed=True,
+                                 init_width_or_weight=int(12 * scale))
+            dpg.add_table_column(label="Text from")
+            dpg.add_table_column(label="Role", width_fixed=True,
+                                 init_width_or_weight=int(92 * scale))
+            dpg.add_table_column(label="Decode", width_fixed=True,
+                                 init_width_or_weight=int(64 * scale))
             dpg.add_table_column(label="Chars", width_fixed=True,
-                                 init_width_or_weight=int(55 * self._scale))
-            dpg.add_table_column(label="Ref", width_fixed=True,
-                                 init_width_or_weight=int(45 * self._scale))
-            for index, decode in enumerate(self._decodes):
+                                 init_width_or_weight=int(52 * scale))
+            dpg.add_table_column(label="Notes")
+            for index, answer in enumerate(self._answers):
                 with dpg.table_row():
-                    # A selectable rather than a plain `add_text` for the `#` cell, and
-                    # `span_columns=True` so the whole row is the hover target: a
-                    # `dpg.popup` has to hang off a real clickable item. Measured against
-                    # dearpygui 2.3.1 rather than assumed -- `dpg.popup(parent=<table_row>)`
-                    # is refused outright ("Item Handler Registry includes inapplicable
-                    # handler: mvClickedHandler"), and the popup created here is a
-                    # top-level window in the item tree (`parent: None`), not a fourth
-                    # cell, so the row still lays out as the columns declared above.
-                    dpg.add_selectable(label=f"#{index + 1}",
-                                       tag=self._run_row_tag(index), span_columns=True,
-                                       callback=self._on_run_row_clicked,
+                    for side, chosen in (("left", self._left), ("right", self._right)):
+                        tag = self._ab_tag(side, index)
+                        dpg.add_selectable(label="A" if side == "left" else "B",
+                                           tag=tag,
+                                           default_value=answer.key == chosen,
+                                           callback=self._on_ab_clicked,
+                                           user_data=(side, index))
+                        if self._ab_theme is not None:
+                            dpg.bind_item_theme(tag, self._ab_theme)
+                    dpg.add_text(self.STRIPE, color=answer.color)
+                    # A selectable rather than a plain `add_text`, because a `dpg.popup`
+                    # has to hang off a real clickable item -- measured against dearpygui
+                    # 2.3.1 rather than assumed: `dpg.popup(parent=<table_row>)` is
+                    # refused outright ("Item Handler Registry includes inapplicable
+                    # handler: mvClickedHandler"). Not `span_columns=True` any more: the
+                    # A and B cells are clickable in their own right now, and a spanning
+                    # selectable would sit over both of them.
+                    dpg.add_selectable(label=answer_caption(answer),
+                                       tag=self._run_row_tag(index),
+                                       callback=self._on_answer_row_clicked,
                                        user_data=index)
-                    self._build_run_menu(index, decode)
-                    dpg.add_text(when_text(decode))
-                    dpg.add_text(str(decode.get("source") or "—"))
-                    dpg.add_text(str(decode.get("preset") or "—"))
-                    dpg.add_text(capture_source_text(decode))
-                    dpg.add_text(settings_summary(decode.get("settings"), keys))
-                    dpg.add_text(ms_text(decode.get("asr_ms")))
-                    dpg.add_text(str(len(decode.get("text") or "")))
-                    dpg.add_text(reference_text(decode, self._reference),
-                                 tag=self._run_ref_cell_tag(index))
+                    self._build_run_menu(index, answer)
+                    dpg.add_text(answer.role or "", color=_ROLE_COLORS.get(
+                        answer.role, (150, 150, 150)))
+                    dpg.add_text(ms_text(answer.asr_ms))
+                    dpg.add_text(str(len(answer.text)),
+                                 tag=self._cell_tag("chars", index))
+                    # The settings that differ and the "kept" mark share the Notes column
+                    # rather than taking two of their own: both are empty on most rows,
+                    # and two mostly-empty columns are what made the old table too wide to
+                    # sit beside anything.
+                    dpg.add_text(note_text(answer, keys, answer.key in kept),
+                                 tag=self._cell_tag("note", index),
+                                 color=_note_color(answer))
 
-    def _build_run_menu(self, index: int, decode: dict) -> None:
-        """The right-click menu on one decode row.
+    def _paint_winner_row(self) -> None:
+        """Repaint the three cells of the winner's row that move as the buffer does.
 
-        The reason this exists at all: **a reference is usually a decode, not a typed
-        correction.** Most of the time the good text is already on file -- it came out of
-        a Run under other settings -- and turning it into the reference used to be three
-        deliberate steps (point a pane at it, "-> mine", "Save as Reference"). One click
-        here, or one click and an edit, is the same write through the same two archive
-        functions.
+        Its own row only: the counts and the character total are functions of a text that
+        changes on every keystroke, while every other row is a function of the record,
+        which does not. See `_refresh_winner_row` for why the whole table is not rebuilt.
+        """
+        dpg = self._dpg
+        index = self._answer_index(WINNER)
+        if index is None:
+            return
+        answer = self._by_key[WINNER]
+        for kind, value in (("note", answer.note),
+                            ("chars", str(len(answer.text)))):
+            tag = self._cell_tag(kind, index)
+            if dpg.does_item_exist(tag):
+                dpg.set_value(tag, value)
+        tag = self._run_row_tag(index)
+        if dpg.does_item_exist(tag):
+            dpg.configure_item(tag, label=answer_caption(answer))
 
-        Built per row and torn down by `_delete_run_menus` on the next `_populate_runs`
-        -- *not* by the table's own `delete_item`, for the measured reason in the comment
-        at the end of this method. The items are `add_selectable`s because that is Dear
-        PyGui's own idiom for a popup menu (see its `demo.py`); the leading `add_text` is
-        the row it belongs to, since a popup opens away from the row that spawned it and
-        there is otherwise nothing on screen saying which decode is about to be written.
+    def _highlight_ab(self) -> None:
+        """Light exactly the two cells A and B name, and unlight the rest.
+
+        A `dpg.add_selectable` owns its highlight -- clicking one sets it and nothing ever
+        unsets it -- which is the same trap the recordings table hit in 2026-09-04 and
+        the reason that one has `_highlight_row`. Two selections rather than one, so both
+        columns are swept.
+        """
+        dpg = self._dpg
+        for index, answer in enumerate(self._answers):
+            for side, key in (("left", self._left), ("right", self._right)):
+                tag = self._ab_tag(side, index)
+                if dpg.does_item_exist(tag):
+                    dpg.set_value(tag, answer.key == key)
+
+    def _on_ab_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Point one pane at the answer on this row.
+
+        Clicking A on the row B already names swaps them rather than showing the same
+        text twice: the diff is the point of the screen, and "both sides" is a state you
+        can only have asked for by accident from here.
+        """
+        side, index = user_data
+        if not (0 <= index < len(self._answers)):
+            return
+        key = self._answers[index].key
+        other = self._right if side == "left" else self._left
+        if key == other:
+            if side == "left":
+                self._left, self._right = key, self._left
+            else:
+                self._right, self._left = key, self._right
+        elif side == "left":
+            self._left = key
+        else:
+            self._right = key
+        self._highlight_ab()
+        self._sync_pane_combos(pane_options(self._answers))
+        self._render_panes()
+
+    def _build_run_menu(self, index: int, answer: "Answer") -> None:
+        """The right-click menu on one answer row.
+
+        The reason it exists: **the winner is usually an answer already on file, not
+        something typed.** It came out of the other engine, or out of a Run under other
+        settings, and keeping it used to be three deliberate steps (point a pane at it,
+        "-> mine", "Save as Reference"). One click here, or one click and an edit, is the
+        same write through the same archive functions.
+
+        Built per row and torn down by `_delete_run_menus` on the next
+        `_populate_answers` -- *not* by the table's own `delete_item`, for the measured
+        reason in the comment at the end of this method. The items are `add_selectable`s
+        because that is Dear PyGui's own idiom for a popup menu (see its `demo.py`); the
+        leading `add_text` names the row it belongs to, since a popup opens away from the
+        row that spawned it and there is otherwise nothing on screen saying which answer
+        is about to be written.
         """
         dpg = self._dpg
         row = self._run_row_tag(index)
         with dpg.popup(row, mousebutton=dpg.mvMouseButton_Right) as popup:
-            dpg.add_text(decode_label(index, decode))
+            dpg.add_text(answer_caption(answer))
             dpg.add_separator()
-            dpg.add_selectable(label="Make this the reference",
-                               callback=self._on_make_reference_clicked,
-                               user_data=index)
-            dpg.add_selectable(label="Convert to reference and edit",
-                               callback=self._on_convert_reference_clicked,
-                               user_data=index)
-            dpg.add_separator()
+            if answer.kind != KIND_WINNER:
+                dpg.add_selectable(label="Make this the winner",
+                                   callback=self._on_make_winner_row_clicked,
+                                   user_data=index)
+                dpg.add_selectable(label="Take it and edit",
+                                   callback=self._on_take_and_edit_clicked,
+                                   user_data=index)
+                dpg.add_separator()
+            else:
+                # The one thing the winner's own row can do that no other row can: keep
+                # the edits made in its pane. Without it, keeping an edited buffer meant
+                # pointing a pane at the winner first and pressing the pane's own button
+                # -- three steps where every other answer takes one.
+                dpg.add_selectable(label="Keep these edits",
+                                   callback=self._on_keep_edits_clicked,
+                                   user_data=index)
+                dpg.add_separator()
             dpg.add_selectable(label="Copy text",
-                               callback=self._on_copy_decode_clicked, user_data=index)
+                               callback=self._on_copy_answer_clicked, user_data=index)
             dpg.add_selectable(label="Show in the left pane",
-                               callback=self._on_show_decode_clicked,
+                               callback=self._on_show_answer_clicked,
                                user_data=(index, "left"))
             dpg.add_selectable(label="Show in the right pane",
-                               callback=self._on_show_decode_clicked,
+                               callback=self._on_show_answer_clicked,
                                user_data=(index, "right"))
         # `dpg.popup` builds *two* things that are not children of the row: a top-level
         # window (`parent: None` in the item tree, which is also why it is not a fourth
@@ -2498,31 +3372,26 @@ class _Review:
         self._run_menus = []
 
     # ------------------------------------------------------------------ the two panes
-    def _decode_index(self, label: str) -> int | None:
-        for index, decode in enumerate(self._decodes):
-            if decode_label(index, decode) == label:
-                return index
-        return None
-
     def _stem(self) -> str | None:
         return self._selected.stem if self._selected is not None else None
 
-    def _external_labels(self) -> list[str]:
-        return external.labels_for(self._sources, self._stem())
+    def _answer(self, key: str) -> Answer | None:
+        return self._by_key.get(key)
 
-    def _pane_text(self, label: str) -> str:
-        """Whatever the pane pointed at `label` is showing, as plain text."""
-        if label == MY_TEXT:
-            return self._my_text.strip()
-        if label == REFERENCE:
-            if self._selected is None:
-                return ""
-            return (archive.entry_correction(self._selected) or "").strip()
-        entry = external.lookup(self._sources, label, self._stem())
-        if entry is not None:
-            return entry.text.strip()
-        index = self._decode_index(label)
-        return "" if index is None else (self._decodes[index].get("text") or "").strip()
+    def _answer_index(self, key: str) -> int | None:
+        return next((i for i, a in enumerate(self._answers) if a.key == key), None)
+
+    def _pane_text(self, key: str) -> str:
+        """Whatever the pane pointed at `key` is showing, as plain text.
+
+        The winner comes from the live buffer rather than from the answer built for it,
+        so a pane opposite it re-diffs on every keystroke -- which is what makes the edit
+        counts beside the winner move as the words do.
+        """
+        if key == WINNER:
+            return self._winner.strip()
+        answer = self._answer(key)
+        return answer.text.strip() if answer is not None else ""
 
     @staticmethod
     def _pane_tags(side: str) -> tuple[str, str, str]:
@@ -2534,20 +3403,32 @@ class _Review:
     def _pane_label(self, side: str) -> str:
         return self._left if side == "left" else self._right
 
-    def _pane_width_chars(self, side: str) -> int:
-        """How many characters fit on one line of that pane.
+    def _pane_pixels(self, side: str) -> int:
+        """How many pixels wide one pane is, or 0 if nothing can say.
 
-        Measured from the pane itself when Dear PyGui can answer, because the split is
-        resizable and a fixed column would either waste half the width or overflow it.
+        Asks the pane itself first, because the split is resizable and a fixed column
+        would either waste half the width or overflow it -- but **the answer is 0 for the
+        whole of the first render**: the panes are filled from `_build`, before Dear PyGui
+        has laid anything out, and nothing refilled them afterwards. So the arithmetic
+        `_relayout` already does for the height is the fallback, and it is the one that
+        answers in practice.
         """
         host = _L_HOST if side == "left" else _R_HOST
         try:
-            width = self._dpg.get_item_rect_size(host)[0]
+            width = int(self._dpg.get_item_rect_size(host)[0])
         except Exception:  # noqa: BLE001 -- no layout yet, or the fake dpg in tests
-            return _DIFF_FALLBACK_CHARS
+            width = 0
+        return width or self._pane_px
+
+    def _pane_width_chars(self, side: str) -> int:
+        """How many characters fit on one line of that pane."""
+        width = self._pane_pixels(side)
         if not width:
             return _DIFF_FALLBACK_CHARS
-        return max(20, int((width - 24 * self._scale) / (_DIFF_PX_PER_CHAR * self._scale)))
+        # The child window pads both sides and reserves a scrollbar gutter, none of which
+        # the text may use.
+        usable = width - int(24 * self._scale)
+        return max(20, int(usable / (_DIFF_PX_PER_CHAR * self._scale)))
 
     def _render_panes(self) -> None:
         self._render_summary()
@@ -2563,12 +3444,11 @@ class _Review:
         return bool(target is not None and target.hwnd and W.IsWindow(target.hwnd))
 
     def _refresh_apply(self) -> None:
-        """Repaint the Apply hint and each button's enabled state.
+        """Repaint the Apply hint and the button's enabled state.
 
-        Both buttons, because the two panes can differ on the only per-pane condition
-        (an empty pane), and cheap enough to run on every pane repaint and every
-        keystroke in "My text": two `configure_item`s, one `set_value` and one
-        `IsWindow`.
+        Always about B: one button, and its label says which side it takes. Cheap enough
+        to run on every pane repaint and every keystroke in the winner pane -- one
+        `configure_item`, one `set_value` and one `IsWindow`.
         """
         dpg = self._dpg
         if dpg is None or not dpg.does_item_exist(_APPLY_HINT):
@@ -2576,26 +3456,19 @@ class _Review:
         alive = self._target_alive()
         dpg.set_value(_APPLY_HINT, apply_hint(self._apply_target, target_alive=alive,
                                               reason=self._apply_reason))
-        for side, tag in (("left", _L_APPLY), ("right", _R_APPLY)):
-            text = self._pane_text(self._pane_label(side))
-            blocked = apply_blocked_reason(self._apply_target, text, target_alive=alive)
-            dpg.configure_item(tag, enabled=blocked is None)
+        text = self._pane_text(self._pane_label("right"))
+        blocked = apply_blocked_reason(self._apply_target, text, target_alive=alive)
+        dpg.configure_item(_APPLY_BTN, enabled=blocked is None)
 
-    def _pane_ms(self, label: str) -> float | None:
+    def _pane_ms(self, key: str) -> float | None:
         """How long the thing this pane shows took to decode, when that is on file.
 
-        A decode carries its own `asr_ms`; an external source carries whatever its file
-        recorded. The two fixed entries carry nothing -- a reference is something a
-        person decided on, not a decode with a duration.
+        A decode and a companion each carry their own `asr_ms`, a benchmark file carries
+        whatever its own run recorded, and the winner carries nothing -- it is something
+        a person decided on, not a decode with a duration.
         """
-        entry = external.lookup(self._sources, label, self._stem())
-        if entry is not None:
-            return entry.ms
-        index = self._decode_index(label)
-        if index is None:
-            return None
-        value = self._decodes[index].get("asr_ms")
-        return value if isinstance(value, (int, float)) else None
+        answer = self._answer(key)
+        return None if answer is None else answer.asr_ms
 
     def _timing_note(self, left: str, right: str) -> str:
         """`   5.68s -> 1.56s` when either side has a time, otherwise nothing.
@@ -2609,15 +3482,20 @@ class _Review:
             return ""
         return f"      {ms_text(a)} -> {ms_text(b)}"
 
+    def _pane_caption(self, key: str) -> str:
+        answer = self._answer(key)
+        return answer_caption(answer) if answer is not None else key
+
     def _render_summary(self) -> None:
         left, right = self._left, self._right
         if left == right:
-            self._dpg.set_value(_DIFF_SUMMARY, f"{left}  --  both sides")
+            self._dpg.set_value(_DIFF_SUMMARY,
+                                f"{self._pane_caption(left)}  --  both sides")
             return
-        pieces = textdiff.word_diff(self._pane_text(left), self._pane_text(right))
         self._dpg.set_value(
             _DIFF_SUMMARY,
-            f"{left}   ->   {right}      {textdiff.summary(pieces)}"
+            f"A {self._pane_caption(left)}   ->   B {self._pane_caption(right)}"
+            f"      {difference_text(self._pane_text(left), self._pane_text(right))}"
             f"{self._timing_note(left, right)}")
 
     def _render_pane(self, side: str) -> None:
@@ -2634,19 +3512,22 @@ class _Review:
         _source, diff_tag, mine_tag = self._pane_tags(side)
         label = self._pane_label(side)
         dpg.delete_item(diff_tag, children_only=True)
-        if label == MY_TEXT:
-            dpg.set_value(mine_tag, self._my_text)
+        if label == WINNER:
+            dpg.set_value(mine_tag, self._winner)
             dpg.show_item(mine_tag)
             return
         dpg.hide_item(mine_tag)
         other = self._pane_label("right" if side == "left" else "left")
         if other == label:
+            # Dear PyGui wraps a single `add_text` itself, so this one is given real
+            # pixels rather than the character count the coloured diff has to work in.
             dpg.add_text(self._pane_text(label), parent=diff_tag,
-                         wrap=int(_DIFF_PX_PER_CHAR * self._pane_width_chars(side)))
+                         wrap=max(int(120 * self._scale),
+                                  self._pane_pixels(side) - int(44 * self._scale)))
             return
         pieces = textdiff.word_diff(self._pane_text(self._left),
                                     self._pane_text(self._right))
-        half = "both" if other == MY_TEXT else side
+        half = "both" if other == WINNER else side
         width = self._pane_width_chars(side)
         for line in textdiff.wrap(textdiff.side(pieces, half), width):
             group = dpg.add_group(horizontal=True, parent=diff_tag)
@@ -2655,20 +3536,37 @@ class _Review:
             for kind, chunk in line:
                 dpg.add_text(chunk, color=_DIFF_COLORS[kind], parent=group)
 
-    def _set_my_text(self, text: str) -> None:
-        """Point the editable buffer at `text` and get both copies of the widget and both
-        panes back in step -- the buffer is shown by one of two widgets and diffed against
-        by the other pane, so nothing may update just one of the three."""
-        self._my_text = text
-        # The widgets get a soft-wrapped copy and `_my_text` keeps the real one: an
+    def _set_winner_text(self, text: str) -> None:
+        """Point the winner buffer at `text` and get both copies of the widget, both
+        panes and the answers table back in step -- the buffer is shown by one of two
+        widgets, diffed against by the other pane, and counted against its origin on the
+        winner's own row, so nothing may update just one of the four."""
+        self._winner = text
+        # The widgets get a soft-wrapped copy and `_winner` keeps the real one: an
         # editable Dear PyGui field cannot wrap, so without this a transcript shows as one
-        # endless line. `_on_my_text_changed` unwraps on the way back. Deliberately not
+        # endless line. `_on_winner_changed` unwraps on the way back. Deliberately not
         # re-wrapped while typing, which would move the caret under the user's hands.
         wrapped = textdiff.soft_wrap(text, self._mine_wrap_width())
         for tag in (_L_MINE, _R_MINE):
             self._dpg.set_value(tag, wrapped)
-        self._set_reference_status()
+        self._refresh_winner_row()
         self._render_panes()
+
+    def _refresh_winner_row(self) -> None:
+        """Rebuild the winner's own `Answer` and repaint its row and its indicator.
+
+        Only the winner's row: the counts and the "unsaved" line are functions of the
+        buffer, which moves on every keystroke, while every other row is a function of the
+        record, which does not. Repopulating the whole table per keystroke would also take
+        the A/B selection with it.
+        """
+        if not self._answers or self._answers[-1].kind != KIND_WINNER:
+            return
+        self._answers[-1] = _winner_answer(
+            self._answers[:-1], self._winner, self._winner_from)
+        self._by_key[WINNER] = self._answers[-1]
+        self._paint_winner_row()
+        self._set_winner_status()
 
     # ------------------------------------------------------------------ settings panel
     def _mine_wrap_width(self) -> int:
@@ -2724,11 +3622,9 @@ class _Review:
             self._status(f"Could not save the rating: {exc}")
             return
         log.info("rating %s for %s", user_data, self._selected.stem)
+        # One label, because the rail has no rating cell to keep in step with it -- see
+        # the note where `_rating_cell_tag` used to be.
         self._dpg.set_value(_RATING_LABEL, rating_text(self._selected))
-        if self._selected_index is not None:
-            tag = self._rating_cell_tag(self._selected_index)
-            if self._dpg.does_item_exist(tag):
-                self._dpg.set_value(tag, rating_text(self._selected))
         self._status(f"Rating saved: {user_data}")
 
     def _on_prev_recording(self, sender=None, app_data=None, user_data=None) -> None:
@@ -2759,16 +3655,17 @@ class _Review:
             self._right = label
         self._render_panes()
 
-    def _on_my_text_changed(self, sender=None, app_data=None, user_data=None) -> None:
-        """Typing in the editable pane. Repaints the *other* pane only -- redrawing the
-        one being typed into would delete the widget mid-keystroke."""
-        self._my_text = textdiff.unwrap(app_data or "")
+    def _on_winner_changed(self, sender=None, app_data=None, user_data=None) -> None:
+        """Typing in the winner pane. Repaints the *other* pane only -- redrawing the one
+        being typed into would delete the widget mid-keystroke."""
+        self._winner = textdiff.unwrap(app_data or "")
         other = "right" if user_data == "left" else "left"
-        # One set_value against a cached string -- `_reference` is not re-read from disk
-        # per keystroke, which is why it is cached at all.
-        self._set_reference_status()
+        # Against cached values: `_winner_saved` and `_winner_from` are not re-read from
+        # disk per keystroke, which is why they are cached at all. The row's own counts
+        # move with the buffer, which is the point of showing them there.
+        self._refresh_winner_row()
         self._render_summary()
-        if self._pane_label(other) != MY_TEXT:
+        if self._pane_label(other) != WINNER:
             self._render_pane(other)
         # An empty pane cannot be applied, and this is where it stops being empty.
         self._refresh_apply()
@@ -2785,16 +3682,28 @@ class _Review:
             return
         self._status(f"copied {label} to the clipboard")
 
-    def _on_use_as_mine_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        """Load that pane into the editable buffer -- the step between "attempt #4 is the
-        good one" and "save it": pull it in, fix the last word by hand, Save as
-        Reference."""
-        label = self._pane_label(user_data)
-        if label == MY_TEXT:
-            self._status("that pane already is my text")
+    def _on_make_winner_clicked(self, sender=None, app_data=None,
+                                user_data=None) -> None:
+        """Keep what this pane is showing as the recording's winner.
+
+        One click for the case the owner says is the normal one -- *"я редактирую какой-то
+        из вариантов, и тогда, скорее всего, это референс"* -- and the edit that usually
+        follows happens in the winner pane afterwards, against a buffer that now knows
+        where it came from.
+
+        Pressed on the winner pane itself it means "keep the edits I have just made",
+        which is the same write with the origin left as it was: the text moved, the answer
+        it was taken from did not.
+        """
+        key = self._pane_label(user_data)
+        if key == WINNER:
+            self._keep_winner(self._answer(WINNER), self._winner, keep_origin=True)
             return
-        self._set_my_text(self._pane_text(label))
-        self._status(f"copied {label} into my text")
+        answer = self._answer(key)
+        if answer is None or answer.empty:
+            self._status("that pane has nothing in it")
+            return
+        self._keep_winner(answer, answer.text)
 
     def _on_apply_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """Paste this pane's text over the last dictation, in the window it went into.
@@ -2863,186 +3772,218 @@ class _Review:
     def _on_stop_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         sd.stop()
 
-    def _on_save_reference_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        """Record the editable buffer as this recording's reference text -- the record's
-        `correction`, the same field `ptt fix` and F2 write, which is what makes the
-        verdict "corrected" (or "confirmed", if it matches the transcript).
+    # ------------------------------------------------------- keeping a winner
+    def _keep_winner(self, origin: "Answer | None", text: str, *,
+                     keep_origin: bool = False) -> None:
+        """The one place the winner is written.
 
-        Saves `_my_text` rather than "whichever pane is on the right": a reference is
-        something a person decided on, and pointing a pane at a decode is not deciding.
-        Use "-> mine" to pull a decode in first.
+        Everything that keeps an answer comes through here -- the pane button, the row
+        menu, the Cleanup tab -- so the provenance is recorded in one place and the screen
+        is put back in step in one place. `archive.set_winner` is itself a front door over
+        `confirm_correct`/`write_correction`, which remain the only two functions that put
+        text in the record's `correction`: the rule CLAUDE.md's repair-bench decision set
+        is unchanged, this just adds which answer the text came from.
+
+        `keep_origin` means "keep the edits I have just made in the winner pane": the text
+        moved, the answer it was taken from did not, so the provenance stays and the
+        counts beside it grow.
         """
         if self._selected is None:
             self._status("nothing selected")
             return
-        saved = archive.write_correction(self._selected, self._my_text)
-        # _reload_keeping_selection() re-selects the row, and _select() clears the status
-        # text -- so the "saved" message has to be set *after* that, or it is overwritten
-        # before it is ever seen.
-        self._reload_keeping_selection()
-        self._status(f"saved my text as the reference in {saved.name}")
-
-    def _on_mark_correct_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        if self._selected is None:
-            self._status("nothing selected")
+        kept = (text or "").strip()
+        if not kept:
+            self._status("there is nothing to keep")
             return
-        saved = archive.confirm_correct(self._selected)
-        self._reload_keeping_selection()
-        self._status(f"saved the transcript as the reference in {saved.name}")
+        if keep_origin:
+            provenance = self._winner_from
+        elif origin is not None and origin.source is not None:
+            provenance = answer_provenance(origin)
+        else:
+            # A benchmark file's answer is not in the record, so there is nothing for the
+            # record to point at. Its text is kept and the row says the origin was not
+            # recorded, which is true -- rather than inventing a pointer to a line in a
+            # file the record knows nothing about.
+            provenance = None
+        try:
+            saved = archive.set_winner(self._selected, kept, provenance)
+        except Exception as exc:  # noqa: BLE001 -- reported in the window, not raised
+            log.exception("keeping the winner for %s failed", self._selected.stem)
+            self._status(f"could not keep it: {exc}")
+            return
+        self._winner = kept
+        self._after_winner_write(None if keep_origin else origin)
+        self._set_winner_text(kept)
+        what = "the edits" if keep_origin else (
+            answer_caption(origin) if origin is not None else "that text")
+        self._status(f"kept {what} as the winner in {saved.name}")
 
-    def _on_revert_reference_clicked(self, sender=None, app_data=None,
-                                     user_data=None) -> None:
-        """Put the saved reference back into "My text", discarding whatever is in the box.
+    def _on_revert_winner_clicked(self, sender=None, app_data=None,
+                                  user_data=None) -> None:
+        """Put the kept winner back into the pane, discarding whatever is in the box.
 
-        The way back the buffer did not have: it is seeded from the reference on
-        selection and then overwritten by typing, by "-> mine" and by the context menu's
-        "Convert to reference and edit", and until now nothing short of reselecting the
-        recording could undo that -- which also throws away the rest of the screen's
-        state. Reads the cached `_reference`, so "there is none" is answered with no disk
-        read.
+        The way back the buffer did not have: it is seeded from the record on selection
+        and then overwritten by typing and by the row menu's "take and edit", and until
+        this existed nothing short of reselecting the recording could undo that -- which
+        throws the rest of the screen's state away with it. Reads the cached value, so
+        "there is none" is answered with no disk read.
         """
         if self._selected is None:
             self._status("nothing selected")
             return
-        if self._reference is None:
-            self._status("no reference saved for this recording yet -- "
+        if self._winner_saved is None:
+            self._status("nothing has been kept for this recording yet -- "
                          "nothing to revert to")
             return
-        self._set_my_text(self._reference)
-        self._status("my text reset to the saved reference")
+        self._set_winner_text(self._winner_saved)
+        self._status("the winner pane is back to what is kept")
 
-    # ------------------------------------------- the decode row's right-click menu
-    def _decode_at(self, user_data) -> dict | None:
-        """The decode a menu item's `user_data` names, or None with the reason on screen.
+    # ------------------------------------------- the answer row's right-click menu
+    def _answer_at(self, user_data) -> "Answer | None":
+        """The answer a menu item's `user_data` names, or None with the reason on screen.
 
         Every item on that menu is built against a row of the table as it was when
-        `_populate_runs` last ran, and the table is rebuilt whenever the selection or the
-        decode list changes -- so an out-of-range index means the menu outlived its rows,
-        which is something to report rather than to index into.
+        `_populate_answers` last ran, and the table is rebuilt whenever the selection or
+        the answer list changes -- so an out-of-range index means the menu outlived its
+        rows, which is something to report rather than to index into.
         """
         if self._selected is None:
             self._status("nothing selected")
             return None
         index = int(user_data)
-        if not 0 <= index < len(self._decodes):
-            self._status("that decode is no longer on screen -- rescan and try again")
+        if not 0 <= index < len(self._answers):
+            self._status("that row is no longer on screen -- rescan and try again")
             return None
-        return self._decodes[index]
+        return self._answers[index]
 
-    def _on_run_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        """A left click on a decode row.
+    def _on_answer_row_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """A left click on the name cell of an answer row.
 
-        Deliberately not a selector: the pane combos are the one mechanism for choosing
-        what is compared (see CLAUDE.md's repair-bench decision), and reviving a second
-        one here is exactly what that decision refused. The row is a selectable only
-        because a `dpg.popup` needs a clickable item to hang off, so the click is answered
-        by clearing the highlight it just set and saying where the actions are -- silence
-        would read as a dead row.
+        Deliberately not a selector: A and B are the one mechanism for choosing what is
+        compared, and they are two cells to the left on this very row. The name cell is a
+        selectable only because a `dpg.popup` needs a clickable item to hang off, so the
+        click is answered by clearing the highlight it just set and saying where the
+        actions are -- silence would read as a dead row.
         """
         tag = self._run_row_tag(int(user_data)) if user_data is not None else None
         if tag is not None and self._dpg.does_item_exist(tag):
             self._dpg.set_value(tag, False)
-        self._status("right-click a decode row for reference actions")
+        self._status("A and B compare it; right-click for what else it can do")
 
-    def _on_make_reference_clicked(self, sender=None, app_data=None,
-                                   user_data=None) -> None:
-        """One click: this decode's text becomes the recording's reference.
+    def _on_make_winner_row_clicked(self, sender=None, app_data=None,
+                                    user_data=None) -> None:
+        """One click from the row: this answer becomes the winner.
 
-        The point of the whole menu. A reference is usually *a decode that came out right
-        under other settings*, not a hand-typed correction, and that case deserves one
-        click rather than "point a pane at it, -> mine, Save as Reference".
-
-        `confirm_correct` when the decode is what the recording already transcribed to,
-        `write_correction` otherwise -- the same two functions `ptt fix` and the two
-        buttons below the panes call, still the only two ways a verdict is recorded. The
-        branch is what keeps `archive.verdict`'s three states meaning what they mean:
-        marking the live transcript as the reference is "confirmed", marking a different
-        decode is "corrected", and reaching the first through `write_correction` would
-        land the same bytes in the same field by a route that does not say which of the
-        two happened.
+        The point of the whole menu, and the owner's own framing of the common case --
+        the good text is already on file, it came out of another engine or another Run,
+        and nobody is going to type it again.
         """
-        decode = self._decode_at(user_data)
-        if decode is None:
+        answer = self._answer_at(user_data)
+        if answer is None:
             return
-        text = decode.get("text") or ""
-        if not text.strip():
-            self._status("that decode is empty -- nothing to save as the reference")
+        if answer.kind == KIND_WINNER:
+            self._status("that row already is the winner")
             return
-        transcript = archive.entry_text(self._selected)
-        try:
-            if text.strip() == transcript.strip():
-                saved = archive.confirm_correct(self._selected)
-                what = "the transcript"
-            else:
-                saved = archive.write_correction(self._selected, text)
-                what = f"decode #{int(user_data) + 1}"
-        except Exception as exc:  # noqa: BLE001 -- reported in the window, not raised
-            log.exception("saving the reference for %s failed", self._selected.stem)
-            self._status(f"could not save the reference: {exc}")
+        if answer.empty:
+            self._status("that answer is empty -- nothing to keep")
             return
-        # The buffer follows the reference, so the indicator does not immediately claim
-        # an unsaved edit nobody made.
-        self._set_my_text(archive.entry_correction(self._selected) or text.strip())
-        self._after_reference_write(int(user_data))
-        self._status(f"{what} is now the reference in {saved.name}")
+        self._keep_winner(answer, answer.text)
 
-    def _on_convert_reference_clicked(self, sender=None, app_data=None,
-                                      user_data=None) -> None:
-        """Load this decode into "My text" and leave the person in it -- **without
-        saving**.
+    def _on_keep_edits_clicked(self, sender=None, app_data=None,
+                               user_data=None) -> None:
+        """Keep what is in the winner pane, leaving the provenance where it is: the text
+        moved, the answer it was taken from did not."""
+        self._keep_winner(None, self._winner, keep_origin=True)
 
-        The owner's second phrasing, "там я уже редактирую": the decode is nearly right
-        and wants a word changed before it is kept. Writing it first and then letting it
-        be edited would record a verdict nobody has reached yet, and would make the
+    def _on_take_and_edit_clicked(self, sender=None, app_data=None,
+                                  user_data=None) -> None:
+        """Load this answer into the winner pane and leave the person in it -- **without
+        writing anything**.
+
+        The owner's second phrasing, *"там я уже редактирую"*: the answer is nearly right
+        and wants a word changed before it is kept. Writing first and letting it be edited
+        afterwards would record a decision nobody has reached yet and would make the
         difference between the two menu items invisible. So this only fills the buffer,
         the status line says in so many words that nothing was written, and the indicator
-        beside "Save as Reference" immediately reads "differs ... (unsaved)".
-
-        Identical in effect to pointing a pane at the decode and pressing "-> mine",
-        which is the point: that path still exists, this one is one click from the row.
+        beside the pane immediately reads as an unsaved edit.
         """
-        decode = self._decode_at(user_data)
-        if decode is None:
+        answer = self._answer_at(user_data)
+        if answer is None:
             return
-        self._set_my_text((decode.get("text") or "").strip())
-        self._status(f"decode #{int(user_data) + 1} loaded into my text -- "
-                     "not saved yet, press Save as Reference to keep it")
+        if answer.empty:
+            self._status("that answer is empty -- nothing to take")
+            return
+        # The provenance follows the text, so that keeping the edits afterwards records
+        # where they started from rather than losing it: taking an answer *is* choosing
+        # the origin, even though nothing is written until it is kept.
+        self._winner_from = answer_provenance(answer)
+        self._set_winner_text(answer.text.strip())
+        self._status(f"{answer_caption(answer)} is in the winner pane -- "
+                     "not kept yet, press Make winner to keep it")
 
-    def _on_copy_decode_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        """That decode's text to the clipboard, without pointing a pane at it first --
+    def _on_copy_answer_clicked(self, sender=None, app_data=None,
+                                user_data=None) -> None:
+        """That answer's text to the clipboard, without pointing a pane at it first --
         the same service the per-pane Copy button does, one click from the row."""
-        decode = self._decode_at(user_data)
-        if decode is None:
+        answer = self._answer_at(user_data)
+        if answer is None:
             return
         try:
-            self._dpg.set_clipboard_text((decode.get("text") or "").strip())
+            self._dpg.set_clipboard_text(answer.text.strip())
         except Exception as exc:  # noqa: BLE001 -- surfaced in the window
             self._status(f"could not copy: {exc}")
             return
-        self._status(f"copied decode #{int(user_data) + 1} to the clipboard")
+        self._status(f"copied {answer_caption(answer)} to the clipboard")
 
-    def _on_show_decode_clicked(self, sender=None, app_data=None, user_data=None) -> None:
-        """Point one pane at this decode.
+    def _on_show_answer_clicked(self, sender=None, app_data=None,
+                                user_data=None) -> None:
+        """Point one pane at this answer.
 
-        Not a second selection mechanism: it sets the very same pane label the combo
-        holds, and syncs the combo, so there is still one piece of state and one way of
-        reading it -- this is a second way of *typing* it, from the row you are already
-        looking at.
+        The same state A and B hold, set from the row menu instead -- one piece of state
+        and one way of reading it, a second way of typing it.
         """
         index, side = user_data
-        decode = self._decode_at(index)
-        if decode is None:
+        answer = self._answer_at(index)
+        if answer is None:
             return
-        label = decode_label(int(index), decode)
         if side == "left":
-            self._left = label
+            self._left = answer.key
         else:
-            self._right = label
-        self._sync_pane_combos(pane_options(self._decodes))
+            self._right = answer.key
+        self._highlight_ab()
+        self._sync_pane_combos(pane_options(self._answers))
         self._render_panes()
-        self._status(f"{label} shown in the {side} pane")
+        self._status(f"{answer_caption(answer)} shown in the {side} pane")
 
     # ------------------------------------------------------------------ Run
+    def _run_engine(self) -> str:
+        """The engine Run will use. Whatever the combo holds, falling back to Whisper for
+        a build where the combo does not exist yet (the tests' fake dpg, and any code path
+        that reaches Run before `_build`)."""
+        try:
+            value = self._dpg.get_value(_RUN_ENGINE)
+        except Exception:  # noqa: BLE001 -- no such item, or no dpg at all
+            return engines.WHISPER
+        return value if value in engines.NAMES else engines.WHISPER
+
+    def _on_run_engine_changed(self, sender=None, app_data=None,
+                               user_data=None) -> None:
+        """Show or hide the settings panel's own note when the engine changes.
+
+        The fields stay on screen rather than being hidden: they are what the *next*
+        Whisper run will use, and a panel that empties itself when a combo moves reads as
+        having lost them.
+        """
+        engine = self._run_engine()
+        whisper = engine == engines.WHISPER
+        self._dpg.configure_item(_RUN_ENGINE_NOTE, show=not whisper)
+        if not whisper:
+            self._dpg.set_value(
+                _RUN_ENGINE_NOTE,
+                f"{engine} has no decoding parameters -- Run decodes the same audio "
+                "again and the settings below are not consulted. Its answer is filed "
+                "beside the dictation's own, not as a Whisper attempt.")
+
     def _on_run_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         """Start decoding the selected recording under whatever is in the settings panel.
 
@@ -3079,6 +4020,7 @@ class _Review:
             speech_seconds=len(audio) / cfg.SAMPLE_RATE,
             rtf=self._rtf(),
             capture_source=capture_source,
+            engine=self._run_engine(),
         )
         self._run = run
         self._run_thread = threading.Thread(target=self._run_worker, args=(run,),
@@ -3105,8 +4047,12 @@ class _Review:
         the settings confusion this exists to end was previously only diagnosable by
         re-reading the archive JSON by hand.
         """
-        log.info("review: run for %s overrides=%s preset=%r capture_source=%r",
-                 run.stem, run.overrides, run.preset, run.capture_source)
+        log.info("review: run for %s engine=%s overrides=%s preset=%r "
+                 "capture_source=%r", run.stem, run.engine, run.overrides, run.preset,
+                 run.capture_source)
+        if run.engine != engines.WHISPER:
+            self._run_companion(run)
+            return
         try:
             clean = raw = effective = asr_ms = None
             if self._dpg.get_value(_RUN_USE_SHARED):
@@ -3171,6 +4117,58 @@ class _Review:
         finally:
             run.done = True
 
+    def _run_companion(self, run: "_Run") -> None:
+        """Decode with an engine that is not Whisper, and file the result as a companion.
+
+        Its own method rather than a branch inside `_run_worker`, because almost nothing
+        is shared: there are no overrides to resolve, no `effective_options` to record, no
+        repeat to number under settings that do not exist, and no shared-model shortcut --
+        the running instance's IPC serves Whisper decodes and nothing else, so borrowing
+        it is not on the table and a local load is the only path. The one thing that is
+        shared is the contract with the render thread: every field `_poll_run` reads is
+        set here, `done` last, and Dear PyGui is never touched.
+
+        **A second copy of this engine, deliberately.** Unlike Whisper, whose 3 GB in VRAM
+        is the whole reason `reviewipc` exists, GigaAM is ~500 MB of RAM on the CPU -- so
+        a review process holding its own is a cost worth paying for not inventing a second
+        IPC surface.
+        """
+        engine = self._companion_engines.get(run.engine)
+        try:
+            if engine is None:
+                run.phase = f"Loading {run.engine}"
+                run.decoding = False
+                run.started = time.monotonic()
+                engine = engines.create(run.engine)
+                took = engine.load()
+                log.info("review: %s loaded in %.1f s", run.engine, took)
+                self._companion_engines[run.engine] = engine
+            run.phase = f"Transcribing ({run.engine})"
+            run.started = time.monotonic()
+            run.decoding = True
+            began = time.perf_counter()
+            segments = engine.transcribe(run.audio)
+            asr_ms = (time.perf_counter() - began) * 1000
+            clean = texttools.clean(segments)
+            raw = texttools.join_segments(segments, drop_hallucinations=False)
+            companion = archive.make_companion(
+                run.engine, clean, raw_text=raw, source="review",
+                asr_ms=round(asr_ms, 1), settings=engine.effective_options())
+            archive.append_companion(
+                self._data_dir, run.stem, companion,
+                duration_s=len(run.audio) / cfg.SAMPLE_RATE,
+            )
+            run.decode_at = companion.get("at")
+            run.asr_ms = asr_ms
+            run.text = clean
+            log.info("review: %s run for %s finished -- %d chars in %.2fs",
+                     run.engine, run.stem, len(clean), asr_ms / 1000)
+        except Exception as exc:  # noqa: BLE001 -- reported in the window by _poll_run
+            log.exception("running %s with %s failed", run.stem, run.engine)
+            run.error = exc
+        finally:
+            run.done = True
+
     def _poll_run(self) -> None:
         """Once per rendered frame: move the progress bar, and apply the result when the
         worker is finished. The only place a Run touches the window."""
@@ -3196,7 +4194,7 @@ class _Review:
             # This machine, this session, this GPU -- a fresher sample than the archive's
             # and worth more than one of them, but only as one more sample.
             self._note_rtf(run.asr_ms / 1000 / max(run.speech_seconds, 1e-6))
-        self._load_decodes()
+        self._load_answers()
         # Point the right pane at the attempt that was just asked about and leave the left
         # one where it was: keep the reference on the left, keep trying on the right.
         #
@@ -3206,17 +4204,20 @@ class _Review:
         # `in_time_order` for the report that found it. The list is in time order now, so
         # the new attempt is in fact last, but asking for the one that was written is
         # what makes this correct rather than what makes it happen to work.
-        index = decode_index_at(self._decodes, run.decode_at)
-        if index is None and self._decodes:
-            index = len(self._decodes) - 1
-        if index is not None:
-            self._right = decode_label(index, self._decodes[index])
-            self._sync_pane_combos(pane_options(self._decodes))
+        produced = next(
+            (a for a in self._answers if a.at and a.at == run.decode_at), None)
+        if produced is None:
+            kind = (KIND_DECODE if run.engine == engines.WHISPER else KIND_COMPANION)
+            produced = next((a for a in reversed(self._answers)
+                             if a.kind == kind), None)
+        if produced is not None:
+            self._right = produced.key
+            self._highlight_ab()
+            self._sync_pane_combos(pane_options(self._answers))
             self._render_panes()
-        self._status(f"decoded in {run.asr_ms / 1000:.2f}s as decode "
-                     f"#{(index + 1) if index is not None else len(self._decodes)} "
-                     f"({len(run.text or '')} chars) -- "
-                     "nothing was saved as a reference")
+        named = answer_caption(produced) if produced is not None else "a decode"
+        self._status(f"decoded in {run.asr_ms / 1000:.2f}s as {named} "
+                     f"({len(run.text or '')} chars) -- nothing was kept")
 
     def _join_run(self, timeout: float = 120.0) -> bool:
         """Wait for an in-flight decode and apply its result here and now -- what the
@@ -3332,6 +4333,10 @@ class _Review:
                      wrap=int(1100 * scale))
 
         dpg.add_spacer(height=4)
+        dpg.add_text("", tag=_C_FROM, color=(150, 150, 150),
+                     wrap=int(1060 * scale))
+
+        dpg.add_spacer(height=4)
         # The radio sits above the fold because it decides what everything below it means:
         # which prompt is being edited, what Run produces, and what the right-hand pane is
         # showing.
@@ -3378,6 +4383,14 @@ class _Review:
             dpg.add_button(label="<- from selected recording",
                            callback=self._on_llm_take_selected_clicked)
             dpg.add_button(label="Copy result", callback=self._on_llm_copy_clicked)
+            # Closing the loop the tab did not have: until now the only way out of here
+            # was the clipboard, so a cleaned transcript could not become the recording's
+            # winner without being pasted through a third place. It goes through the same
+            # `_keep_winner` every other route does, with no origin recorded -- a language
+            # model's rewrite is not one of the answers on file, and pointing the record
+            # at one would claim it was.
+            dpg.add_button(label="Keep as the winner",
+                           callback=self._on_llm_keep_clicked)
             dpg.add_text("", tag=_C_STATS, color=(150, 150, 150))
         dpg.add_progress_bar(tag=_C_PROGRESS, width=-1, height=int(16 * scale),
                              overlay="", show=False)
@@ -3706,7 +4719,10 @@ class _Review:
         try:
             available = dpg.get_item_rect_size(_C_OUT_HOST)[0]
             if available:
-                width = max(20, int(available / _DIFF_PX_PER_CHAR))
+                # Times the DPI scale: the width comes back in real pixels and the font
+                # is scaled with the display, so dividing by the unscaled figure wrapped
+                # at half again the pane's width on a 150% display.
+                width = max(20, int(available / (_DIFF_PX_PER_CHAR * self._scale)))
         except Exception:
             pass
         for line in textdiff.wrap(pieces, width):
@@ -3736,15 +4752,25 @@ class _Review:
                                   user_data=None) -> None:
         self._render_cleanup_output()
 
-    def set_cleanup_source(self, text: str, *, focus: bool = True) -> None:
+    def set_cleanup_source(self, text: str, *, focus: bool = True,
+                           came_from: str = "") -> None:
         """Put a transcript in the Source box, optionally switching to the tab.
 
         This is what "go there with the phrase already in it" means: the tray item and the
         recordings tab both come through here.
+
+        `came_from` names the dictation and the answer, for the line above the box. Its
+        absence is meaningful rather than a default: text typed or pasted in by hand came
+        from nowhere this window knows about, and saying so is better than leaving the
+        previous recording's name over somebody else's paragraph.
         """
         dpg = self._dpg
         if dpg is None:
             return
+        self._llm_from = came_from
+        dpg.set_value(_C_FROM,
+                      f"working on {came_from}" if came_from
+                      else "working on text that did not come from a recording")
         self._llm_source = textdiff.unwrap(text or "")
         self._llm_output = ""
         # Spans into the old text would point at the wrong words in the new one, which is
@@ -3842,7 +4868,13 @@ class _Review:
         if self._selected is None:
             self._status("select a recording first")
             return
-        self.set_cleanup_source(archive.entry_text(self._selected))
+        # The answer on the right, not the recording's own transcript: the whole reason
+        # for pressing this is that one of the answers is the one worth cleaning, and
+        # which one is a choice the panes have already made.
+        key = self._pane_label("right")
+        self.set_cleanup_source(
+            self._pane_text(key) or archive.entry_text(self._selected),
+            came_from=f"{self._selected.stem} -- {self._pane_caption(key)}")
         self._status("sent to the Cleanup tab")
 
     def _on_llm_take_selected_clicked(self, sender=None, app_data=None,
@@ -3850,7 +4882,32 @@ class _Review:
         if self._selected is None:
             self._llm_status("no recording selected on the Recordings tab")
             return
-        self.set_cleanup_source(archive.entry_text(self._selected), focus=False)
+        key = self._pane_label("right")
+        self.set_cleanup_source(
+            self._pane_text(key) or archive.entry_text(self._selected), focus=False,
+            came_from=f"{self._selected.stem} -- {self._pane_caption(key)}")
+
+    def _on_llm_keep_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        """Keep the cleaned text as the selected recording's winner.
+
+        Deliberately the *result*, never whatever the coloured view happens to be showing
+        -- the same distinction the Copy button already makes, and for the same reported
+        reason ("I cannot copy the result, it copies as a diff").
+
+        It writes with **no origin**: the text came out of a language model, which is not
+        one of the answers in the record, so there is nothing for `winner_from` to point
+        at and the row will say the origin was not recorded. That is true, and it is the
+        honest half of letting an experimental layer reach the archive at all -- nothing
+        here edits a dictation by itself, a person presses this.
+        """
+        if self._selected is None:
+            self._llm_status("no recording selected on the Recordings tab")
+            return
+        if not self._llm_output.strip():
+            self._llm_status("nothing to keep yet -- run the cleanup first")
+            return
+        self._keep_winner(None, self._llm_output)
+        self._llm_status(f"kept as the winner for {self._selected.stem}")
 
     def _on_llm_copy_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         if not self._llm_output:

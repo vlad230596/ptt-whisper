@@ -12,15 +12,16 @@ a delete/insert pair, burying the actual change. Split apart, a lost full stop i
 token and the words around it stay grey.
 
 Everything here is pure and rendering-agnostic: `word_diff` says what changed, `wrap`
-decides where the lines break, and the caller picks the colours and draws them. That is
-what lets the whole thing be tested without a Dear PyGui context, the same split
-`review.py`'s other helpers already use.
+decides where the lines break, `edit_counts` says how much of it there was, and the
+caller picks the colours and draws them. That is what lets the whole thing be tested
+without a Dear PyGui context, the same split `review.py`'s other helpers already use.
 """
 
 from __future__ import annotations
 
 import difflib
 import re
+from dataclasses import dataclass
 
 # Kinds a piece can have. "same" is in both texts, "del" only in the base, "ins" only in
 # the compared one -- grey/red/green in the window, but the naming here stays about the
@@ -211,3 +212,124 @@ def summary(pieces: list[tuple[str, str]]) -> str:
     total = same + removed + added
     return (f"+{added} / -{removed} of {total} tokens "
             f"({100.0 * same / total:.0f}% unchanged)")
+
+
+# ------------------------------------------------------------------ how much was edited
+#
+# `summary` above counts *tokens* on a rendered diff, which is the right unit for "did
+# that setting change anything". The review window asks a different question about the
+# Winner -- how much did the owner change after taking one of the answers on file -- and
+# the unit there is words, with a word replaced by another word counted once rather than
+# as a removal plus an addition. Those are two questions, so they are two functions.
+
+# A token is a word when it is entirely word characters; `_TOKEN_RE` only ever produces
+# `\w+` or a single non-space non-word character, so this is really "not a mark", written
+# as the positive test so it still holds if the tokenizer ever widens.
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _is_word(key: str) -> bool:
+    return _WORD_RE.fullmatch(key) is not None
+
+
+@dataclass(frozen=True)
+class EditCounts:
+    """Words added, removed and changed, plus punctuation marks touched.
+
+    `marks` is deliberately not folded into the three word counts: losing a full stop is
+    this project's own signature failure (CLAUDE.md, "Known limitations" -- an utterance
+    arriving as one unpunctuated run-on line), and it is the whole reason `tokenize`
+    treats punctuation as its own token. Counting a dropped comma as a "removed word"
+    would bury exactly the thing the line exists to surface.
+    """
+
+    added: int = 0
+    removed: int = 0
+    changed: int = 0
+    marks: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.added + self.removed + self.changed + self.marks
+
+    @property
+    def words(self) -> int:
+        """The three word components, which is what "N words" is pluralised against."""
+        return self.added + self.removed + self.changed
+
+    @property
+    def any(self) -> bool:
+        return self.total > 0
+
+    def __bool__(self) -> bool:
+        return self.any
+
+
+def edit_counts(before: str, after: str) -> EditCounts:
+    """How `after` differs from `before`, in words -- a substitution counting once.
+
+    Same tokens and the same `SequenceMatcher(..., autojunk=False)` as `word_diff`, so
+    the number on screen and the colours next to it can never disagree about what moved.
+    What differs is the reading of a `replace` opcode: `word_diff` emits it as its
+    deletions followed by its insertions, because that is what a reader wants to see,
+    whereas here the two sides are *paired* -- `min(words_before, words_after)` of them
+    are one change each and the surplus on the longer side is a plain removal or
+    addition. So a run of two words replaced by three is 2 changed + 1 added, not 5
+    edits. (Only if the matcher really put all five in one opcode -- a shared word at
+    either end is `equal` and never reaches this arithmetic at all.)
+
+    The pairing is by count and not by position on purpose: the matcher has already
+    decided that this run of tokens has nothing in common, so there is no alignment left
+    inside it to be faithful to, and any per-token pairing would be inventing one.
+
+    `delete` and `insert` need no branch of their own -- one side of the pair is empty
+    there, so the same arithmetic gives `removed` or `added` and nothing changed.
+    """
+    left = [key for _, key in tokenize(before)]
+    right = [key for _, key in tokenize(after)]
+    matcher = difflib.SequenceMatcher(a=left, b=right, autojunk=False)
+    added = removed = changed = marks = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        gone = [key for key in left[i1:i2] if _is_word(key)]
+        new = [key for key in right[j1:j2] if _is_word(key)]
+        # Every punctuation token in a non-equal opcode, from either side, counts once:
+        # a comma that moved is one mark touched whichever end of the replace it sits on.
+        marks += sum(1 for key in left[i1:i2] + right[j1:j2] if not _is_word(key))
+        paired = min(len(gone), len(new))
+        changed += paired
+        removed += len(gone) - paired
+        added += len(new) - paired
+    return EditCounts(added=added, removed=removed, changed=changed, marks=marks)
+
+
+# U+2212 MINUS SIGN rather than a hyphen: it is the same width as the "+" it sits beside
+# in Segoe UI, so the three counts line up instead of reading as a stray dash. The rest
+# stays ASCII (and "~" rather than an arrow) because this line is drawn as plain text
+# next to the Winner, not as a glyph anybody has to recognise.
+_MINUS = "−"
+_DOT = "·"
+
+
+def edit_counts_text(counts: EditCounts) -> str:
+    """`counts` as one line: `+1 -1 ~1 words`, `3 marks`, or `no edits`.
+
+    A zero component is omitted rather than printed -- "+1 word" is the common shape and
+    "+1 -0 ~0 words" would make the reader work out which of the three is the news.
+    """
+    if not counts:
+        return "no edits"
+    parts: list[str] = []
+    if counts.added:
+        parts.append(f"+{counts.added}")
+    if counts.removed:
+        parts.append(f"{_MINUS}{counts.removed}")
+    if counts.changed:
+        parts.append(f"~{counts.changed}")
+    noun = "word" if counts.words == 1 else "words"
+    line = f"{' '.join(parts)} {noun}" if parts else ""
+    if counts.marks:
+        marks = f"{counts.marks} {'mark' if counts.marks == 1 else 'marks'}"
+        line = f"{line} {_DOT} {marks}" if line else marks
+    return line

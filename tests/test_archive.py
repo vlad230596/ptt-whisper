@@ -622,7 +622,7 @@ def test_append_decode_creates_the_record_with_every_field(tmp_path) -> None:
         duration_s=589.0,
     )
     record = archive.read_record(tmp_path, "ptt_20260824_120803_6")
-    assert record["schema"] == archive.SCHEMA == 3
+    assert record["schema"] == archive.SCHEMA == 4
     # The settings live on the run, once, no matter how many attempts share them.
     assert [r["settings"] for r in record["runs"]] == [settings]
     assert "settings" not in record["runs"][0]["attempts"][0]
@@ -1121,7 +1121,7 @@ def test_upgrade_folds_a_schema_1_record_without_losing_a_decode() -> None:
         ],
     }
     new = archive.upgrade(dict(old))
-    assert new["schema"] == 3
+    assert new["schema"] == 4
     assert "decodes" not in new
     assert [r["preset"] for r in new["runs"]] == [None, "baseline"]
     assert [len(r["attempts"]) for r in new["runs"]] == [1, 2]
@@ -1138,7 +1138,7 @@ def test_read_record_upgrades_a_schema_1_file_on_disk(tmp_path) -> None:
              "text": "archived", "raw_text": None, "asr_ms": None, "settings": None}]},
     ), encoding="utf-8")
     record = archive.read_record(tmp_path, "ptt_a")
-    assert record["schema"] == 3
+    assert record["schema"] == 4
     assert archive.iter_decodes(record)[0]["text"] == "archived"
     # Reading is not writing: the file itself is untouched until something appends.
     assert json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))["schema"] == 1
@@ -1153,7 +1153,7 @@ def test_appending_to_a_schema_1_record_rewrites_it_in_the_current_schema(tmp_pa
     archive.append_decode(tmp_path, "ptt_a",
                           archive.make_decode("a re-run", source="review"))
     on_disk = json.loads((tmp_path / "ptt_a.json").read_text(encoding="utf-8"))
-    assert on_disk["schema"] == 3 and "decodes" not in on_disk
+    assert on_disk["schema"] == 4 and "decodes" not in on_disk
     assert [d["text"] for d in archive.iter_decodes(on_disk)] == ["archived", "a re-run"]
 
 
@@ -1315,3 +1315,371 @@ def test_a_later_sweep_does_not_erase_what_the_live_dictation_recorded(tmp_path)
                           paste_engine="gigaam-v3")
     archive.append_decode(tmp_path, "ptt_a", archive.make_decode("swept", source="sweep"))
     assert archive.read_record(tmp_path, "ptt_a")["paste_engine"] == "gigaam-v3"
+
+
+# --------------------------------------------------------- schema 4: the winner's origin
+# *Which* answer the kept text was taken from. The text itself is not new and did not move
+# -- it is still `correction`, still written only through `confirm_correct`/
+# `write_correction`, still what `verdict` reads. See archive.SCHEMA for the shape and for
+# why the identity is the answer's own `at`.
+
+_WINNER_STEM = "ptt_20260819_120000_1"
+
+
+def test_a_fresh_record_records_no_winner() -> None:
+    record = archive.new_record("ptt_a")
+    assert record["schema"] == archive.SCHEMA == 4
+    assert record["winner_from"] is None
+    assert archive.read_winner_from(record) is None
+
+
+def test_upgrade_adds_the_winner_key_to_a_schema_2_record(tmp_path) -> None:
+    old = {"schema": 2, "stem": "ptt_a",
+           "runs": [{"preset": "pad600", "settings": {"batch_size": 8},
+                     "attempts": [{"at": "t1", "text": "kept"}]}]}
+    new = archive.upgrade(json.loads(json.dumps(old)))
+    assert new["schema"] == 4
+    assert new["winner_from"] is None
+    assert new["runs"] == old["runs"]  # purely additive: the decodes are untouched
+    assert new["companions"] == []
+
+
+def test_upgrade_adds_the_winner_key_to_a_schema_3_record() -> None:
+    old = {"schema": 3, "stem": "ptt_a", "runs": [],
+           "companions": [{"at": "t1", "engine": "gigaam-v3", "text": "said this"}]}
+    new = archive.upgrade(json.loads(json.dumps(old)))
+    assert new["schema"] == 4 and new["winner_from"] is None
+    assert new["companions"] == old["companions"]
+
+
+def test_upgrade_keeps_a_winner_that_is_already_recorded() -> None:
+    """`setdefault`, not an assignment -- a record an older build appended to must not
+    lose what it already holds, the same rule the flat `decodes` fold follows."""
+    origin = {"kind": "decode", "at": "t1"}
+    new = archive.upgrade({"schema": 3, "stem": "ptt_a", "runs": [],
+                           "winner_from": dict(origin)})
+    assert new["winner_from"] == origin
+
+
+def test_a_record_from_an_older_build_reads_as_having_no_winner(tmp_path) -> None:
+    """And an append by this build does not corrupt it: the key arrives as None and the
+    decodes that were there are all still there."""
+    (tmp_path / "ptt_a.json").write_text(json.dumps(
+        {"schema": 3, "stem": "ptt_a", "correction": "kept text",
+         "runs": [{"preset": None, "settings": None,
+                   "attempts": [{"at": "t1", "text": "first"}]}],
+         "companions": []}), encoding="utf-8")
+
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["schema"] == archive.SCHEMA and record["winner_from"] is None
+    assert archive.read_winner_from(record) is None
+
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("later", source="sweep"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["winner_from"] is None
+    assert record["correction"] == "kept text"
+    assert [d["text"] for d in archive.iter_decodes(record)] == ["first", "later"]
+
+
+# --------------------------------------------------------------- building an origin
+def test_winner_origin_of_a_decode_is_its_own_at() -> None:
+    decode = archive.make_decode("text", at="2026-09-14T10:00:00.123456")
+    assert archive.winner_origin(decode) == {
+        "kind": "decode", "at": "2026-09-14T10:00:00.123456"}
+
+
+def test_winner_origin_of_a_companion_carries_the_engine_as_well() -> None:
+    companion = archive.make_companion("gigaam-v3", "text", at="t1")
+    assert archive.winner_origin(companion) == {
+        "kind": "companion", "engine": "gigaam-v3", "at": "t1"}
+
+
+def test_winner_origin_takes_an_engine_for_an_answer_that_does_not_carry_one() -> None:
+    """A decode in `runs` is Whisper's by construction and names no engine; the argument
+    is how a caller names one for an answer that does not."""
+    origin = archive.winner_origin(archive.make_decode("text", at="t1"),
+                                   engine="gigaam-v3")
+    assert origin == {"kind": "companion", "engine": "gigaam-v3", "at": "t1"}
+
+
+def test_winner_origin_needs_something_to_identify_the_answer_by() -> None:
+    with pytest.raises(ValueError):
+        archive.winner_origin({"text": "no at here"})
+    with pytest.raises(ValueError):
+        archive.winner_origin("not a dict at all")
+
+
+# --------------------------------------------------------------- reading one back
+@pytest.mark.parametrize("value", [
+    None, "decode", 7, [], {}, {"kind": "decode"}, {"kind": "decode", "at": "  "},
+    {"kind": "decode", "at": 3},
+])
+def test_an_unusable_winner_from_reads_as_nothing_recorded(value) -> None:
+    """Tolerant like every other read here: a hand-mangled key costs the provenance, not
+    the record."""
+    assert archive.read_winner_from({"winner_from": value}) is None
+
+
+def test_read_winner_from_tolerates_a_record_that_is_not_one() -> None:
+    assert archive.read_winner_from(None) is None
+    assert archive.read_winner_from({}) is None
+
+
+def test_read_winner_from_infers_the_kind_when_the_file_omits_it() -> None:
+    """The two shapes are distinguishable without `kind`, so a hand-edited file that
+    leaves it out still means something perfectly clear."""
+    assert archive.read_winner_from({"winner_from": {"at": "t1"}}) == {
+        "kind": "decode", "at": "t1"}
+    assert archive.read_winner_from(
+        {"winner_from": {"at": "t1", "engine": "gigaam-v3"}}) == {
+        "kind": "companion", "engine": "gigaam-v3", "at": "t1"}
+
+
+# --------------------------------------------------------------- resolving one back
+def test_resolve_winner_origin_finds_the_decode_it_names(tmp_path) -> None:
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("first", at="t1"))
+    archive.append_decode(tmp_path, "ptt_a",
+                          archive.make_decode("second", source="review", at="t2"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    record["winner_from"] = {"kind": "decode", "at": "t2"}
+    assert archive.resolve_winner_origin(record)["text"] == "second"
+
+
+def test_resolve_winner_origin_finds_the_companion_it_names(tmp_path) -> None:
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "said this", at="t1"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    record["winner_from"] = {"kind": "companion", "engine": "gigaam-v3", "at": "t1"}
+    assert archive.resolve_winner_origin(record)["text"] == "said this"
+
+
+def test_resolve_winner_origin_answers_none_for_an_at_that_is_not_there(tmp_path) -> None:
+    """A legitimate state, not an error: the record may name an answer a corrupt or
+    hand-edited file no longer holds, and the window says "unknown" rather than pointing
+    confidently at a different one."""
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("first", at="t1"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    record["winner_from"] = {"kind": "decode", "at": "long gone"}
+    assert archive.resolve_winner_origin(record) is None
+    assert archive.resolve_winner_origin(
+        {"runs": [], "companions": [], "winner_from": None}) is None
+
+
+def test_a_decode_and_a_companion_stamped_alike_do_not_resolve_to_each_other(
+    tmp_path,
+) -> None:
+    """The two lists are searched by `kind`, so one `at` in both is still two answers."""
+    archive.append_decode(tmp_path, "ptt_a", archive.make_decode("whisper said", at="t1"))
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "gigaam said", at="t1"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    record["winner_from"] = {"kind": "companion", "engine": "gigaam-v3", "at": "t1"}
+    assert archive.resolve_winner_origin(record)["text"] == "gigaam said"
+    record["winner_from"] = {"kind": "decode", "at": "t1"}
+    assert archive.resolve_winner_origin(record)["text"] == "whisper said"
+
+
+def test_an_origin_naming_another_engine_does_not_resolve(tmp_path) -> None:
+    archive.append_companion(tmp_path, "ptt_a",
+                             archive.make_companion("gigaam-v3", "said this", at="t1"))
+    record = archive.read_record(tmp_path, "ptt_a")
+    record["winner_from"] = {"kind": "companion", "engine": "whisper", "at": "t1"}
+    assert archive.resolve_winner_origin(record) is None
+
+
+# --------------------------------------------------------------- writing the winner
+def test_set_winner_from_a_decode_records_the_text_and_where_it_came_from(
+    tmp_path,
+) -> None:
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+
+    written = archive.set_winner(entry, "the good one", archive.winner_origin(decode))
+
+    assert written == tmp_path / f"{_WINNER_STEM}.json"
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "the good one"
+    assert record["winner_from"] == {"kind": "decode", "at": "t2"}
+    assert archive.resolve_winner_origin(record)["text"] == "the good one"
+    assert archive.verdict(archive.entry_for(tmp_path, _WINNER_STEM)) == "corrected"
+
+
+def test_set_winner_from_a_companion_records_the_engine_too(tmp_path) -> None:
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    companion = archive.make_companion("gigaam-v3", "the good one", at="t2")
+    archive.append_companion(tmp_path, _WINNER_STEM, companion)
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+
+    archive.set_winner(entry, "the good one", archive.winner_origin(companion))
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "the good one"
+    assert record["winner_from"] == {"kind": "companion", "engine": "gigaam-v3",
+                                     "at": "t2"}
+    assert archive.resolve_winner_origin(record)["text"] == "the good one"
+
+
+def test_set_winner_keeps_the_origin_of_an_answer_that_was_then_edited(tmp_path) -> None:
+    """The owner's actual workflow -- take one of the answers and fix a word in it. The
+    text is theirs; the answer they started from is still on file, and how much they
+    changed is a pure function of the two strings, never stored."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+
+    archive.set_winner(entry, "the good one, fixed", archive.winner_origin(decode))
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "the good one, fixed"
+    assert record["winner_from"] == {"kind": "decode", "at": "t2"}
+    assert archive.resolve_winner_origin(record)["text"] == "the good one"
+
+
+def test_set_winner_with_the_transcript_itself_reads_as_confirmed(tmp_path) -> None:
+    """`verdict`'s three states must keep meaning what they mean: keeping the transcript
+    is "confirmed" (through `confirm_correct`), keeping another answer is "corrected"."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    archive.append_decode(tmp_path, _WINNER_STEM,
+                          archive.make_decode("what was pasted", at="t1"))
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+    live = archive.primary_decode(archive.entry_record(entry))
+
+    archive.set_winner(entry, "what was pasted", archive.winner_origin(live))
+
+    fresh = archive.entry_for(tmp_path, _WINNER_STEM)
+    assert archive.verdict(fresh) == "confirmed"
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["winner_from"] == {"kind": "decode", "at": live["at"]}
+    assert archive.resolve_winner_origin(record)["text"] == "what was pasted"
+
+
+def test_set_winner_strips_what_it_stores_like_every_other_correction(tmp_path) -> None:
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+    archive.set_winner(entry, "  the good one \n", None)
+    assert archive.read_record(tmp_path, _WINNER_STEM)["correction"] == "the good one"
+
+
+def test_set_winner_refuses_an_origin_that_identifies_nothing(tmp_path) -> None:
+    """`set_*` raises on an invalid value being *written*, the same distinction reading
+    already makes -- a caller handing this over has a bug, not a preference."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+    with pytest.raises(ValueError):
+        archive.set_winner(entry, "the good one", {"kind": "decode"})
+    # And it refused before writing anything -- no record, no correction.
+    assert archive.entry_correction(archive.entry_for(tmp_path, _WINNER_STEM)) is None
+
+
+# ----------------------------------------------------- stale provenance is always cleared
+def test_a_hand_typed_winner_clears_the_previous_origin(tmp_path) -> None:
+    """None means "came from no answer on file", and that must erase the old origin --
+    provenance pointing at an answer this text was not taken from reads as a fact."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    archive.set_winner(archive.entry_for(tmp_path, _WINNER_STEM), "the good one",
+                       archive.winner_origin(decode))
+
+    archive.set_winner(archive.entry_for(tmp_path, _WINNER_STEM), "typed by hand", None)
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "typed by hand"
+    assert record["winner_from"] is None
+    assert archive.resolve_winner_origin(record) is None
+
+
+def test_a_direct_write_correction_clears_the_previous_origin(tmp_path) -> None:
+    """`ptt fix` calls this one straight (see cli.py) and says nothing about an origin.
+    The clearing lives in `set_correction` so no caller has to remember."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    archive.set_winner(archive.entry_for(tmp_path, _WINNER_STEM), "the good one",
+                       archive.winner_origin(decode))
+
+    archive.write_correction(archive.entry_for(tmp_path, _WINNER_STEM),
+                             "edited in an editor")
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "edited in an editor"
+    assert record["winner_from"] is None
+
+
+def test_a_direct_confirm_correct_clears_the_previous_origin(tmp_path) -> None:
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    archive.set_winner(archive.entry_for(tmp_path, _WINNER_STEM), "the good one",
+                       archive.winner_origin(decode))
+
+    archive.confirm_correct(archive.entry_for(tmp_path, _WINNER_STEM))
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert record["correction"] == "what was pasted"
+    assert record["winner_from"] is None
+
+
+def test_set_correction_clears_it_too_and_so_does_clearing_the_text(tmp_path) -> None:
+    archive.set_correction(tmp_path, "ptt_a", "kept",
+                           winner_from={"kind": "decode", "at": "t1"})
+    assert archive.read_record(tmp_path, "ptt_a")["winner_from"] == {
+        "kind": "decode", "at": "t1"}
+    archive.set_correction(tmp_path, "ptt_a", None)
+    record = archive.read_record(tmp_path, "ptt_a")
+    assert record["correction"] is None and record["winner_from"] is None
+
+
+def test_the_text_and_the_origin_are_written_in_one_update(tmp_path, monkeypatch) -> None:
+    """One locked read-modify-write, not two: a record must never be readable with the
+    new text beside the old provenance, not even for the width of a second write."""
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    decode = archive.make_decode("the good one", source="review", at="t2")
+    archive.append_decode(tmp_path, _WINNER_STEM, decode)
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+
+    seen: list[tuple] = []
+    real_write = archive._write_record
+
+    def spy(path, record):
+        seen.append((record.get("correction"),
+                     (record.get("winner_from") or {}).get("at")))
+        real_write(path, record)
+
+    monkeypatch.setattr(archive, "_write_record", spy)
+    archive.set_winner(entry, "the good one", archive.winner_origin(decode))
+    assert seen == [("the good one", "t2")]
+
+
+def test_a_winner_written_while_a_sweep_appends_keeps_both(tmp_path) -> None:
+    """The in-process half of the same lock `append_decode` is tested under: a sweep
+    running beside the review window must not cost the winner, nor the winner a decode."""
+    import threading
+
+    _make_pair(tmp_path, _WINNER_STEM, text="what was pasted")
+    entry = archive.entry_for(tmp_path, _WINNER_STEM)
+
+    def sweep() -> None:
+        for repeat in range(10):
+            archive.append_decode(
+                tmp_path, _WINNER_STEM,
+                archive.make_decode(f"swept {repeat}", source="sweep", repeat=repeat))
+
+    def winners() -> None:
+        for index in range(10):
+            archive.set_winner(entry, f"kept {index}",
+                               {"kind": "decode", "at": f"t{index}"})
+
+    threads = [threading.Thread(target=sweep), threading.Thread(target=winners)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    record = archive.read_record(tmp_path, _WINNER_STEM)
+    assert len(archive.iter_decodes(record)) == 11  # the legacy live one plus ten swept
+    assert record["correction"] == "kept 9"
+    assert record["winner_from"] == {"kind": "decode", "at": "t9"}

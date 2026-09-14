@@ -29,7 +29,10 @@ an entry that has not been migrated behaves exactly like one that has.
 field rather than a `.fixed.txt`: no correction means not reviewed, one identical to the
 transcript means confirmed correct, a differing one means a recorded correction.
 `confirm_correct`/`write_correction` remain the only two ways it is written, so `ptt fix`,
-the review window and F2 cannot drift apart. Everything tolerant here (`read_record`,
+the review window and F2 cannot drift apart; `set_winner` is a front door over those two
+that also records *which* answer the kept text was taken from (schema 4's `winner_from` --
+see the SCHEMA comment, and `set_correction` for the one place stale provenance is
+cleared). Everything tolerant here (`read_record`,
 `read_meta`, `read_rating`) returns None rather than raising on a missing or corrupt
 file: these only ever held a preference, unlike a decode result, which `append_decode`
 will raise about rather than lose.
@@ -361,7 +364,37 @@ def mp3_roundtrip(samples: np.ndarray, sample_rate: int) -> np.ndarray:
 # *benchmarked* from outside stays a file in logs/external/, because backfilling hundreds
 # of the owner's records is not undoable. A companion here is different in kind -- this
 # app produced it, for this dictation, at the moment the record was created.
-SCHEMA = 3
+#
+# Schema 4 (2026-09-14) adds one top-level key, `winner_from`: *which answer* the kept
+# text was taken from. The text itself is not new and does not move -- it is still
+# `correction`, still written only by `confirm_correct`/`write_correction`, still what
+# `verdict` reads and what `ptt fix` edits. What the record could not answer before is
+# where that text came from, and the owner's own framing is why it is worth a key: "я
+# редактирую какой-то из вариантов... раз я полез его редактировать, то определения не
+# буду делать хуже" -- the kept answer is essentially always one of the answers already on
+# file (a Whisper decode, or a companion engine's transcript), taken as-is or taken and
+# then edited by hand. So the record names it:
+#
+#     "winner_from": null
+#                  | {"kind": "decode",    "at": "<the decode's own `at`>"}
+#                  | {"kind": "companion", "engine": "<name>", "at": "<its own `at`>"}
+#
+# Additive exactly the way `companions` was: no existing field changed meaning and no
+# existing reader had to learn anything. `at` is the identity because `make_decode` and
+# `make_companion` already stamp a microsecond timestamp on every answer and
+# `review.decode_index_at` already resolves a decode by it -- an index would be invalidated
+# by the next append, and the text itself would be ambiguous the moment two answers agreed.
+#
+# **null means "nothing recorded", and that covers two different things on purpose**: every
+# record written before this existed, and a genuinely hand-typed correction that did not
+# come from any answer on file. Both are honestly "no origin", and the window says
+# "unknown" rather than guessing.
+#
+# **What is deliberately not stored: how much of the answer was edited.** Both texts are
+# already here -- the origin answer and the kept text -- so the counts are a pure function
+# of two strings and are recomputed on read (`textdiff.edit_counts`). A stored number can
+# drift from the texts it describes; a derived one cannot.
+SCHEMA = 4
 
 VALID_SOURCES: tuple[str, ...] = ("live", "sweep", "review")
 
@@ -534,6 +567,7 @@ def new_record(stem: str, *, duration_s: float | None = None) -> dict:
         "duration_s": duration_s,
         "rating": None,
         "correction": None,
+        "winner_from": None,
         "runs": [],
         "companions": [],
     }
@@ -790,10 +824,123 @@ def append_companion(
         _write_record(path, record)
 
 
+# ------------------------------------------------------------- the winner and its origin
+# Schema 4's one addition. The *text* the owner kept is not here -- it is `correction`,
+# where it has always been, written only by `confirm_correct`/`write_correction` and read
+# by `verdict` and `ptt fix`. What is here is the answer that text was taken from: a
+# Whisper decode in `runs`, or a companion engine's transcript in `companions`, identified
+# by its own `at` (see the SCHEMA comment for the shape and for why `at` and not an index).
+#
+# Everything in this group is pure and works in records, not `Entry`s. The one write path
+# is `set_winner`, further down beside the two functions it is a front door over.
+
+VALID_WINNER_KINDS: tuple[str, ...] = ("decode", "companion")
+
+
+def winner_origin(decode_or_companion: dict, *, engine: str | None = None) -> dict:
+    """The `winner_from` value naming one answer -- `make_decode`'s or
+    `make_companion`'s dict in, a small identifying dict out.
+
+    A companion already carries the name of the engine that produced it; a decode does
+    not, because every decode in `runs` is Whisper's by construction (see the SCHEMA
+    comment). So the kind is decided by whether an engine name is known at all -- from the
+    answer itself, or from `engine`, which lets a caller name one for an answer that does
+    not carry it. Should a future engine ever file into `runs`, its answers are still
+    identified by `at` among `iter_decodes` and must be recorded *without* an engine name,
+    or this would call them companions and `resolve_winner_origin` would look in the wrong
+    list.
+
+    Raises when there is no usable `at`, the same way `make_companion` raises on a missing
+    engine name: an origin that cannot identify anything is not worth storing, and a
+    caller handing one over has a bug rather than a preference. Every answer this module
+    builds has an `at`, including the one a migrated legacy record carries (`legacy_record`
+    dates it to the recording's own stamp).
+    """
+    if not isinstance(decode_or_companion, dict):
+        raise ValueError("a winner's origin is built from one answer dict")
+    at = decode_or_companion.get("at")
+    if not isinstance(at, str) or not at.strip():
+        raise ValueError("that answer carries no `at` to identify it by")
+    name = engine if engine is not None else decode_or_companion.get("engine")
+    if isinstance(name, str) and name.strip():
+        return {"kind": "companion", "engine": name.strip(), "at": at}
+    return {"kind": "decode", "at": at}
+
+
+def _normalise_origin(value: Any) -> dict | None:
+    """`value` as a usable `winner_from`, or None when it cannot identify an answer.
+
+    The one definition of what that key may hold, shared by the tolerant read below and by
+    `set_winner`'s refusal to write something unusable. A missing `kind` is inferred from
+    whether an engine is named rather than rejected -- the two shapes are distinguishable
+    without it, and a hand-edited file that omits it means something perfectly clear.
+    """
+    if not isinstance(value, dict):
+        return None
+    at = value.get("at")
+    if not isinstance(at, str) or not at.strip():
+        return None
+    engine = value.get("engine")
+    engine = engine.strip() if isinstance(engine, str) and engine.strip() else None
+    kind = value.get("kind")
+    if kind not in VALID_WINNER_KINDS:
+        kind = "companion" if engine else "decode"
+    if kind == "companion":
+        return {"kind": "companion", "at": at} if engine is None else {
+            "kind": "companion", "engine": engine, "at": at}
+    return {"kind": "decode", "at": at}
+
+
+def read_winner_from(record: dict | None) -> dict | None:
+    """Which answer `record`'s kept text was taken from, or None when nothing is recorded.
+
+    Tolerant like every other read here: a missing key (every record written before schema
+    4), a non-dict, or a dict with no usable `at` all answer None. None is also what a
+    genuinely hand-typed correction stores, and the two are deliberately the same answer --
+    "no origin" is the honest description of both.
+    """
+    if not isinstance(record, dict):
+        return None
+    return _normalise_origin(record.get("winner_from"))
+
+
+def resolve_winner_origin(record: dict | None) -> dict | None:
+    """The answer `record`'s `winner_from` points at -- one of `iter_decodes` /
+    `iter_companions` -- or None when there is no origin recorded or it is not there.
+
+    **Not finding it is a legitimate state, not an error.** The record is allowed to name
+    an answer a corrupt or hand-edited file no longer holds, and the window says "unknown"
+    rather than guessing at a different one: pointing confidently at the wrong answer is
+    worse than admitting the link is broken.
+    """
+    origin = read_winner_from(record)
+    if origin is None:
+        return None
+    at = origin["at"]
+    if origin["kind"] == "companion":
+        engine = origin.get("engine")
+        for companion in iter_companions(record):
+            if companion.get("at") == at and (engine is None
+                                              or companion.get("engine") == engine):
+                return companion
+        return None
+    for decode in iter_decodes(record):
+        if decode.get("at") == at:
+            return decode
+    return None
+
+
 def upgrade(record: dict) -> dict:
     """`record` in the current schema. Schema 1's flat `decodes` list is folded into
-    schema 2's runs, preserving order, and schema 3's `companions` list is added empty;
-    anything already current is returned unchanged.
+    schema 2's runs, preserving order, schema 3's `companions` list is added empty and
+    schema 4's `winner_from` is added as None; anything already current is returned
+    unchanged.
+
+    Every one of those is a `setdefault`, never an assignment: a record an older build
+    appended to must not lose what it already holds, which is the same reason the flat
+    `decodes` list below is folded *onto* whatever runs are there rather than replacing
+    them. A `winner_from` already on file therefore survives an upgrade untouched, and
+    only a record that has never had one gets the None.
 
     In memory only -- `read_record` upgrades what it hands out so no reader ever sees a
     schema 1 record, and `_load_for_update` upgrades before every write so an entry
@@ -805,9 +952,11 @@ def upgrade(record: dict) -> dict:
     if "decodes" not in record:
         record.setdefault("runs", [])
         record.setdefault("companions", [])
+        record.setdefault("winner_from", None)
         record["schema"] = SCHEMA
         return record
     record.setdefault("companions", [])
+    record.setdefault("winner_from", None)
     decodes = record.pop("decodes")
     # Not `= []`: a record can legitimately hold both, if an instance still running
     # pre-schema-2 code appended to a record this one had already grouped. Its flat
@@ -910,12 +1059,27 @@ def set_rating(data_dir: Path, stem: str, rating: str | None) -> None:
     _update_record(data_dir, stem, rating=rating)
 
 
-def set_correction(data_dir: Path, stem: str, text: str | None) -> None:
+def set_correction(data_dir: Path, stem: str, text: str | None, *,
+                   winner_from: dict | None = None) -> None:
     """Record the text as it should have been -- what `<stem>.fixed.txt` used to hold.
     Stored stripped, because the old file always carried a trailing newline the archived
     text did not, and a round trip through the review window must not turn that into a
-    "correction"."""
-    _update_record(data_dir, stem, correction=text if text is None else text.strip())
+    "correction".
+
+    **This is the choke point for `winner_from`, and its default clears.** The provenance
+    describes *this* text; text arriving by any route that did not say where it came from
+    has no origin, so leaving a previous one in place would leave the record pointing at
+    an answer this text was not taken from. Stale provenance is worse than none -- it
+    reads as a fact. That is why the clearing lives here rather than in each caller:
+    `confirm_correct`, `write_correction`, `set_winner` and `ptt fix` (which calls the
+    first two directly, see cli.py) all pass through this one function, and none of them
+    can forget. A caller that *does* know the origin passes it and it is written in the
+    same locked update as the text, so a record can never hold new text beside stale
+    provenance -- not even for the width of a write.
+    """
+    _update_record(data_dir, stem,
+                   correction=text if text is None else text.strip(),
+                   winner_from=winner_from)
 
 
 def primary_decode(record: dict | None) -> dict | None:
@@ -1426,21 +1590,63 @@ def verdict(entry: Entry) -> Verdict:
     return "confirmed" if correction.strip() == entry_text(entry).strip() else "corrected"
 
 
-def confirm_correct(entry: Entry) -> Path:
+def confirm_correct(entry: Entry, *, winner_from: dict | None = None) -> Path:
     """Record the transcript as correct as it stands -- the verdict is "confirmed" as
     long as the two stay identical. Overwrites an existing correction: calling this is
     always an explicit "mark it correct" action, never accidental. Returns the record it
-    wrote, which is `<stem>.json` now rather than `<stem>.fixed.txt`."""
-    return write_correction(entry, entry_text(entry))
+    wrote, which is `<stem>.json` now rather than `<stem>.fixed.txt`.
+
+    `winner_from` is `winner_origin()`'s dict when the caller knows which answer this
+    came from, and defaults to None, which **clears** any origin already on file -- see
+    `set_correction` for why that default is the safe one. `set_winner` is the front door
+    that fills it in."""
+    return write_correction(entry, entry_text(entry), winner_from=winner_from)
 
 
-def write_correction(entry: Entry, corrected_text: str) -> Path:
+def write_correction(entry: Entry, corrected_text: str, *,
+                     winner_from: dict | None = None) -> Path:
     """Write an edited transcript into `<stem>.json`'s `correction` -- the verdict is
     "corrected" as long as it differs from the transcript. One write path shared by the
     review window's "Save correction" button, `ptt fix` and the F2 rating flow
-    (`app.py`'s `_apply_rating`), so the front ends over one field cannot drift apart."""
-    set_correction(entry.mp3.parent, entry.stem, corrected_text)
+    (`app.py`'s `_apply_rating`), so the front ends over one field cannot drift apart.
+
+    `winner_from` behaves exactly as it does in `confirm_correct`: given, it records which
+    answer this text was taken from; omitted -- which is what `ptt fix` and every caller
+    written before schema 4 does -- it clears whatever origin was there, because text that
+    arrived without saying where it came from must not inherit somebody else's."""
+    set_correction(entry.mp3.parent, entry.stem, corrected_text, winner_from=winner_from)
     return record_path(entry.mp3.parent, entry.stem)
+
+
+def set_winner(entry: Entry, text: str, origin: dict | None) -> Path:
+    """Record `text` as the answer the owner kept for this recording, and `origin` as the
+    answer it was taken from. Returns the record it wrote.
+
+    The front door over `confirm_correct`/`write_correction`, not a replacement for them
+    and not a second way to record a verdict: which of the two it goes through is decided
+    exactly the way the review window's own "Make this the reference" decides it -- text
+    equal to what the recording already transcribed to (after the same whitespace
+    normalisation `verdict` applies) is `confirm_correct`, anything else is
+    `write_correction`. That branch is what keeps `verdict`'s three states meaning what
+    they mean: keeping the transcript itself is "confirmed", keeping a different answer is
+    "corrected", and reaching the first by the second route would land the same bytes in
+    the same field by a way that does not say which of the two happened.
+
+    `origin` is `winner_origin()`'s dict, or None for a genuinely hand-typed winner that
+    came from no answer on file. None **clears** any previous origin rather than leaving
+    it -- see `set_correction`, the single choke point that does the clearing.
+
+    One locked update, not two: the text and the provenance are written together, so the
+    record can never be left holding one without the other.
+    """
+    normalised = None if origin is None else _normalise_origin(origin)
+    if origin is not None and normalised is None:
+        raise ValueError(
+            "a winner's origin must identify one answer -- build it with winner_origin(), "
+            f"not {origin!r}")
+    if text.strip() == entry_text(entry).strip():
+        return confirm_correct(entry, winner_from=normalised)
+    return write_correction(entry, text, winner_from=normalised)
 
 
 # ------------------------------------------------------------------ rating (F2)

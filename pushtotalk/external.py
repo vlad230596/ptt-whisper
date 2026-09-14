@@ -54,7 +54,7 @@ def label(name: str) -> str:
     """The pane-combo label for source `name`.
 
     Bracketed so it can never collide with the other two kinds of entry in that combo: a
-    decode's label always begins with `#` (see `review.decode_label`, which has its own
+    decode's key always begins with `#` (see `review.build_answers`, which has its own
     test for exactly this class of collision), and the two fixed entries are fixed
     strings.
     """

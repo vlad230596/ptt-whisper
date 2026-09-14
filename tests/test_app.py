@@ -53,6 +53,27 @@ def no_real_child_processes(monkeypatch):
     monkeypatch.setattr(app_module.subprocess, "Popen", guarded)
 
 
+@pytest.fixture(autouse=True)
+def no_real_settings_file(tmp_path_factory, monkeypatch):
+    """No test in this file reads the machine it is running on.
+
+    Written after three did. `settings.json` on the owner's own machine sets
+    `paste_engine: "gigaam-v3"`, and three tests that build a real `App` without
+    repointing `cfg.SETTINGS_FILE` therefore took the *companion* engine's answer as the
+    pasted text -- a companion that never ran, because the engine was stubbed -- so a
+    dictation the test had just fed real audio to came out as "Nothing heard". Green on a
+    fresh clone, red on the machine this project is written on, which is the worst
+    possible way round.
+
+    Points at a path that does not exist rather than an empty file, because "no settings
+    at all" is the state `settings.py` is built to answer for (every `effective_*`
+    accessor falls back to `config.py` and says so); a test that wants its own settings
+    still overrides this the usual way, and several do.
+    """
+    absent = tmp_path_factory.mktemp("no-settings") / "settings.json"
+    monkeypatch.setattr(cfg, "SETTINGS_FILE", str(absent))
+
+
 @pytest.fixture
 def app() -> App:
     # App.__init__ only builds objects; nothing opens a device or a window until run().
