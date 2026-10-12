@@ -4023,6 +4023,39 @@ installed, GigaAM preloaded in 1.67 s, `running build` matching the checkout -- 
 logon**, which is the one thing that failed and the one thing only the next reboot can
 answer.
 
+### The logon task starts it before the tray exists, so a refused tray icon is "not yet" (2026-10-12)
+
+The next reboot answered, and the answer was a new failure. The logon task *did* launch the
+app -- at 12:34:59, ten seconds after the boot -- and `pushtotalk.log` has the traceback:
+`OSError: [WinError -2147467259] Shell_NotifyIcon(NIM_ADD) failed`, raised from
+`Tray.__init__` and therefore out of `App.run()`. E_FAIL from `NIM_ADD` is what Explorer
+answers when its notification area is not up yet. The Run key never met this, because
+Explorer launches its entries itself, after the taskbar exists. The task has no such
+ordering, so moving autostart onto it (the section above) is what made this reachable.
+
+**A failed `NIM_ADD` no longer raises.** `Tray` logs a warning and retries the add on a
+`SetTimer` (`_RETRY_MS`, 2 s), and it also re-adds on Explorer's registered
+`TaskbarCreated` broadcast. That broadcast is the documented signal, and it fixes a second,
+older gap for free: an Explorer restart used to leave the app running with no icon at all.
+`_try_add` re-sends the *current* `NOTIFYICONDATAW`, so a status set while the icon was
+missing is what shows up, not the "starting" tooltip from the constructor.
+
+**`TaskbarCreated` has to be let through UIPI explicitly** (`ChangeWindowMessageFilterEx`,
+`MSGFLT_ALLOW`). The task runs the app at high integrity, and a broadcast from a
+medium-integrity Explorer is otherwise dropped silently, which is the same mechanism
+`service.reachable()` already deals with. The timer is the fallback in case the filter
+call fails anyway.
+
+`_taskbar_created` is set to 0 *before* `CreateWindowExW`, because the window procedure
+already runs during window creation. Reading an attribute that did not exist yet would log
+"tray wndproc failed" on every startup.
+
+**Verified:** five tests in `tests/test_tray.py` (refused add does not raise, the timer adds
+and stops, the latest tooltip is carried, `TaskbarCreated` re-adds, the filter is applied),
+and a normal restart of the running instance. **Not verified: an actual logon**, again. The
+next boot should log `tray icon could not be added yet` followed by `tray icon added`, or
+nothing at all if Explorer happens to win the race.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the

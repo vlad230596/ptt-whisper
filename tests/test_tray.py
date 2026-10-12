@@ -119,6 +119,78 @@ def test_window_text_is_what_reaches_createwindow(monkeypatch) -> None:
     Tray("tip", [])
     assert seen["name"] == tray.CLASS_NAME
 
+
+# ------------------------------------------------------------ Explorer not ready yet
+@pytest.fixture
+def shell(monkeypatch):
+    """A fake Explorer whose NIM_ADD answers from `state["accept"]`."""
+    state = {"accept": False, "adds": 0, "timers": set(), "filtered": []}
+
+    def notify(op, data):
+        if op == W.NIM_ADD:
+            state["adds"] += 1
+            return int(state["accept"])
+        return 1
+
+    monkeypatch.setattr(W, "RegisterClassExW", lambda ref: 1)
+    monkeypatch.setattr(W, "GetModuleHandleW", lambda name: 1)
+    monkeypatch.setattr(W, "CreateWindowExW", lambda *a: 7)
+    monkeypatch.setattr(W, "LoadIconW", lambda inst, res: 1)
+    monkeypatch.setattr(W, "Shell_NotifyIconW", notify)
+    monkeypatch.setattr(W, "RegisterWindowMessageW", lambda name: 0xC123)
+    monkeypatch.setattr(W, "ChangeWindowMessageFilterEx",
+                        lambda hwnd, msg, action, info: state["filtered"].append(msg) or 1)
+    monkeypatch.setattr(W, "SetTimer",
+                        lambda hwnd, tid, ms, fn: state["timers"].add(tid) or tid)
+    monkeypatch.setattr(W, "KillTimer",
+                        lambda hwnd, tid: state["timers"].discard(tid) or 1)
+    monkeypatch.setattr(W, "DefWindowProcW", lambda *a: 0)
+    return state
+
+
+def test_a_refused_nim_add_does_not_raise(shell) -> None:
+    """The 2026-10-12 failure: started by the logon task before Explorer's notification
+    area existed, NIM_ADD failed and the constructor raised, ending the app at boot."""
+    instance = Tray("tip", [])
+    assert not instance._added
+    assert tray._RETRY_TIMER_ID in shell["timers"]
+
+
+def test_the_retry_timer_adds_the_icon_and_stops(shell) -> None:
+    instance = Tray("tip", [])
+    instance._wndproc(7, W.WM_TIMER, tray._RETRY_TIMER_ID, 0)
+    assert not instance._added and tray._RETRY_TIMER_ID in shell["timers"]
+    shell["accept"] = True
+    instance._wndproc(7, W.WM_TIMER, tray._RETRY_TIMER_ID, 0)
+    assert instance._added
+    assert tray._RETRY_TIMER_ID not in shell["timers"]
+
+
+def test_the_retry_carries_the_latest_tooltip(shell) -> None:
+    """A status set while the icon was missing must be what appears, not "starting"."""
+    instance = Tray("PushToTalk — starting", [])
+    instance.set_status("PushToTalk — idle")
+    shell["accept"] = True
+    instance._wndproc(7, W.WM_TIMER, tray._RETRY_TIMER_ID, 0)
+    assert instance._data.szTip == "PushToTalk — idle"
+    assert instance._data.uFlags & W.NIF_MESSAGE
+
+
+def test_taskbar_created_adds_the_icon_again(shell) -> None:
+    """Also how the icon survives an Explorer restart."""
+    shell["accept"] = True
+    instance = Tray("tip", [])
+    adds = shell["adds"]
+    instance._wndproc(7, 0xC123, 0, 0)
+    assert shell["adds"] == adds + 1 and instance._added
+
+
+def test_taskbar_created_is_let_through_uipi(shell) -> None:
+    """The logon task runs elevated; without the filter a non-elevated Explorer's
+    broadcast never reaches the window."""
+    Tray("tip", [])
+    assert shell["filtered"] == [0xC123]
+
 # ------------------------------------------------------------------ enabled callables
 def test_a_callable_enabled_decides_when_the_menu_opens(appended) -> None:
     """The update line needs this: the menu is built once, seconds before the first check

@@ -458,6 +458,14 @@ PtInRect = _decl(user32, "PtInRect", w.BOOL, POINTER(w.RECT), w.POINT)
 # ------------------------------- tray ---------------------------------------
 Shell_NotifyIconW = _decl(shell32, "Shell_NotifyIconW", w.BOOL, w.DWORD,
                           POINTER(NOTIFYICONDATAW))
+# Explorer broadcasts "TaskbarCreated" whenever its taskbar comes up -- at logon and
+# after an Explorer restart -- and every tray icon has to be added again on it.
+RegisterWindowMessageW = _decl(user32, "RegisterWindowMessageW", w.UINT, w.LPCWSTR)
+# An elevated process does not receive that broadcast from a non-elevated Explorer
+# (UIPI) unless the message is explicitly let through.
+ChangeWindowMessageFilterEx = _decl(user32, "ChangeWindowMessageFilterEx", w.BOOL,
+                                    w.HWND, w.UINT, w.DWORD, w.LPVOID)
+MSGFLT_ALLOW = 1
 CreatePopupMenu = _decl(user32, "CreatePopupMenu", w.HMENU)
 DestroyMenu = _decl(user32, "DestroyMenu", w.BOOL, w.HMENU)
 AppendMenuW = _decl(user32, "AppendMenuW", w.BOOL, w.HMENU, w.UINT, ULONG_PTR, w.LPCWSTR)

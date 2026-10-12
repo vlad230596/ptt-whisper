@@ -31,6 +31,10 @@ _ICON_ID = 1
 # a window of this class exists exactly as long as the app is up.
 CLASS_NAME = "PushToTalkTray"
 _FIRST_CMD = 0x1000
+# How often a tray icon that Explorer refused is offered again. Coarse on purpose: this
+# only runs in the seconds before Explorer is up, and TaskbarCreated usually wins anyway.
+_RETRY_TIMER_ID = 1
+_RETRY_MS = 2000
 
 
 @dataclass(slots=True)
@@ -103,6 +107,8 @@ class Tray:
         self._window_text = window_text or CLASS_NAME
         self._status_lock = threading.Lock()
         self._proc = W.WNDPROC(self._wndproc)
+        # Read by _wndproc, which already runs during CreateWindowEx below.
+        self._taskbar_created = 0
         self._hwnd = self._create_window()
         # Icons we loaded ourselves have to be destroyed; the stock fallback is shared
         # and must not be.
@@ -131,8 +137,28 @@ class Tray:
         self._data.uCallbackMessage = _WM_TRAY
         self._data.hIcon = self._icons["idle"]
         self._data.szTip = tooltip[:127]
-        if not W.Shell_NotifyIconW(W.NIM_ADD, ctypes.byref(self._data)):
-            W.raise_last_error("Shell_NotifyIcon(NIM_ADD)")
+        # A failed NIM_ADD is "not yet", never fatal. Started by the logon task, the app
+        # routinely comes up before Explorer's notification area does, and NIM_ADD then
+        # fails with E_FAIL -- which used to raise out of here and end the process, so the
+        # machine booted with no dictation (2026-10-12). Now it retries on a timer and on
+        # Explorer's TaskbarCreated broadcast, which is also what brings the icon back
+        # after an Explorer restart.
+        self._added = False
+        self._taskbar_created = W.RegisterWindowMessageW("TaskbarCreated")
+        if self._taskbar_created:
+            W.ChangeWindowMessageFilterEx(self._hwnd, self._taskbar_created,
+                                          W.MSGFLT_ALLOW, None)
+        if not self._try_add():
+            log.warning("tray icon could not be added yet (Explorer not ready?) -- "
+                        "retrying every %d ms", _RETRY_MS)
+            W.SetTimer(self._hwnd, _RETRY_TIMER_ID, _RETRY_MS, None)
+
+    def _try_add(self) -> bool:
+        """Add the icon with whatever tooltip and icon are current. True on success."""
+        with self._status_lock:
+            self._data.uFlags = W.NIF_MESSAGE | W.NIF_ICON | W.NIF_TIP
+            self._added = bool(W.Shell_NotifyIconW(W.NIM_ADD, ctypes.byref(self._data)))
+            return self._added
 
     def _load_icon(self, path: str | None, *, fallback: int | None = None) -> int:
         """The .ico if it is there, `fallback` (or the stock application icon) if not.
@@ -236,6 +262,7 @@ class Tray:
 
     def destroy(self) -> None:
         if self._hwnd:
+            W.KillTimer(self._hwnd, _RETRY_TIMER_ID)
             W.Shell_NotifyIconW(W.NIM_DELETE, ctypes.byref(self._data))
             W.DestroyWindow(self._hwnd)
             self._hwnd = 0
@@ -276,6 +303,20 @@ class Tray:
 
     def _wndproc(self, hwnd: int, msg: int, wparam: int, lparam: int) -> int:
         try:
+            if msg == W.WM_TIMER and wparam == _RETRY_TIMER_ID:
+                if self._try_add():
+                    W.KillTimer(hwnd, _RETRY_TIMER_ID)
+                    log.info("tray icon added")
+                return 0
+            if self._taskbar_created and msg == self._taskbar_created:
+                # A new taskbar has no icons: add ours again, whether or not it was
+                # there before. Keep the retry timer going if this attempt fails too.
+                if self._try_add():
+                    W.KillTimer(hwnd, _RETRY_TIMER_ID)
+                    log.info("tray icon added after TaskbarCreated")
+                else:
+                    W.SetTimer(hwnd, _RETRY_TIMER_ID, _RETRY_MS, None)
+                return 0
             if msg == _WM_TRAY and lparam in (W.WM_RBUTTONUP, W.WM_LBUTTONUP):
                 self._show_menu(hwnd)
                 return 0
