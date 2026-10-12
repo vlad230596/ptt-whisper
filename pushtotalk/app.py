@@ -50,7 +50,7 @@ from .hotkeys import HookListener, pump_messages
 # Re-exported: it lives in its own module so `cli._run` can configure logging
 # *before* importing this one -- see logsetup's docstring.
 from .logsetup import setup_logging
-from .osd import LiveFrame, StatusWindow
+from .osd import KeyHint, LiveFrame, StatusWindow
 from .tray import MenuItem, Tray
 from .version import describe, format_age
 
@@ -541,6 +541,21 @@ _ELAPSED_TEMPLATE = "00:00.0"
 _ELAPSED_MAX_S = 99 * 60 + 59.9  # the largest reading that still fits the template
 
 
+def latch_hints(rec_key: str, latch_key: str,
+                stop_key: str) -> tuple[KeyHint | None, KeyHint | None]:
+    """The recording line's two keycap hints: (while held, once latched).
+
+    While the dictation key is held the line *offers* the latch -- `[Space] lock`, an
+    outline in grey. Once latched it says how to get out -- `[Esc] [F1] stop`, filled in
+    the accent colour -- because a recording that no longer needs a key held is exactly
+    the one that is easy to forget is still running. (None, None) when the latch is off.
+    """
+    if not latch_key:
+        return None, None
+    stops = tuple(k for k in (stop_key, rec_key) if k)
+    return KeyHint((latch_key,), "lock"), KeyHint(stops, "stop", active=True)
+
+
 def format_elapsed(seconds: float) -> str:
     """`seconds` as MM:SS.s -- "00:00.0", "00:04.2", "01:05.0".
 
@@ -729,6 +744,13 @@ class App:
         # Review/Quit have no chord at all any more -- tray-click only, see run().
         self._hotkey_rec, _ = settings.effective_hotkey_rec()
         self._hotkey_review, _ = settings.effective_hotkey_review()
+        # The hands-free latch (cfg.HOTKEY_LATCH): the hook owns the key handling, this
+        # side owns whether a recording is actually latched. `_listener` is kept so a
+        # latch that landed on no recording can be handed back -- see `_latch_recording`.
+        self._latch_offer, self._latch_stop = latch_hints(
+            self._hotkey_rec, cfg.HOTKEY_LATCH, cfg.HOTKEY_LATCH_STOP)
+        self._latched = False
+        self._listener: HookListener | None = None
         self._recorder = recorder.Recorder(self._mic, cfg.SAMPLE_RATE, cfg.HOST_API_ORDER)
         self._media = media.MediaController(cfg.PAUSE_MEDIA_APPS)
         self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
@@ -830,8 +852,10 @@ class App:
         be nothing but noise.
         """
         if self._osd is not None:
+            templates = tuple(h for h in (self._latch_offer, self._latch_stop) if h)
             self._osd.show_live(self._rec_frame, label_template=_REC_LABEL_SILENT,
-                                value_template=_ELAPSED_TEMPLATE)
+                                value_template=_ELAPSED_TEMPLATE,
+                                hint=self._latch_offer, hint_templates=templates)
         log.info("status: REC ... (live, %d ms tick)", cfg.REC_TICK_MS)
 
     def _rec_frame(self, now: float | None = None) -> LiveFrame:
@@ -1212,7 +1236,10 @@ class App:
             ptt_key=self._hotkey_rec,
             commands={self._hotkey_review: _ACTION_REVIEW_TOGGLE},
             sink=self._enqueue,
+            latch_key=cfg.HOTKEY_LATCH or None,
+            stop_key=cfg.HOTKEY_LATCH_STOP or None,
         )
+        self._listener = listener
         log.info("%s", build.line())
         log.info("microphone %r (from %s)", self._mic, self._mic_source)
         if preloading_whisper:
@@ -1746,7 +1773,9 @@ class App:
     def _worker(self) -> None:
         handlers = {
             HookListener.PTT_DOWN: self._start_recording,
-            HookListener.PTT_UP: self._finish_recording,
+            HookListener.PTT_UP: self._release_recording,
+            HookListener.LATCH: self._latch_recording,
+            HookListener.LATCH_STOP: self._stop_latched,
             _ACTION_MIC_UI: self._choose_microphone,
             _ACTION_QUIT: self._quit,
             _ACTION_REVIEW: self._open_review,
@@ -1770,6 +1799,7 @@ class App:
                 log.exception("action %r failed", action)
                 self._status(f"Error: {exc}", 6000, error=True)
                 self._recording = False
+                self._unlatch()
                 self._tray_state("idle")
 
     # ------------------------------------------------------------------ dictation
@@ -1814,10 +1844,53 @@ class App:
         self._tray_state("recording")
         self._tray_ticker = _TrayTicker(self._tray, self._rec_started)
 
+    def _release_recording(self) -> None:
+        """`PTT_UP`: the dictation key came up. Ends the recording unless it is latched.
+
+        The hook swallows the release that follows a latch and never reports it, so the
+        guard here is a second line rather than the mechanism -- but a stray release must
+        never end a recording somebody deliberately latched.
+        """
+        if self._latched:
+            return
+        self._finish_recording()
+
+    def _latch_recording(self) -> None:
+        """`LATCH`: the latch key went down while the dictation key was held.
+
+        From here the recording runs until `LATCH_STOP`. If there is no recording to
+        latch -- the press that started it was refused because the previous dictation was
+        still being finished, or the device failed to open -- the hook's latch is given
+        back at once, or Esc would stay swallowed for a recording that does not exist.
+        """
+        if not self._recording:
+            self._unlatch()
+            return
+        self._latched = True
+        if self._osd is not None:
+            self._osd.set_live_hint(self._latch_stop)
+        log.info("recording latched -- %s or %s ends it",
+                 cfg.HOTKEY_LATCH_STOP, self._hotkey_rec)
+
+    def _stop_latched(self) -> None:
+        """`LATCH_STOP`: the stop key, or the dictation key pressed again, while latched."""
+        if not self._latched:
+            self._unlatch()
+            return
+        log.info("latched recording stopped")
+        self._finish_recording()
+
+    def _unlatch(self) -> None:
+        self._latched = False
+        if self._listener is not None:
+            self._listener.unlatch()
+
     def _finish_recording(self) -> None:
         if not self._recording:
+            self._unlatch()
             return
         self._recording = False
+        self._unlatch()
         elapsed_ms = (time.monotonic() - self._rec_started) * 1000
         # Stopped here rather than in the `finally` below: the recording is over the
         # moment the key comes up, and a tooltip that kept counting through

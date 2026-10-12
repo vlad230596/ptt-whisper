@@ -97,15 +97,30 @@ class HookListener:
 
     PTT_DOWN = "ptt_down"
     PTT_UP = "ptt_up"
+    # The hands-free latch: `latch_key` pressed while the dictation key is held keeps the
+    # recording going after the dictation key comes up, and `stop_key` -- or the dictation
+    # key pressed again -- ends it. Both are only ever swallowed in those two states, so
+    # Space and Esc behave as they always did everywhere else.
+    LATCH = "latch"
+    LATCH_STOP = "latch_stop"
 
     def __init__(
         self,
         ptt_key: str,
         commands: dict[str, str],
         sink: Callable[[str], None],
+        *,
+        latch_key: str | None = None,
+        stop_key: str | None = None,
     ) -> None:
-        """`commands` maps a chord spec ("Ctrl+Alt+Q") to an action name ("quit")."""
+        """`commands` maps a chord spec ("Ctrl+Alt+Q") to an action name ("quit").
+
+        `latch_key`/`stop_key` are bare keys ("Space", "Esc"); None or "" disables the
+        latch entirely.
+        """
         self._ptt_vk = parse_chord(ptt_key).vk
+        self._latch_vk = parse_chord(latch_key).vk if latch_key else None
+        self._stop_vk = parse_chord(stop_key).vk if stop_key else None
         self._commands = {parse_chord(spec): name for spec, name in commands.items()}
         self._sink = sink
         self._hook = None
@@ -118,6 +133,22 @@ class HookListener:
         # Holding a key makes Windows repeat the press many times a second. The repeats
         # are still swallowed, but only the first one is reported.
         self._ptt_down = False
+        # Set by the hook the moment the latch key is pressed, cleared by the stop key, by
+        # the dictation key pressed again, or by the app through `unlatch()` -- which is
+        # how a latch that landed on no recording (the app was busy, the device failed to
+        # open) is given back, so Esc is never left swallowed for nothing.
+        self._latched = False
+        # The release of a dictation-key press that only stopped a latched recording: it
+        # must reach neither the app (there is nothing left to finish) nor the focused one.
+        self._eat_ptt_up = False
+
+    @property
+    def latched(self) -> bool:
+        return self._latched
+
+    def unlatch(self) -> None:
+        """Forget the latch. Safe from any thread: one bool, read by the hook callback."""
+        self._latched = False
 
     # ------------------------------------------------------------------ install
     def install(self) -> None:
@@ -156,6 +187,59 @@ class HookListener:
             return self.PTT_UP
         return None
 
+    def _latch_event(self, vk: int, down: bool) -> str | None:
+        """The latch's own state machine, run before `_classify`.
+
+        None: not a latch matter, carry on. "": swallow and report nothing. Anything else:
+        swallow and report it. Pure bookkeeping on three bools, like the rest of the
+        callback -- what the app does with the verdict happens on the worker thread.
+        """
+        if self._latch_vk is not None and vk == self._latch_vk:
+            if down and self._ptt_down and not self._latched:
+                self._latched = True
+                self._swallowed.add(vk)
+                return self.LATCH
+            if vk in self._swallowed:
+                # Its auto-repeat while still held, and its release: neither may type a
+                # space into the window being dictated into.
+                if not down:
+                    self._swallowed.discard(vk)
+                return ""
+            return None
+        if vk == self._ptt_vk:
+            if down:
+                if self._latched:
+                    if self._ptt_down:
+                        return ""  # still the press that was latched: an auto-repeat
+                    self._latched = False
+                    self._ptt_down = True
+                    self._eat_ptt_up = True
+                    return self.LATCH_STOP
+                if self._eat_ptt_up:
+                    return ""  # auto-repeat of the press that stopped a latch
+                return None
+            self._ptt_down = False
+            if self._latched or self._eat_ptt_up:
+                # The release after latching, or after stopping: the recording is either
+                # meant to go on or already over, and either way PTT_UP would be wrong.
+                self._eat_ptt_up = False
+                return ""
+            return None
+        if self._stop_vk is not None and vk == self._stop_vk:
+            if down and self._latched:
+                self._latched = False
+                self._swallowed.add(vk)
+                if self._ptt_down:
+                    self._eat_ptt_up = True  # stopped while the latch press is still held
+                return self.LATCH_STOP
+            if not down and vk in self._swallowed:
+                self._swallowed.discard(vk)
+                return ""
+            if down and vk in self._swallowed:
+                return ""  # auto-repeat of the Esc that stopped it
+            return None
+        return None
+
     def _callback(self, ncode: int, wparam: int, lparam: int) -> int:
         try:
             if ncode == 0:  # HC_ACTION
@@ -165,6 +249,11 @@ class HookListener:
                 if info.dwExtraInfo != INJECT_SIGNATURE:
                     down = wparam in (W.WM_KEYDOWN, W.WM_SYSKEYDOWN)
                     vk = info.vkCode
+                    latch = self._latch_event(vk, down)
+                    if latch is not None:
+                        if latch:
+                            self._sink(latch)
+                        return 1
                     action = self._classify(vk, down)
                     if action is not None:
                         if down:

@@ -785,3 +785,17 @@ def test_an_ordinary_status_line_is_not_a_banner(window) -> None:
     _pump(0.1)
 
     assert _corner_colours(window._hwnd) == {W.rgb(cfg.OSD_BG)}
+
+
+def test_live_size_reserves_the_widest_hint_after_a_gap() -> None:
+    bare, _ = osd.live_size((100, 20), (60, 18), 96)
+    hinted, _ = osd.live_size((100, 20), (60, 18), 96, 80)
+    assert hinted == bare + osd._HINT_GAP + 80
+
+
+def test_hint_width_counts_padding_gaps_and_the_caption() -> None:
+    pad = 2 * osd._KEY_PAD_X
+    assert osd.hint_width([], 30, 96) == 0
+    assert osd.hint_width([20], 0, 96) == 20 + pad
+    assert osd.hint_width([20, 10], 30, 96) == (20 + pad) + (10 + pad) + osd._KEY_GAP \
+        + osd._KEY_GAP + 30

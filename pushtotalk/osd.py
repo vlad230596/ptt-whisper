@@ -58,6 +58,12 @@ _BAR_HEIGHT = 4  # px at 96 dpi -- the transcribe line's rectangle bar only
 _BAR_GAP = 6  # px at 96 dpi, between the transcribe line's text and its bar
 _GLYPH_GAP = 6  # px at 96 dpi, between a live line's microphone and its label
 _LABEL_GAP = 6  # px at 96 dpi, between a live line's label and its value
+_HINT_GAP = 12  # px at 96 dpi, between a live line's value and its keycap hint
+_KEY_PAD_X = 5  # px at 96 dpi, inside a keycap, either side of its text
+_KEY_PAD_Y = 1  # px at 96 dpi, inside a keycap, above and below its text
+_KEY_GAP = 4  # px at 96 dpi, between two keycaps and before the caption
+_KEY_RADIUS = 6  # px at 96 dpi, a keycap's corner
+_HINT_FONT_DELTA_PT = 2  # the hint is drawn this much smaller than the line itself
 _CLASS_NAME = "PushToTalkOSD"
 
 # One line, left-aligned, vertically centred in the text band. The two faces of a live
@@ -66,10 +72,23 @@ _CLASS_NAME = "PushToTalkOSD"
 # apart -- but the band is fixed for the whole run, so nothing moves between ticks, which
 # is the property that actually shows.
 _LIVE_TEXT_FLAGS = W.DT_LEFT | W.DT_SINGLELINE | W.DT_VCENTER | W.DT_NOPREFIX
+_KEY_TEXT_FLAGS = W.DT_CENTER | W.DT_SINGLELINE | W.DT_VCENTER | W.DT_NOPREFIX
 
 # (label, value, progress, alert) -- see StatusWindow.show_live.
 LiveFrame = tuple[str, str, float | None, bool]
 LiveProvider = Callable[[], LiveFrame]
+
+
+class KeyHint(NamedTuple):
+    """The keycap hint at the right of a live line: `[Space] lock`, `[Esc] [F1] stop`.
+
+    `active` is the difference between offering something (an outlined key in grey) and
+    saying what the way out is (a filled key in the accent colour) -- see HOTKEY_LATCH.
+    """
+
+    keys: tuple[str, ...]
+    caption: str
+    active: bool = False
 
 
 class _LiveMode(NamedTuple):
@@ -77,6 +96,22 @@ class _LiveMode(NamedTuple):
     label_template: str
     value_template: str
     interval_ms: int
+    hint_templates: tuple[KeyHint, ...] = ()
+
+
+def hint_width(key_px: list[int], caption_px: int, dpi: int) -> int:
+    """Width of a keycap hint from the measured text widths of its keys and caption.
+
+    Pure, like `live_size`, because it is half of the same round trip: the window reserves
+    the widest template's width once and the paint must never need more than that.
+    """
+    if not key_px:
+        return 0
+    gap = _KEY_GAP * dpi // 96
+    width = sum(w + 2 * (_KEY_PAD_X * dpi // 96) for w in key_px) + gap * (len(key_px) - 1)
+    if caption_px:
+        width += gap + caption_px
+    return width
 
 
 # ------------------------------------------------------------------ the glyph
@@ -179,7 +214,7 @@ def _build_glyph_region(dpi: int) -> int:
 
 
 def live_size(label_px: tuple[int, int], value_px: tuple[int, int],
-              dpi: int) -> tuple[int, int]:
+              dpi: int, hint_px: int = 0) -> tuple[int, int]:
     """The window size for a live line, from the measured (width, height) in pixels of the
     widest label and the widest value it can produce.
 
@@ -193,11 +228,17 @@ def live_size(label_px: tuple[int, int], value_px: tuple[int, int],
     horizontally. The level meter only appears once a real level sample exists, a tick or
     two into a recording, and a window that grew at that moment would jump on screen. This
     function has no way to break that, having no `progress` argument to consult.
+
+    `hint_px` is the widest keycap hint the line may carry (`hint_width`), reserved at the
+    right for the same reason: the hint changes from "lock" to "stop" mid-recording, and
+    the window must not move when it does.
     """
     pad = _PADDING * dpi // 96
     glyph_w, glyph_h = glyph_box(dpi)
     width = (glyph_w + _GLYPH_GAP * dpi // 96 + label_px[0] + _LABEL_GAP * dpi // 96
              + value_px[0] + 2 * pad)
+    if hint_px:
+        width += _HINT_GAP * dpi // 96 + hint_px
     height = max(label_px[1], value_px[1], glyph_h) + 2 * pad
     return width, height
 
@@ -247,6 +288,10 @@ class StatusWindow:
         self._progress: float | None = None
         self._fonts: dict[int, int] = {}
         self._mono_fonts: dict[int, int] = {}
+        self._small_fonts: dict[int, int] = {}
+        # The live line's keycap hint, swapped mid-run by `set_live_hint` without
+        # re-measuring anything -- the window was sized for every template up front.
+        self._hint: KeyHint | None = None
         self._glyphs: dict[int, int] = {}
         self._live: _LiveMode | None = None
         self._frame: LiveFrame | None = None
@@ -267,6 +312,9 @@ class StatusWindow:
         self._alert_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_BG_ALERT))
         self._track_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_PROGRESS_BG))
         self._fill_brush = W.CreateSolidBrush(W.rgb(cfg.OSD_PROGRESS_FG))
+        # The keycap outlines: one pen per state, built once like the brushes above.
+        self._key_pen = W.CreatePen(W.PS_SOLID, 1, W.rgb(cfg.OSD_HINT_FG))
+        self._key_active_pen = W.CreatePen(W.PS_SOLID, 1, W.rgb(cfg.OSD_PROGRESS_FG))
 
     # ------------------------------------------------------------------ window
     def _create_window(self) -> int:
@@ -311,6 +359,16 @@ class StatusWindow:
             self._mono_fonts[dpi] = hfont
         return hfont
 
+    def _small_font(self, dpi: int) -> int:
+        """The keycap hint's face: the line's own, a little smaller, cached per DPI."""
+        hfont = self._small_fonts.get(dpi)
+        if hfont is None:
+            height = -((cfg.OSD_FONT_PT - _HINT_FONT_DELTA_PT) * dpi) // 72
+            hfont = W.CreateFontW(height, 0, 0, 0, 400, 0, 0, 0,
+                                  1, 0, 0, 5, 0, cfg.OSD_FONT)
+            self._small_fonts[dpi] = hfont
+        return hfont
+
     def _glyph(self, dpi: int) -> int:
         """The microphone region for this DPI, cached exactly like the two fonts.
 
@@ -343,6 +401,7 @@ class StatusWindow:
             self._timeout = timeout_ms
             self._error = error
             self._progress = progress
+            self._hint = None
             # Dropped here rather than only in the wndproc, so a tick that fires between
             # this call and the posted message already finds live mode gone and stops
             # itself instead of polling a provider the caller has moved on from.
@@ -352,12 +411,15 @@ class StatusWindow:
 
     def hide(self) -> None:
         with self._lock:
+            self._hint = None
             self._live = None
             self._frame = None
         W.PostMessageW(self._hwnd, _WM_HIDE, 0, 0)
 
     def show_live(self, provider: LiveProvider, *, label_template: str,
-                  value_template: str, interval_ms: int = cfg.REC_TICK_MS) -> None:
+                  value_template: str, interval_ms: int = cfg.REC_TICK_MS,
+                  hint: KeyHint | None = None,
+                  hint_templates: tuple[KeyHint, ...] = ()) -> None:
         """Drive the status line from `provider`, polled every `interval_ms` ms until the
         next ordinary `show()` or `hide()`.
 
@@ -395,13 +457,31 @@ class StatusWindow:
         opposite case: there, holding the pixel size is what would change the size on
         screen.
 
+        `hint` is the keycap hint drawn at the right of the line, and `hint_templates`
+        every hint `set_live_hint` may later swap in -- the window is sized for the widest
+        of them, the same way the label and the value are sized for their templates.
+
         Safe to call from any thread: like `show()`, it stores state and posts a message,
         so the timer and every other Win32 call still happen on the pump thread.
         """
+        templates = tuple(hint_templates) or ((hint,) if hint is not None else ())
         with self._lock:
-            self._live = _LiveMode(provider, label_template, value_template, interval_ms)
+            self._live = _LiveMode(provider, label_template, value_template, interval_ms,
+                                   templates)
             self._frame = None
+            self._hint = hint
         W.PostMessageW(self._hwnd, _WM_LIVE, 0, 0)
+
+    def set_live_hint(self, hint: KeyHint | None) -> None:
+        """Swap the live line's keycap hint. Any thread; it lands on the next tick.
+
+        No message and no re-measure: the window was sized for every template when live
+        mode started, and the tick repaints within `interval_ms` anyway. A call with no
+        live line up is a no-op, so a hint can never resurrect a line that has gone.
+        """
+        with self._lock:
+            if self._live is not None:
+                self._hint = hint
 
     def destroy(self) -> None:
         if self._hwnd:
@@ -435,10 +515,19 @@ class StatusWindow:
             label_px = _text_extent(hdc, live.label_template)
             W.SelectObject(hdc, self._mono_font(dpi))
             value_px = _text_extent(hdc, live.value_template)
+            W.SelectObject(hdc, self._small_font(dpi))
+            hint_px = max((self._hint_extent(hdc, h, dpi) for h in live.hint_templates),
+                          default=0)
             W.SelectObject(hdc, old)
         finally:
             W.ReleaseDC(self._hwnd, hdc)
-        return live_size(label_px, value_px, dpi)
+        return live_size(label_px, value_px, dpi, hint_px)
+
+    @staticmethod
+    def _hint_extent(hdc: int, hint: KeyHint, dpi: int) -> int:
+        """`hint_width` of `hint` in the font already selected into `hdc`."""
+        return hint_width([_text_extent(hdc, k)[0] for k in hint.keys],
+                          _text_extent(hdc, hint.caption)[0] if hint.caption else 0, dpi)
 
     def _target_monitor(self) -> tuple[W.POINT, int, int]:
         """Where this window is about to go, and at what scale: the pointer, its monitor,
@@ -504,16 +593,19 @@ class StatusWindow:
                     self._live = None
                     self._frame = None
                 for handle in (*self._fonts.values(), *self._mono_fonts.values(),
-                               *self._glyphs.values()):
+                               *self._small_fonts.values(), *self._glyphs.values()):
                     if handle:
                         W.DeleteObject(handle)
                 self._fonts.clear()
                 self._mono_fonts.clear()
+                self._small_fonts.clear()
                 self._glyphs.clear()
                 W.DeleteObject(self._bg_brush)
                 W.DeleteObject(self._alert_brush)
                 W.DeleteObject(self._track_brush)
                 W.DeleteObject(self._fill_brush)
+                W.DeleteObject(self._key_pen)
+                W.DeleteObject(self._key_active_pen)
                 return 0
         except Exception:
             log.exception("OSD wndproc failed (msg=0x%04X)", msg)
@@ -668,6 +760,7 @@ class StatusWindow:
         with self._lock:
             text, error, progress = self._text, self._error, self._progress
             frame = self._frame
+            hint = self._hint
         ps = W.PAINTSTRUCT()
         hdc = W.BeginPaint(hwnd, ctypes.byref(ps))
         try:
@@ -686,6 +779,8 @@ class StatusWindow:
             dpi = W.dpi_for_window(hwnd)
             if frame is not None:
                 self._paint_live(hdc, rect, dpi, frame)
+                if hint is not None:
+                    self._paint_hint(hdc, rect, dpi, hint, frame[3])
                 return
             pad = _PADDING * dpi // 96
             bar_h = _BAR_HEIGHT * dpi // 96
@@ -722,6 +817,55 @@ class StatusWindow:
         W.DrawTextW(hdc, value, -1, ctypes.byref(value_rect), _LIVE_TEXT_FLAGS)
         W.SelectObject(hdc, old)
         self._paint_glyph(hdc, rect, dpi, progress)
+
+    def _paint_hint(self, hdc: int, rect: W.RECT, dpi: int, hint: KeyHint,
+                    alert: bool) -> None:
+        """The keycaps at the right of a live line, right-aligned in their reserved slot.
+
+        An offered key is an outline with grey text; an active one is filled with the
+        accent colour, which is what makes "you are latched, this is the way out" the
+        loudest thing on the line short of a red banner. On a banner the grey becomes the
+        banner's own text colour, because grey on red is unreadable. Pens and the null
+        brush are cached or stock: this runs ten times a second on the hook's own thread.
+        """
+        pad = _PADDING * dpi // 96
+        key_pad_x = _KEY_PAD_X * dpi // 96
+        key_pad_y = _KEY_PAD_Y * dpi // 96
+        gap = _KEY_GAP * dpi // 96
+        radius = _KEY_RADIUS * dpi // 96
+        old_font = W.SelectObject(hdc, self._small_font(dpi))
+        try:
+            key_w = [_text_extent(hdc, k)[0] for k in hint.keys]
+            text_h = _text_extent(hdc, "Ag")[1]
+            caption_w = _text_extent(hdc, hint.caption)[0] if hint.caption else 0
+            x = rect.right - pad - hint_width(key_w, caption_w, dpi)
+            mid = (rect.bottom - rect.top) // 2
+            top = mid - text_h // 2 - key_pad_y
+            bottom = mid + (text_h + 1) // 2 + key_pad_y
+            dim = cfg.OSD_FG_ON_ALERT if alert else cfg.OSD_HINT_FG
+            pen = self._key_active_pen if hint.active else self._key_pen
+            brush = self._fill_brush if hint.active else W.GetStockObject(W.NULL_BRUSH)
+            W.SetBkMode(hdc, W.TRANSPARENT)
+            old_pen = W.SelectObject(hdc, pen)
+            old_brush = W.SelectObject(hdc, brush)
+            try:
+                W.SetTextColor(hdc, W.rgb(cfg.OSD_HINT_ON_ACTIVE if hint.active else dim))
+                for key, width in zip(hint.keys, key_w, strict=True):
+                    right = x + width + 2 * key_pad_x
+                    W.RoundRect(hdc, x, top, right, bottom, radius, radius)
+                    cell = W.RECT(x, top, right, bottom)
+                    W.DrawTextW(hdc, key, -1, ctypes.byref(cell), _KEY_TEXT_FLAGS)
+                    x = right + gap
+            finally:
+                W.SelectObject(hdc, old_brush)
+                W.SelectObject(hdc, old_pen)
+            if hint.caption:
+                bright = cfg.OSD_FG_ON_ALERT if alert else cfg.OSD_FG
+                W.SetTextColor(hdc, W.rgb(bright if hint.active else dim))
+                cell = W.RECT(x, rect.top, rect.right, rect.bottom)
+                W.DrawTextW(hdc, hint.caption, -1, ctypes.byref(cell), _LIVE_TEXT_FLAGS)
+        finally:
+            W.SelectObject(hdc, old_font)
 
     def _paint_bar(self, hdc: int, rect: W.RECT, dpi: int, progress: float | None) -> None:
         """The transcribe line's fraction: a plain rectangle, unchanged. A decode

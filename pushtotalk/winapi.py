@@ -411,6 +411,12 @@ DrawTextW = _decl(user32, "DrawTextW", ctypes.c_int,
                   w.HDC, w.LPCWSTR, ctypes.c_int, POINTER(w.RECT), w.UINT)
 GetDC = _decl(user32, "GetDC", w.HDC, w.HWND)
 ReleaseDC = _decl(user32, "ReleaseDC", ctypes.c_int, w.HWND, w.HDC)
+CreatePen = _decl(gdi32, "CreatePen", w.HPEN, ctypes.c_int, ctypes.c_int, w.COLORREF)
+GetStockObject = _decl(gdi32, "GetStockObject", w.HGDIOBJ, ctypes.c_int)
+RoundRect = _decl(gdi32, "RoundRect", w.BOOL, w.HDC, ctypes.c_int, ctypes.c_int,
+                  ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+PS_SOLID = 0
+NULL_BRUSH = 5
 SaveDC = _decl(gdi32, "SaveDC", ctypes.c_int, w.HDC)
 RestoreDC = _decl(gdi32, "RestoreDC", w.BOOL, w.HDC, ctypes.c_int)
 

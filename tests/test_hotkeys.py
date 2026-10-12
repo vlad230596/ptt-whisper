@@ -82,3 +82,127 @@ def test_release_of_dictation_key_reports_even_with_modifiers_held() -> None:
     """Ctrl+Alt+F8 while recording must still end the recording, not strand it."""
     listener = _listener(CTRL_ALT)
     assert listener._classify(VK_F8, down=False) == HookListener.PTT_UP
+
+
+# ------------------------------------------------------------------ the latch
+# Driven through the real `_callback` with a real KBDLLHOOKSTRUCT, because what matters
+# is the sequence -- which presses and releases reach the app, and which are swallowed
+# rather than reaching the focused window -- not any one classification on its own.
+VK_SPACE = 0x20
+VK_ESC = 0x1B
+PASSED = 7  # what the faked CallNextHookEx returns: "this key went through"
+
+
+class _Keys:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import ctypes
+
+        import pushtotalk.hotkeys as module
+
+        self._ctypes = ctypes
+        self._module = module
+        monkeypatch.setattr(module, "_current_modifiers", lambda: dict(NO_MODS))
+        monkeypatch.setattr(module.W, "CallNextHookEx", lambda *_args: PASSED)
+        self.reported: list[str] = []
+        self.listener = HookListener(ptt_key="F1", commands={"F2": "review"},
+                                     sink=self.reported.append,
+                                     latch_key="Space", stop_key="Esc")
+
+    def press(self, vk: int, down: bool) -> bool:
+        """One key event. True if it was swallowed."""
+        W = self._module.W
+        info = W.KBDLLHOOKSTRUCT()
+        info.vkCode = vk
+        wparam = W.WM_KEYDOWN if down else W.WM_KEYUP
+        result = self.listener._callback(0, wparam, self._ctypes.addressof(info))
+        return result == 1
+
+    def tap(self, vk: int) -> tuple[bool, bool]:
+        return self.press(vk, True), self.press(vk, False)
+
+
+VK_F1 = 0x70
+
+
+def test_space_while_holding_the_dictation_key_latches(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    assert keys.press(VK_F1, True)
+    assert keys.press(VK_SPACE, True), "the latch press must not type a space"
+    assert keys.press(VK_SPACE, True), "nor may its auto-repeat"
+    assert keys.press(VK_SPACE, False), "nor its release"
+    assert keys.press(VK_F1, False), "the release after latching is swallowed"
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.LATCH]
+    assert keys.listener.latched
+
+
+def test_escape_ends_a_latched_recording_and_is_swallowed(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.press(VK_F1, False)
+    assert keys.tap(VK_ESC) == (True, True)
+    assert keys.reported[-1] == HookListener.LATCH_STOP
+    assert not keys.listener.latched
+    assert keys.tap(VK_ESC) == (False, False), "Esc is only ever taken while latched"
+
+
+def test_the_dictation_key_also_ends_a_latched_recording(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.press(VK_F1, False)
+    assert keys.press(VK_F1, True)
+    assert keys.press(VK_F1, True), "auto-repeat of the stopping press"
+    assert keys.press(VK_F1, False)
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.LATCH,
+                             HookListener.LATCH_STOP]
+    # And the next dictation is an ordinary one again.
+    keys.press(VK_F1, True)
+    keys.press(VK_F1, False)
+    assert keys.reported[-2:] == [HookListener.PTT_DOWN, HookListener.PTT_UP]
+
+
+def test_escape_while_the_latch_press_is_still_held(monkeypatch) -> None:
+    """Latch and stop without ever letting go of F1: its release must not reach the app."""
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.tap(VK_ESC)
+    assert keys.press(VK_F1, False)
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.LATCH,
+                             HookListener.LATCH_STOP]
+
+
+def test_space_and_escape_pass_through_when_not_dictating(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    assert keys.tap(VK_SPACE) == (False, False)
+    assert keys.tap(VK_ESC) == (False, False)
+    assert keys.reported == []
+
+
+def test_without_a_latch_hold_to_talk_is_unchanged(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.press(VK_F1, False)
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.PTT_UP]
+    assert not keys.listener.latched
+
+
+def test_unlatch_gives_escape_back(monkeypatch) -> None:
+    """The app's way of refusing a latch that landed on no recording."""
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.listener.unlatch()
+    assert keys.press(VK_F1, False), "the held key's release is still reported"
+    assert keys.reported[-1] == HookListener.PTT_UP
+    assert keys.tap(VK_ESC) == (False, False)
+
+
+def test_a_disabled_latch_leaves_space_alone(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.listener = HookListener(ptt_key="F1", commands={}, sink=keys.reported.append)
+    keys.press(VK_F1, True)
+    assert keys.tap(VK_SPACE) == (False, False)
+    keys.press(VK_F1, False)
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.PTT_UP]

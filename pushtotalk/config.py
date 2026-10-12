@@ -688,6 +688,16 @@ HOTKEY_REVIEW = "F2"
 # declared here and wire it into app.py's `commands` dict -- nothing in hotkeys.py assumes
 # there are exactly two.
 
+# The hands-free latch (2026-10-12): pressed while HOTKEY_REC is held, the recording keeps
+# going after HOTKEY_REC comes up, and ends at HOTKEY_LATCH_STOP -- or at HOTKEY_REC
+# pressed again. For the rare long dictation that is uncomfortable to hold a key through.
+# Both are bare keys and are swallowed *only* in those states -- Space only while
+# HOTKEY_REC is held, Esc only while a latched recording is running -- so neither costs
+# anything anywhere else. The recording line shows the latch key as a keycap while you
+# hold, and the stop keys, highlighted, once latched. "" disables the latch.
+HOTKEY_LATCH = "Space"
+HOTKEY_LATCH_STOP = "Esc"
+
 MIN_REC_MS = 350  # ignore accidental taps shorter than this
 
 # Keep recording this long after the key is released.
@@ -873,6 +883,10 @@ OSD_BG_ALERT = (0x8B, 0x1A, 0x1A)
 OSD_FG_ON_ALERT = (0xFF, 0xF2, 0xF0)
 OSD_PROGRESS_BG = (0x40, 0x40, 0x40)  # the bar's empty track
 OSD_PROGRESS_FG = (0x4F, 0xC3, 0xF7)  # the filled portion
+# The recording line's keycap hint (see HOTKEY_LATCH): an outlined key in a dim grey while
+# it only offers something, filled with OSD_PROGRESS_FG once it is the way out.
+OSD_HINT_FG = (0xA8, 0xA8, 0xA8)
+OSD_HINT_ON_ACTIVE = (0x10, 0x10, 0x10)
 
 # The face for the digits of the live recording counter only. OSD_FONT (Segoe UI) is not
 # monospace and its digits are not tabular, so "1" and "4" are different widths and the

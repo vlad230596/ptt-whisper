@@ -3132,3 +3132,80 @@ def test_apply_never_records_a_verdict(app: App, monkeypatch) -> None:
     monkeypatch.setattr(app_module.archive, "confirm_correct", fail)
 
     assert app._apply_text("новый")["ok"] is True
+
+
+# ------------------------------------------------------------------ the latch
+class _FakeListener:
+    def __init__(self) -> None:
+        self.unlatched = 0
+
+    def unlatch(self) -> None:
+        self.unlatched += 1
+
+
+def _recording_app(app: App, monkeypatch) -> list[float]:
+    """An app mid-recording with nothing real behind it; returns the `_finish` calls."""
+    finished: list[float] = []
+    monkeypatch.setattr(app, "_finish", finished.append)
+    app._listener = _FakeListener()
+    app._osd = MagicMock()
+    app._tray = None
+    app._recording = True
+    app._rec_started = time.monotonic()
+    return finished
+
+
+def test_a_latched_recording_survives_the_key_coming_up(app: App, monkeypatch) -> None:
+    finished = _recording_app(app, monkeypatch)
+    app._latch_recording()
+    app._release_recording()
+    assert app._recording and finished == []
+    app._osd.set_live_hint.assert_called_once_with(app._latch_stop)
+
+
+def test_the_stop_key_finishes_a_latched_recording(app: App, monkeypatch) -> None:
+    finished = _recording_app(app, monkeypatch)
+    app._latch_recording()
+    app._stop_latched()
+    assert len(finished) == 1
+    assert not app._recording and not app._latched
+    assert app._listener.unlatched >= 1
+
+
+def test_an_unlatched_release_still_ends_the_recording(app: App, monkeypatch) -> None:
+    finished = _recording_app(app, monkeypatch)
+    app._release_recording()
+    assert len(finished) == 1
+
+
+def test_a_latch_with_no_recording_is_handed_back(app: App, monkeypatch) -> None:
+    """Otherwise Esc would stay swallowed for a recording that does not exist."""
+    finished = _recording_app(app, monkeypatch)
+    app._recording = False
+    app._latch_recording()
+    assert not app._latched
+    assert app._listener.unlatched == 1
+    app._osd.set_live_hint.assert_not_called()
+    app._stop_latched()
+    assert finished == []
+
+
+def test_the_live_line_offers_the_latch_and_reserves_room_for_the_stop_hint(
+    app: App, monkeypatch,
+) -> None:
+    _quiet_start(app, monkeypatch, _ScriptedLevels([_SPEECH]))
+    # Not the real key-down load: it would put large-v3 into VRAM on a thread that
+    # outlives this test.
+    monkeypatch.setattr(app, "_begin_model_load", lambda: None)
+    app._osd = MagicMock()
+    app._start_recording()
+    kwargs = app._osd.show_live.call_args.kwargs
+    assert kwargs["hint"] == app._latch_offer
+    assert set(kwargs["hint_templates"]) == {app._latch_offer, app._latch_stop}
+
+
+def test_latch_hints_name_the_keys_that_are_actually_bound() -> None:
+    offer, stop = app_module.latch_hints("F1", "Space", "Esc")
+    assert offer.keys == ("Space",) and not offer.active
+    assert stop.keys == ("Esc", "F1") and stop.active
+    assert app_module.latch_hints("F1", "", "Esc") == (None, None)

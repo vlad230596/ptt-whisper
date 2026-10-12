@@ -3878,6 +3878,66 @@ running from before a change has to be ended before any of it can be seen, becau
 `open_window()` hands over to whatever already holds the mutex and that one keeps serving
 the old code until PushToTalk restarts.
 
+### Space while holding F1 latches the recording; Esc or F1 ends it (2026-10-12)
+
+The owner's ask: occasionally a dictation is long enough that holding the key through it
+is the problem. Of the options offered (double-tap, a separate chord, latch-while-held, a
+tray item) the owner picked **latch-while-held**, with **Esc** to stop -- and the dictation
+key itself as a second way out. Two decisions are in that shape:
+
+* **Latching is decided mid-recording, not up front.** You start the way you always do
+  and only commit when it turns out to be long, so nothing is lost and there is no new
+  gesture to start with. A double-tap would also have needed the first tap's release held
+  back for a few hundred ms to see whether a second one follows.
+* **Space and Esc are swallowed only in the state that gives them a meaning**: Space only
+  while F1 is held, Esc only while a latched recording runs. Everywhere else they reach
+  the focused window untouched, which is what makes binding two keys this common
+  affordable at all. `cfg.HOTKEY_LATCH`/`HOTKEY_LATCH_STOP`, config.py only (not
+  settings.json -- the owner has not asked to rebind them); `""` turns the latch off.
+
+**The hook owns the keys, the app owns whether a recording is latched.** The decision about
+each key event has to be made inside the callback -- a swallowed key cannot be un-swallowed
+later -- so `HookListener._latch_event` is a small state machine on three bools, run before
+`_classify`. It reports `LATCH` and `LATCH_STOP`, swallows Space's auto-repeat and release
+(otherwise a held Space types spaces into the very window being dictated into), swallows the
+F1 release that follows a latch, and swallows the release *and* auto-repeat of an F1 press
+that only stopped one. The app side is three handlers on the worker thread. The one
+interaction between the two halves that matters: **a latch that lands on no recording is
+handed back** (`App._latch_recording` -> `listener.unlatch()`). That happens when the
+F1 press was refused at the door because the previous dictation was still being finished,
+or because the device failed to open. Without it the hook would go on swallowing Esc for a
+recording that does not exist, until the next F1. `_finish_recording` and the worker's
+error path unlatch for the same reason.
+`PTT_UP` goes through `_release_recording`, which ignores a release while latched -- a
+second line behind the hook, which never reports that release in the first place.
+
+**The hint is drawn by the OSD, as keycaps, and the geometry rule still holds.**
+`osd.KeyHint` -- keys, a caption, `active` -- is drawn at the right of the live line:
+`[Space] lock` in an outlined grey while you hold, `[Esc] [F1] stop` filled with the accent
+colour once latched (`app.latch_hints`). A latched recording is exactly the one that is
+easy to forget is still running, so the way out is the loudest thing on the line short of
+a red banner. `show_live` takes `hint_templates` and the window is sized for the widest of
+them once, the same way the label and the value are; `set_live_hint` swaps the hint
+mid-run with no message and no re-measure, so the line does not move when it changes. The
+frame tuple was left at four elements on purpose -- forty tests unpack it, and the hint
+changes once per recording rather than ten times a second. The paint runs on the hook's
+thread like the rest of the frame: a cached pen per state, the stock null brush, a cached
+small font, and a handful of `DrawTextW` measurements.
+
+**What was not built.** There is no length limit on a latched recording, and nothing on the
+tray says it is latched. The paste still goes to the window that had focus when F1 went
+down, however long ago that was. Pasting in pieces as you speak, Win+H style, was
+discussed and deferred: it breaks F2's select-back and Apply, which assume one paste.
+
+**Verified by tests only.** The key sequences are driven through the real `_callback` with
+a real `KBDLLHOOKSTRUCT` (`tests/test_hotkeys.py`): latch, stop by Esc, stop by F1 with
+its auto-repeat, stop by Esc with F1 still held, the latch handed back by `unlatch()`, and
+Space/Esc passing through when not dictating. The app's handlers and the hint templates
+are in `tests/test_app.py`. **Not verified: anything on screen**, because that needs a real
+F1 on the owner's machine. Specifically unverified: how the keycaps look and whether they
+fit the reserved slot at 125%/150%, and whether a real held Space's auto-repeat arrives the
+way the test feeds it.
+
 ### The Run key silently stopped starting it, so autostart is the logon task now (2026-09-23)
 
 Reported from ordinary use: the machine rebooted and the app did not come up; the owner

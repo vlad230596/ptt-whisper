@@ -382,6 +382,8 @@ always works, since it comes from your own input.
 | Hotkey | What it does |
 | --- | --- |
 | **F1** (hold) | Record; release to transcribe and paste |
+| **Space** while holding F1 | Lock the recording: let go of F1 and keep talking. The recording line shows `[Space] lock` while you hold, then `[Esc] [F1] stop` once locked |
+| **Esc** or **F1**, while locked | Stop a locked recording; it is transcribed and pasted as usual. Space and Esc are only taken in those two states |
 | **F2** | Show the review window on the newest dictation, and re-select the text that was just pasted so **Apply -> window** can replace it; press it again to hide the window — see [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive) |
 
 Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
