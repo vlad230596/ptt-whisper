@@ -3470,17 +3470,59 @@ third engine fails the suite and asks for a decision instead of silently inherit
 Whisper's policy, the same guard shape `_MSVC_RUNTIME` already has.
 
 **The default is `"always"`, and unlike every other default in this file that is a
-correctness call rather than a preference.** It pays the second once, at startup. The
-ordering there is load-bearing rather than incidental: the preload is started *before*
-`listener.install()`, and the main thread needs the GIL to reach that line at all, so the
-freeze delays the install by its own duration -- during which there is no hook to time out
-and F1 belonging to the focused window is the correct answer for an app that is not
-listening yet. Started after the install, the same second would sit behind a live hook,
-which is exactly the failure being fixed. `"cached"`/`"per_dictation"` still work and are
-still right for a machine that wants the ~500 MB back; what they cost is a burst of leaked
-auto-repeats on the first dictation after each unload. The real fix -- a hook that does not
-need the GIL at all -- is BACKLOG item 32, with the two options that would work and the two
-that would not.
+correctness call rather than a preference.** It pays the second once, at startup instead of
+at key-down, which is what takes it off the path of a dictation.
+`"cached"`/`"per_dictation"` still work and are still right for a machine that wants the
+~500 MB back; what they cost is a burst of leaked auto-repeats on the first dictation after
+each unload. The real fix -- a hook that does not need the GIL at all -- is BACKLOG item
+32, with the options that would work and the two that would not.
+
+**The ordering it was built on does not hold, and the startup second lands behind a live
+hook after all (measured 2026-09-21, from an ordinary `ptt start`).** This section used to
+claim the ordering was load-bearing: the preload is started *before* `listener.install()`,
+the main thread needs the GIL to reach that line, so the load delays the install by its own
+duration and there is no hook to time out while it runs. Both halves are wrong, and the
+app's own log says so without any instrumentation -- `keyboard hook installed` at
+12:49:38.086 against `gigaam-v3 loaded at startup in 1.59 s` at 12:49:39.677. The install
+won by 1.5 s.
+
+The timeline, measured headlessly with a GIL probe thread against the same line order
+`run()` uses:
+
+| | |
+|---|---|
+| `Thread.start()` on the loader | 0 ms |
+| **the main thread reaches `listener.install()`** | **13 ms** |
+| the lazy `import onnxruntime` / `yaml` / `sentencepiece` done | 220 ms |
+| `InferenceSession("encoder")` entered | 278 ms |
+| the GIL held for 155 ms, then for **603 ms** | 433-1056 ms |
+| decoder, joint and tokenizer (3-5 ms each) -- `load()` returns | 1068 ms |
+
+**Everything before the encoder session is Python-level, and Python-level code cannot
+block another thread.** The load's first statements are those lazy imports, and CPython
+hands the GIL over every `sys.getswitchinterval()` -- 5 ms here -- so the worst gap the
+probe saw across that whole phase was 35 ms. The only thing that blocks is the C++ session
+construction inside pybind, and it does not begin until ~0.28 s in, by which point the main
+thread has been through the tray, the idle watchdog, the review IPC, the update watcher and
+the install many times over. There was never a race to win: reaching the install is ~13 ms
+of work and the freeze is ~0.27 s away.
+
+**So the exposure `"always"` was supposed to remove is moved rather than removed: one
+~0.8 s window per process start, beginning ~0.3 s after startup, with the hook installed
+and unable to answer.** That is still far narrower than what it replaced -- once per *run*
+rather than once per dictation, at a moment when nobody is normally holding F1, and under
+the logon autostart it falls inside logon where nothing is being dictated into. After a
+hand-typed `ptt start`, `ptt restart` or the tray's Restart line it is genuinely reachable,
+and an F1 pressed in it leaks to the focused window exactly as BACKLOG item 32 describes.
+
+**What would make the original claim true is one line, and it is deliberately not applied
+here**: `join()` the loader (or load it on the main thread) before entering
+`with listener`. That buys the ordering the comment always assumed, and the argument for it
+is the one this section already makes -- a hook that is not installed yet cannot leak
+anything. It is not done because the trade has not been measured on the case `"always"`
+exists to serve, a logon where the hook should be live as early as possible, and because
+replacing one ordering argument with another is a worse answer than item 32's, which makes
+the hook immune to whatever any thread does. See BACKLOG item 32.
 
 **Not a group of its own.** They are `_MODEL_KEYS`, not `_ENGINE_KEYS`, even though
 `gigaam_policy` rhymes with `gigaam_model_dir`: the question is this group's ("when is a
@@ -3835,6 +3877,91 @@ at a sane rate now that each step repaints a wider right-hand column. And a revi
 running from before a change has to be ended before any of it can be seen, because
 `open_window()` hands over to whatever already holds the mutex and that one keeps serving
 the old code until PushToTalk restarts.
+
+### The Run key silently stopped starting it, so autostart is the logon task now (2026-09-23)
+
+Reported from ordinary use: the machine rebooted and the app did not come up; the owner
+started it by hand with `ptt restart`. The Run key entry was present, correct and pointing
+at this checkout.
+
+**Explorer never launched it, and that is proven rather than inferred.**
+`Microsoft-Windows-Shell-Core/Operational` logs one 9707 per startup command Explorer
+executes. At the logon in question it enumerated `HKCU\...\Run` at 13:14:21 and ran every
+other entry in turn -- OneDrive, Opera, Discord, AntilatencyFactoryLauncher,
+AdobeCollabSync, openvpn-gui, Steam, msedge -- finishing at 13:15:01. **PushToTalk is the
+first value in that key and got no event at all**, so "Explorer stops at the first entry
+that fails" is disproved by the eight that ran after it. The app's own log is empty between
+the boot at 13:10:36 and the manual start at 13:15:26, which places the failure before
+Python: `cli._run` calls `setup_logging()` *ahead of* importing `app`, so even a failed
+import would have been recorded (that is the 2026-09-07 fix, and here it earns its keep by
+ruling a whole class of cause out in one line).
+
+**The same journal also says autostart had been working -- for the wrong copy.**
+`pythonw.exe" -m pushtotalk run` appears **7 times**, on every logon from 2026-09-02 to
+2026-09-21 11:53:16, with no `--hide-console`: that is the *old* `C:\Software\Whisper`
+install and the old value verbatim. Repointing the key at this checkout on 2026-09-21
+therefore had its first logon test two days later, and failed it. A regression from that
+change, not a long-standing fault -- and it stayed invisible because the instance started
+by hand on the 21st ran continuously for two days, which the four-hourly update-check lines
+in the log show without a gap.
+
+**What was ruled out, each by a measurement rather than by reasoning:**
+
+| | |
+|---|---|
+| disabled in Task Manager's Startup tab | `Explorer\StartupApproved\Run` empty, last written 2025-09-29 |
+| wrong value type | `REG_SZ`, same as every entry that ran |
+| target missing | present; the only *other* two entries with no 9707 were two Opera GX ones whose executables are genuinely gone, which is what made "missing file means no event" the working model |
+| D: not mounted yet | `Microsoft-Windows-Ntfs` 98 reports `Volume D: is healthy` at **13:10:39**, 3 min 42 s before the enumeration |
+| Fast Startup / hybrid resume | `Kernel-Boot` 27, boot type `0x0` -- a cold boot |
+| AppLocker or SRP | no policy event since 2025 |
+| Defender ASR / SmartScreen | no 1121/1122; no `Zone.Identifier` stream on the interpreter |
+| the package not importable from another cwd | installed editable (`_editable_impl_pushtotalk.pth`), `import pushtotalk` from `C:\Windows` succeeds |
+
+**Why Explorer declined that one entry is not determined, and is recorded as not
+determined.** There is no error anywhere -- no 9707, no failure event, nothing in
+Application or System. What the skipped entry differs in from the one that ran seven times
+is the drive (C: -> D:), the path, and the added `--hide-console`. Running the command by
+hand does not settle it either, because the mechanism under suspicion is Explorer's, not
+the command's -- and a second instance puts a modal "PushToTalk is already running" box on
+screen, which is not something to do to somebody's desktop to learn nothing.
+
+**So the owner's call was to stop relying on that mechanism: the elevated logon task**
+(`ptt autostart on --elevated`, `service.autostart_task_enable`). The argument is
+diagnosability as much as function -- Task Scheduler keeps its own launch history with a
+result code per run, so the *next* failure leaves evidence where this one left none. It
+also happens to fix hooking over elevated windows, which the Run key never could.
+
+**The Run key was removed rather than left as a belt**, and that is a correctness point,
+not tidiness: with both mechanisms armed, two processes race at logon and whichever loses
+`claim_single_instance()` shows `MessageBoxW("PushToTalk is already running.")` -- a modal
+dialog on the desktop at every sign-in. `ptt autostart off` removes *both*, so the Run key
+was dropped through `service.autostart_disable()` on its own and `ptt autostart status` now
+reads `Run key: disabled / logon task: enabled`.
+
+**One consequence, and the project already knew about it**: the instance now runs at high
+integrity, so a non-elevated console cannot post window messages to it -- UIPI blocks
+`WM_CLOSE` while letting harmless messages through, which is why `service.reachable()`
+compares integrity levels instead of probing. `ptt status` says so in words
+(`controllable from here: no -- it runs at a higher integrity level ...`). `ptt stop`,
+`ptt restart` and the tray's own Restart line still work from an elevated prompt or from
+the tray.
+
+**That advice string was stale, and this is the situation that reaches it.** It told the
+reader to `quit it with Ctrl+Alt+Q`, a chord deleted on 2026-08-20 when Settings/Review/
+Quit became tray-click only (`HOTKEY_QUIT` is gone from `config.py` and `settings.py`
+entirely; only a historical note in `settings.py`'s docstring survives). It now names the
+tray menu, where Restart and Quit actually are.
+
+**Verified without waiting for a reboot**, which is as far as this can be taken today: the
+task was created through the project's own command, its XML checked (at logon, as the
+owner's user, `HighestAvailable`, action
+`"D:\Git\ptt-whisper\.venv\Scripts\pythonw.exe" -m pushtotalk run --hide-console`), the running
+instance stopped, and the task run by `schtasks /run`. The app came back in 3 s -- hook
+installed, GigaAM preloaded in 1.67 s, `running build` matching the checkout -- and
+`ptt status` reported the integrity-level refusal correctly. **Not verified: an actual
+logon**, which is the one thing that failed and the one thing only the next reboot can
+answer.
 
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or

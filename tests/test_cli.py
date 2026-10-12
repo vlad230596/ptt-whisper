@@ -384,6 +384,99 @@ def test_autostart_command_asks_the_app_to_hide_its_own_console() -> None:
     assert "--hide-console" in service.autostart_command()
 
 
+# The document `schtasks /sc onlogon` produced on 2026-09-23 -- the task that was
+# terminated after 72 h -- trimmed to the parts the check reads.
+_DEFAULTS_TASK = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Settings>
+    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>"D:\\Git\\ptt-whisper\\.venv\\Scripts\\pythonw.exe"</Command>
+      <Arguments>-m pushtotalk run --hide-console</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+_EXE = r"D:\Git\ptt-whisper\.venv\Scripts\pythonw.exe"
+
+
+def test_the_task_we_register_has_no_time_limit_and_ignores_batteries() -> None:
+    """The default ExecutionTimeLimit is 72 h and Task Scheduler kills the app then."""
+    xml = service.task_xml(_EXE, service.AUTOSTART_ARGS, elevated=True, user="D\\u")
+    assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml
+    assert "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" in xml
+    assert "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in xml
+    assert "<RunLevel>HighestAvailable</RunLevel>" in xml
+    assert service.task_problems(xml, _EXE, service.AUTOSTART_ARGS) == []
+
+
+def test_the_unelevated_task_differs_only_in_run_level() -> None:
+    xml = service.task_xml(_EXE, service.AUTOSTART_ARGS, elevated=False, user="u")
+    assert "<RunLevel>LeastPrivilege</RunLevel>" in xml
+    assert service.task_problems(xml, _EXE, service.AUTOSTART_ARGS) == []
+
+
+def test_a_task_with_the_schtasks_defaults_is_stale() -> None:
+    """Absent ExecutionTimeLimit means 72 h, and it has to be reported as such."""
+    problems = service.task_problems(_DEFAULTS_TASK, _EXE, service.AUTOSTART_ARGS)
+    assert any("72 hours" in p for p in problems)
+    assert any("StopIfGoingOnBatteries" in p for p in problems)
+    assert any("DisallowStartIfOnBatteries" in p for p in problems)
+    assert not any("it runs" in p for p in problems)  # the command itself is right
+
+
+def test_a_task_pointing_elsewhere_is_stale() -> None:
+    xml = service.task_xml(r"C:\Old\pythonw.exe", service.AUTOSTART_ARGS,
+                           elevated=True, user="u")
+    assert service.task_problems(xml, _EXE, service.AUTOSTART_ARGS) == [
+        f"it runs {'C:\\Old\\pythonw.exe'!r} {service.AUTOSTART_ARGS!r}"]
+
+
+def test_an_unreadable_task_definition_is_reported_not_raised() -> None:
+    assert service.task_problems("<Task", _EXE, service.AUTOSTART_ARGS)
+
+
+def test_task_xml_escapes_what_it_embeds() -> None:
+    xml = service.task_xml(r"C:\A&B\pythonw.exe", service.AUTOSTART_ARGS,
+                           elevated=True, user="u")
+    assert "A&amp;B" in xml
+    assert service.task_problems(xml, r"C:\A&B\pythonw.exe", service.AUTOSTART_ARGS) == []
+
+
+def test_task_status_reads_the_registered_definition(monkeypatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr(service, "pythonw", lambda: service.Path(_EXE))
+    monkeypatch.setattr(service, "_schtasks", lambda *a: subprocess.CompletedProcess(
+        a, 0, stdout=_DEFAULTS_TASK, stderr=""))
+    state, detail = service.autostart_task_status()
+    assert state == "stale"
+    assert "72 hours" in detail and "autostart on --elevated" in detail
+
+
+def test_task_enable_registers_the_xml_document(monkeypatch) -> None:
+    import subprocess
+
+    seen = {}
+
+    def fake(*args):
+        path = args[args.index("/xml") + 1]
+        with open(path, encoding="utf-16") as f:
+            seen["xml"] = f.read()
+        seen["args"] = args
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(service, "_schtasks", fake)
+    ok, _ = service.autostart_task_enable()
+    assert ok
+    assert "/sc" not in seen["args"] and "/f" in seen["args"]
+    assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in seen["xml"]
+
+
 def test_integrity_level_of_this_process_is_readable() -> None:
     """The elevation check degrades to "assume reachable"; make sure it is not doing
     that here, or the check would be silently useless."""

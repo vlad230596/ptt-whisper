@@ -145,9 +145,10 @@ def _autostart(args: argparse.Namespace) -> int:
             or "autostart was not enabled"
     else:
         run_state, detail = service.autostart_status()
-        task_state, _ = service.autostart_task_status()
+        task_state, task_detail = service.autostart_task_status()
         print(f"Run key (ordinary):    {run_state}" + (f"\n  {detail}" if detail else ""))
-        print(f"logon task (elevated): {task_state}")
+        print(f"logon task (elevated): {task_state}"
+              + (f"\n  {task_detail}" if task_detail else ""))
         return 0
     print(message)
     return 0 if ok else 1

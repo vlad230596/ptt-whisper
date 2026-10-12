@@ -1159,13 +1159,16 @@ class App:
         # feeds the dictation key's auto-repeat to the focused window (config.py's
         # GIGAAM_POLICY).
         #
-        # Before the hook is installed, not after, and that ordering is the point rather
-        # than an accident: the main thread needs the GIL to reach `listener.install()`
-        # at all, so a GigaAM load started here delays the install by its own duration --
-        # during which there is no hook to time out and F1 belongs to whatever has focus,
-        # which is the correct answer for an app that is not listening yet. Starting it
-        # after the install would put the same second *behind* a live hook, which is
-        # exactly the failure this default exists to end.
+        # Before the hook is installed in line order -- but measured 2026-09-21, that
+        # ordering does NOT hold at run time and this comment used to claim it did. The
+        # load's first ~0.28 s is Python-level (the lazy `import onnxruntime`), which
+        # yields the GIL every `sys.getswitchinterval()`, so it delays nothing; the main
+        # thread reaches `listener.install()` at ~13 ms and the 603 ms encoder-session
+        # freeze lands ~0.27 s later, behind a live hook. What `"always"` actually buys is
+        # that the freeze is once per process start rather than once per dictation, not
+        # that there is no hook to time out while it runs. Making the claim true is a
+        # `join()` here, deliberately not applied -- see BACKLOG item 32 and CLAUDE.md's
+        # "One model-lifetime policy per engine".
         running, _paste_engine = self._engine_plan()
         preloading_whisper = False
         for name in running:

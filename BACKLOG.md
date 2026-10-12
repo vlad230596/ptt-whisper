@@ -3045,11 +3045,42 @@ was dropped seconds after each dictation and reloaded on the next one. In the lo
 
 **What shipped instead of a fix.** One lifetime policy per engine
 (`gigaam_policy`/`gigaam_idle_min`, config.py's GIGAAM_POLICY), defaulting to `"always"`
-so the second is paid at startup — before the hook is installed, where F1 belonging to the
-focused window is the correct answer — and a per-engine idle clock so a `"cached"` machine
-pays it once per burst rather than once per sentence. That narrows the exposure; it does
-not remove it. Any GigaAM load at key-down still leaks auto-repeats, and `"cached"` and
-`"per_dictation"` remain reachable settings.
+so the second is paid at startup rather than at key-down, and a per-engine idle clock so a
+`"cached"` machine pays it once per burst rather than once per sentence. That narrows the
+exposure; it does not remove it. Any GigaAM load at key-down still leaks auto-repeats, and
+`"cached"` and `"per_dictation"` remain reachable settings.
+
+**And it narrows it by less than it was written to, because the startup load is not
+actually ahead of the hook (measured 2026-09-21).** What shipped, here and in CLAUDE.md,
+claimed the ordering was load-bearing: the preload is started *before*
+`listener.install()` in line order, the main thread needs the GIL to reach that line, so
+the load delays the install by its own duration and nothing is hooked while the freeze
+runs. An ordinary `ptt start` disproves it from the log alone — `keyboard hook installed`
+at 12:49:38.086 against `gigaam-v3 loaded at startup in 1.59 s` at 12:49:39.677. The
+install won by 1.5 s.
+
+Headless timeline, a GIL probe thread against `run()`'s own line order:
+
+| | |
+|---|---|
+| `Thread.start()` on the loader | 0 ms |
+| **the main thread reaches `listener.install()`** | **13 ms** |
+| the lazy `import onnxruntime` / `yaml` / `sentencepiece` done | 220 ms |
+| `InferenceSession("encoder")` entered | 278 ms |
+| the GIL held for 155 ms, then for **603 ms** | 433—1056 ms |
+| decoder, joint, tokenizer — `load()` returns | 1068 ms |
+
+The reason is what the table at the top of this item already implies and nobody carried
+through: only the C++ session construction blocks. Everything before it is Python-level
+— and `load()` *begins* with a lazy `import onnxruntime` — which yields the GIL every
+`sys.getswitchinterval()` (5 ms here); the worst gap the probe saw across that whole phase
+was 35 ms. So the install is never delayed, and the freeze arrives ~0.27 s after it with
+the hook live: **one ~0.8 s exposure window per process start**, rather than none. Under
+the logon autostart that window falls inside logon and costs nothing; after a hand-typed
+`ptt start`, `ptt restart` or the tray's Restart line it is reachable, and an F1 pressed in
+it reaches the focused window exactly as described above. Reported by the owner as an
+observation on a fresh `ptt start` log, not as a leaked keystroke — nobody has yet held F1
+inside that window on purpose.
 
 **What an actual fix would be, in rough order of cost.**
 
@@ -3072,6 +3103,15 @@ not remove it. Any GigaAM load at key-down still leaks auto-repeats, and `"cache
    hook on the machine, not ours. This project does not write to the registry outside the
    Run key, and making the whole desktop's input path wait on us is not a trade worth
    making. Rejected, not pending.
+5. **`join()` the loader before `with listener`** (or load it on the main thread), which
+   is the only thing that would make the shipped reasoning above true. One line, no new
+   mechanism, and the argument for paying it is the one `"always"` already rests on: a
+   hook that is not installed yet cannot leak anything. The cost is the tray icon and the
+   hotkey arriving ~1.1 s later on every start — which is precisely the case `"always"`
+   exists to serve, a logon where the hook should be live as early as possible, and it has
+   not been measured there. Worth doing only if 1 and 2 are not going to happen: it moves
+   the window rather than removing the mechanism, which is how this item got its current
+   wording wrong in the first place.
 
 **What to check the next time this is looked at.** Whether a newer onnxruntime releases
 the GIL during session initialisation (nothing suggests it is planned); whether the

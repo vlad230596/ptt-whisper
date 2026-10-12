@@ -146,7 +146,10 @@ def autostart_command() -> str:
     trampoline described in `pythonw()` gets a real console window from the shell. The
     flag is the app hiding its own -- see `cli._hide_own_console`.
     """
-    return f'"{pythonw()}" -m pushtotalk run --hide-console'
+    return f'"{pythonw()}" {AUTOSTART_ARGS}'
+
+
+AUTOSTART_ARGS = "-m pushtotalk run --hide-console"
 
 
 # ------------------------------------------------------------------ discovery
@@ -183,8 +186,12 @@ def instance_build(hwnd: int | None = None) -> str:
     return "" if text == CLASS_NAME else text
 
 
+# No chord is offered here: the quit hotkey this used to name (Ctrl+Alt+Q, HOTKEY_QUIT)
+# was removed on 2026-08-20 when Settings/Review/Quit became tray-click only, so the
+# advice outlived the thing it advised -- and it is reachable exactly when somebody has
+# just moved to the elevated logon task and is looking for a way to stop the instance.
 _ELEVATED_ADVICE = ("it runs at a higher integrity level (started elevated); use an "
-                    "elevated prompt, or quit it with Ctrl+Alt+Q or its tray menu")
+                    "elevated prompt, or its tray menu -- Restart and Quit are there")
 
 
 def reachable(pid: int) -> tuple[bool, str]:
@@ -367,8 +374,9 @@ def status() -> str:
     state, detail = autostart_status()
     lines.append(f"autostart (Run key, ordinary): {state}"
                  + (f" -- {detail}" if detail else ""))
-    task_state, _ = autostart_task_status()
-    lines.append(f"autostart (logon task, elevated): {task_state}")
+    task_state, task_detail = autostart_task_status()
+    lines.append(f"autostart (logon task, elevated): {task_state}"
+                 + (f" -- {task_detail}" if task_detail else ""))
     lines.append(f"interpreter: {pythonw()}")
     return "\n".join(lines)
 
@@ -395,21 +403,142 @@ def _schtasks(*args: str) -> subprocess.CompletedProcess:
     )
 
 
+# ----------------------------------------------- why the task is created from XML
+# `schtasks /create /sc onlogon` gives a task Task Scheduler's defaults, and three of them
+# are wrong for a program meant to run for the whole session:
+#
+# * **ExecutionTimeLimit PT72H.** The scheduler terminates the process 72 hours after it
+#   started it -- no log line (TerminateProcess), no crash report, and the review window
+#   left behind as an orphan. That is exactly how the instance vanished on 2026-09-26,
+#   72 h after `schtasks /run` on 2026-09-23 15:27, with the last result 0x41306
+#   ("terminated"). After an ordinary reboot the limit is rarely reached, which is why it
+#   only showed up on a machine left signed in for days.
+# * **DisallowStartIfOnBatteries / StopIfGoingOnBatteries.** On a laptop, unplugging
+#   would stop dictation and logging on unplugged would not start it at all.
+#
+# `/create` has no switches for any of these, so the task is registered from a document.
+# The element is absent from the defaults' own XML, so "absent" has to be read as 72 h.
+_TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+_NO_TIME_LIMIT = "PT0S"
+
+
+def _xml_escape(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def task_xml(command: str, arguments: str, *, elevated: bool, user: str) -> str:
+    """The logon task, as the document `schtasks /create /xml` registers. Pure."""
+    run_level = "HighestAvailable" if elevated else "LeastPrivilege"
+    user = _xml_escape(user)
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="{_TASK_NS}">
+  <RegistrationInfo>
+    <Description>PushToTalk dictation, started at logon.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>{run_level}</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>{_NO_TIME_LIMIT}</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{_xml_escape(command)}</Command>
+      <Arguments>{_xml_escape(arguments)}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def task_problems(xml: str, command: str, arguments: str) -> list[str]:
+    """What is wrong with a registered task's XML, in words; empty when nothing is. Pure.
+
+    A task created by an older build (or by hand) still starts the app, so it reads as
+    "stale" rather than "disabled" -- the same distinction the Run key already draws.
+    """
+    import re
+    import xml.etree.ElementTree as ET
+
+    # schtasks prints the document already decoded but keeps its `encoding="UTF-16"`
+    # declaration, which would then describe bytes that are not there.
+    body = re.sub(r"^\s*<\?xml[^>]*\?>", "", xml)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        return [f"the task's definition could not be read ({exc})"]
+    ns = {"t": _TASK_NS}
+
+    def text(path: str) -> str | None:
+        node = root.find(path, ns)
+        return None if node is None or node.text is None else node.text.strip()
+
+    problems = []
+    limit = text("t:Settings/t:ExecutionTimeLimit")
+    if limit != _NO_TIME_LIMIT:
+        problems.append("Task Scheduler will stop it after "
+                        + ("72 hours (the default)" if limit is None else limit))
+    for key in ("StopIfGoingOnBatteries", "DisallowStartIfOnBatteries"):
+        # Both default to true when absent.
+        if (text(f"t:Settings/t:{key}") or "true").lower() != "false":
+            problems.append(f"{key} is on")
+    exe = (text("t:Actions/t:Exec/t:Command") or "").strip('"')
+    args = text("t:Actions/t:Exec/t:Arguments") or ""
+    if exe.lower() != command.strip('"').lower() or args.strip() != arguments.strip():
+        problems.append(f"it runs {exe!r} {args!r}")
+    return problems
+
+
 def autostart_task_status() -> tuple[str, str]:
-    result = _schtasks("/query", "/tn", TASK_NAME)
+    """Returns (state, detail) where state is enabled / disabled / stale."""
+    result = _schtasks("/query", "/tn", TASK_NAME, "/xml")
     if result.returncode != 0:
         return "disabled", ""
+    problems = task_problems(result.stdout, str(pythonw()), AUTOSTART_ARGS)
+    if problems:
+        return "stale", ("; ".join(problems)
+                         + " -- `ptt autostart on --elevated` recreates it")
     return "enabled", ""
+
+
+def _current_user() -> str:
+    domain, name = os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")
+    return f"{domain}\\{name}" if domain else name
 
 
 def autostart_task_enable(*, elevated: bool = True) -> tuple[bool, str]:
     """Create the logon task. `elevated=False` exists so the mechanism is testable
     without admin rights -- the only difference is the privilege level."""
+    import tempfile
+
     command = autostart_command()
-    args = ["/create", "/tn", TASK_NAME, "/tr", command, "/sc", "onlogon", "/f"]
-    if elevated:
-        args += ["/rl", "highest"]
-    result = _schtasks(*args)
+    document = task_xml(str(pythonw()), AUTOSTART_ARGS, elevated=elevated,
+                        user=_current_user())
+    fd, path = tempfile.mkstemp(suffix=".xml", prefix="ptt-task-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-16") as f:
+            f.write(document)
+        result = _schtasks("/create", "/tn", TASK_NAME, "/xml", path, "/f")
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
         message = detail[-1] if detail else f"schtasks exited {result.returncode}"
