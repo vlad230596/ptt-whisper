@@ -797,6 +797,16 @@ RAISE_PRIORITY = True
 RESTORE_FOCUS = True
 FOCUS_SETTLE = 150  # ms for the target window to actually take focus
 PASTE_DELAY = 120  # ms to let the target window consume Ctrl+V
+# A Remote Desktop window has a clipboard of its own on the far side, and Windows brings
+# it up to date some time after ours is written. A Ctrl+V that gets there first pastes
+# what was on it before: the previous dictation, or nothing. So those windows, told apart
+# by window class, get this long between the write and the keystroke.
+#
+# 300 ms is a starting guess, not a measurement: the far side cannot be seen from here.
+# Raise it if a dictation still goes missing in a remote session; 0 turns it off. This is
+# the default: settings.json's `remote_clipboard_delay` (Settings -> "Pasting") overrides it.
+REMOTE_CLIPBOARD_DELAY = 300
+REMOTE_WINDOW_CLASSES = ("TscShellContainerClass",)  # mstsc.exe
 
 # There is deliberately no CLIP_RESTORE setting any more. Putting the old clipboard back
 # on a timer raced with the target's own clipboard read and, under load, pasted the

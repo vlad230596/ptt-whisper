@@ -792,3 +792,29 @@ def test_clear_hotkeys_with_no_keys_clears_both(settings_file) -> None:
 def test_clear_hotkeys_rejects_an_unknown_key(settings_file) -> None:
     with pytest.raises(ValueError):
         settings.clear_hotkeys("hotkey_bogus")
+
+
+# ------------------------------------------------------------------ remote_clipboard_delay
+def test_remote_clipboard_delay_defaults_to_config(settings_file) -> None:
+    assert settings.effective_remote_clipboard_delay() == (cfg.REMOTE_CLIPBOARD_DELAY,
+                                                           settings.CONFIG_SOURCE)
+
+
+@pytest.mark.parametrize("value", [0, 600, settings.MAX_REMOTE_CLIPBOARD_DELAY])
+def test_remote_clipboard_delay_override_wins(settings_file, value) -> None:
+    assert settings.set_paste_override(remote_clipboard_delay=value)
+    assert settings.effective_remote_clipboard_delay() == (value, settings.SETTINGS_SOURCE)
+
+
+@pytest.mark.parametrize("value", [-1, 2.5, True, "300", 3_600_000])
+def test_a_bad_remote_clipboard_delay_is_refused_and_ignored(settings_file, value) -> None:
+    with pytest.raises(ValueError):
+        settings.set_paste_override(remote_clipboard_delay=value)
+    settings_file.write_text(json.dumps({"remote_clipboard_delay": value}), encoding="utf-8")
+    assert settings.effective_remote_clipboard_delay() == (cfg.REMOTE_CLIPBOARD_DELAY,
+                                                           settings.CONFIG_SOURCE)
+
+
+def test_set_paste_override_rejects_an_unknown_key(settings_file) -> None:
+    with pytest.raises(ValueError):
+        settings.set_paste_override(hotwords="x")

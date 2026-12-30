@@ -81,7 +81,7 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1849 unit + integration tests, pytest
+├─ tests\             1867 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -713,11 +713,11 @@ not a frozen application: the CUDA libraries are 1,985 MB of the 2,239 MB venv a
 is another 2,880 MB, against GitHub's 2 GB per-asset limit — item 7 in `BACKLOG.md` has the
 measurements and what a real bundle would take.
 
-### `settings.json` is the only file outside `config.py` the app writes to — twenty-five keys now
+### `settings.json` is the only file outside `config.py` the app writes to — twenty-six keys now
 Picking a microphone from a list and then having to edit Python to make it stick is not a
 setting flow, and a program that rewrites its own source is worse than one with two
 settings files. So the chooser writes `settings.json`. It started as one key (`mic`,
-overriding `MIC`) and now holds twenty-five: `mic`, **four engine keys** (`asr_engines`,
+overriding `MIC`) and now holds twenty-six: `mic`, **four engine keys** (`asr_engines`,
 `paste_engine`, `gigaam_model_dir`, `gigaam_threads` — which recognisers a dictation is
 fed to, which one's text is pasted, and where the second one's weights live;
 `_ENGINE_KEYS`, added 2026-09-13, see "Two recognisers at once" below), eight ASR keys (`compute_type`,
@@ -734,7 +734,8 @@ hotkey keys (`hotkey_rec`,
 `hotkey_review` — view/edit/restart, see the "Hotkeys tab" decision below), three for
 the experimental cleanup layer (`llm_model`, `llm_models_dir`, `llamacpp_dir` — see the
 Cleanup tab decision below; these were part of the count before but were never enumerated
-here), and **two for the update check** (`update_check`, `update_check_hours` — whether to
+here), one for pasting (`remote_clipboard_delay`, `_PASTE_KEYS`, added 2026-12-30 — see
+"A Remote Desktop window gets 300 ms before Ctrl+V" below), and **two for the update check** (`update_check`, `update_check_hours` — whether to
 check for a newer version at all and how often, `_UPDATE_KEYS`, added 2026-09-07;
 `update_check` is the only boolean in the file, hence `_effective_bool`, see *"A new
 version" means commits on `origin/main`* below). **Down from
@@ -830,7 +831,7 @@ the tray menu from that snapshot — there is no live teardown/reinstall of
 "Hotkeys" tab's save hint is unconditional for this reason (see below) rather than mixed
 restart/live the way the ASR tab's is.
 
-The chooser window itself is a `dpg.tab_bar()` with four tabs — "Microphone" (the
+The chooser window itself is a `dpg.tab_bar()` with five tabs — "Microphone" (the
 device table, level meter, and its buttons/footer, unchanged), "Model" (the ASR section,
 the capture field, and since 2026-09-07 a "Model lifetime" block -- one policy combo
 and one idle-minutes input *per engine* since 2026-09-14: a `model_policy` combo
@@ -839,7 +840,8 @@ and a `model_idle_min` input, hidden for the two policies that never wait —
 `batch_above_sec`; saved by the same one Save button through a *third* settings.py call,
 `set_model_override`, with `_combine_save_hints` now variadic to join the three hint
 parts), and "Hotkeys" (view/edit/restart-only
-for the two chords that still exist, see below). Viewport title is "PushToTalk -
+for the two chords that still exist, see below), plus "Engines" (2026-09-13) and "Pasting"
+(2026-12-30). Viewport title is "PushToTalk -
 settings". Pure layout: no new mechanism, same `_build()`, same callbacks, same tags. The
 `batch_mode` combo hides only `batch_above_sec` when set to `"sequential"` (it plays no
 part there); `batch_size` is a sibling widget outside that sub-group, so it always stays
@@ -4149,8 +4151,8 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest -m "not integration"   # the default: 1809 tests, ~21 s, nothing on screen
-uv run pytest                        # 1849 tests, ~50 s -- ASK FIRST, see below
+uv run pytest -m "not integration"   # the default: 1827 tests, ~21 s, nothing on screen
+uv run pytest                        # 1867 tests, ~50 s -- ASK FIRST, see below
 uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```
@@ -4316,6 +4318,24 @@ on live speech.
   that reasoning alone, and how to tell whether it is worth the measurement. Restarting
   after a resume avoids it entirely in the meantime.
 - **The review window's process survives a crash of PushToTalk.** It is ended by
+### A Remote Desktop window gets 300 ms before Ctrl+V (2026-12-30)
+
+The log line added just above paid off the same day: all 25 pastes after the restart went
+into one window, `TscShellContainerClass`, i.e. `mstsc.exe`. Its clipboard lives on the
+remote machine and is synchronised after ours is written, while `deliver` sent Ctrl+V
+within milliseconds. A keystroke that wins that race pastes the old remote clipboard, which
+is the *previous dictation*. This explains the report better than the leaked Esc above.
+
+So `paste.deliver` waits `REMOTE_CLIPBOARD_DELAY` between the write and Ctrl+V when the
+target's class is in `REMOTE_WINDOW_CLASSES`, again after a rewrite, and takes focus back if
+it moved during the wait. Other windows are not slowed.
+
+**The race is inferred and 300 ms is a guess.** Neither was measured: the remote clipboard
+cannot be seen from here. If a dictation still goes missing there, raise the number first:
+it is `remote_clipboard_delay` in settings.json and the chooser's "Pasting" tab, read before
+every such paste, so no restart. It is capped at 5 s because the wait holds the worker.
+F2's select-back reads the clipboard in the other direction and is not covered.
+
   `App._stop_review_process` on a clean quit; if the app is killed instead, the hidden
   window stays behind with nothing left to raise it (its own F2 lives in the app that
   died). It answers `ptt review` from a console, which raises it, and Task Manager ends

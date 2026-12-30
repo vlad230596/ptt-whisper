@@ -43,6 +43,7 @@ from contextlib import contextmanager
 from enum import Enum
 
 from . import config as cfg
+from . import settings
 from . import winapi as W
 from .hotkeys import INJECT_SIGNATURE
 
@@ -414,13 +415,16 @@ def _describe(hwnd: int) -> str:
     return f"0x{hwnd:X} {W.window_class(hwnd)} {W.window_title(hwnd)!r}" if hwnd else "none"
 
 
-def _ensure_clipboard(text: str) -> bool:
+def _ensure_clipboard(text: str, settle: float = 0.0) -> bool:
     """Whether the clipboard holds `text` right now, writing it once more if it does not.
 
     Clipboard managers and remote-desktop tools write to it too, and activating the target
     leaves them time to: pasting then would insert something else entirely.
+
+    `settle` is how many seconds each write is given to reach a remote machine.
     """
     for attempt in range(2):
+        time.sleep(settle)
         if read_clipboard_text() == text:
             return True
         log.warning("another program replaced the clipboard before the paste%s",
@@ -454,16 +458,25 @@ def deliver(text: str, target: int) -> Outcome:
             return Outcome.NO_FOCUS
         time.sleep(cfg.FOCUS_SETTLE / 1000)
 
+    remote = W.window_class(target or current) in cfg.REMOTE_WINDOW_CLASSES
+    settle = settings.effective_remote_clipboard_delay()[0] / 1000 if remote else 0.0
     try:
-        if not _ensure_clipboard(text):
+        if not _ensure_clipboard(text, settle):
             return Outcome.CLIPBOARD_BUSY
     except ClipboardBusy:
         return Outcome.CLIPBOARD_BUSY
 
+    # The wait is long enough for the user to have switched windows during it.
+    if settle and target and W.GetForegroundWindow() != target:
+        if not activate(target):
+            return Outcome.NO_FOCUS
+        time.sleep(cfg.FOCUS_SETTLE / 1000)
+
     # Ctrl+V reports nothing back, so where it went is the only evidence a paste that did
     # not appear leaves behind.
-    log.info("pasting %d chars into %s%s", len(text), _describe(W.GetForegroundWindow()),
-             "" if target == current else f" (focus was on {_describe(current)})")
+    log.info("pasting %d chars into %s%s%s", len(text), _describe(W.GetForegroundWindow()),
+             "" if target == current else f" (focus was on {_describe(current)})",
+             f" after {settle * 1000:.0f} ms for its remote clipboard" if settle else "")
     send_ctrl_v()
     time.sleep(cfg.PASTE_DELAY / 1000)
 

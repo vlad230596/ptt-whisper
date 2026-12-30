@@ -779,9 +779,9 @@ def test_the_idle_row_starts_hidden_for_the_other_policies(
     assert dpg.item_config[micui._ASR_MODEL_IDLE_ROW] == {"show": False}
 
 
-def test_build_creates_exactly_four_tabs_in_order(chooser, monkeypatch) -> None:
+def test_build_creates_exactly_five_tabs_in_order(chooser, monkeypatch) -> None:
     dpg = _run_build(chooser, monkeypatch)
-    assert dpg.tabs == ["Microphone", "Engines", "Model", "Hotkeys"]
+    assert dpg.tabs == ["Microphone", "Engines", "Model", "Hotkeys", "Pasting"]
 
 
 def test_engine_widgets_live_under_the_engines_tab(chooser, monkeypatch) -> None:
@@ -1295,3 +1295,18 @@ def test_saving_reads_the_mark_off_the_cards(chooser, settings_file) -> None:
     assert "applies to the next dictation" in hint
     assert settings.effective_engines()[0] == [engines.WHISPER, engines.GIGAAM]
     assert settings.effective_paste_engine()[0] == engines.GIGAAM
+
+
+# ------------------------------------------------------------------ pasting
+def test_saving_the_remote_delay_applies_to_the_next_dictation(chooser) -> None:
+    chooser._dpg = _FakeDpg({micui._PASTE_REMOTE: 600})
+    chooser._on_paste_save_clicked()
+    assert chooser._dpg.values[micui._PASTE_HINT] == "Saved -- applies to the next dictation."
+    assert settings.SETTINGS_SOURCE in chooser._dpg.values[micui._PASTE_SOURCES]
+    assert settings.effective_remote_clipboard_delay() == (600, settings.SETTINGS_SOURCE)
+    assert chooser._apply_paste_values(600) == "Nothing changed."
+
+
+def test_a_remote_delay_out_of_range_is_not_saved(chooser) -> None:
+    assert chooser._apply_paste_values(-1).startswith("Could not save")
+    assert settings.effective_remote_clipboard_delay()[1] == settings.CONFIG_SOURCE

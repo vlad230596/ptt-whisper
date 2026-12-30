@@ -8,7 +8,7 @@ setting flow, and a program that rewrites its own source is worse than a program
 two settings files. So `settings.json` holds the handful of values the app changes about
 itself, and overrides the matching name in config.py.
 
-Twenty-five keys live here now, not one: `mic`, four engine keys (`asr_engines`,
+Twenty-six keys live here now, not one: `mic`, four engine keys (`asr_engines`,
 `paste_engine`, `gigaam_model_dir`, `gigaam_threads` -- `_ENGINE_KEYS`, added 2026-09-13:
 which recognisers a dictation is fed to, which one's text is pasted, and where the second
 one's weights live; see engines.py and GIGAAM.md), eight ASR settings that are genuinely
@@ -19,7 +19,8 @@ one small group of its own, `raw_capture_keep`, four model-lifetime keys -- one 
 engine, `model_policy`/`model_idle_min` for Whisper and `gigaam_policy`/`gigaam_idle_min`
 for GigaAM -- two hotkey overrides, `hotkey_rec`/`hotkey_review`,
 three for the experimental cleanup layer, `llm_model`/`llm_models_dir`/
-`llamacpp_dir`, and two for the update check, `update_check`/`update_check_hours`
+`llamacpp_dir`, one for pasting into Remote Desktop, `remote_clipboard_delay`
+(`_PASTE_KEYS`, read fresh before each such paste), and two for the update check, `update_check`/`update_check_hours`
 (`_UPDATE_KEYS`, added 2026-09-07 -- the switch on the one outbound network request this
 program makes, see updater.py). `float16` is mandatory on this machine's RTX
 5080 (sm_120 has no int8
@@ -162,6 +163,12 @@ _LEGACY_HOTKEY_KEYS = {"hotkey_review": "hotkey_mark"}
 # key today; a group of one is still a group, not a special case, so a second capture-only
 # setting has somewhere to go without inventing a fourth mechanism.
 _CAPTURE_KEYS = ("raw_capture_keep",)
+
+# How the finished text is delivered, which is neither decoding nor capture. The right
+# wait depends on the network and the machine at the far end, hence not config.py alone.
+_PASTE_KEYS = ("remote_clipboard_delay",)
+# The wait holds the worker thread, so a slip of the finger must not hang dictation.
+MAX_REMOTE_CLIPBOARD_DELAY = 5000
 
 # A fifth group, same reasoning once more: none of these reaches `Engine.transcribe()`
 # or the keyboard hook. They say *when* a model is in memory at all -- each `*_policy` is
@@ -586,6 +593,35 @@ def clear_capture_override(*keys: str, override: str | Path | None = None) -> bo
     if unknown:
         raise ValueError(f"not a settings.json capture key: {', '.join(sorted(unknown))}")
     return _clear_keys(keys or _CAPTURE_KEYS, override)
+
+
+# ------------------------------------------------------------------ pasting
+def effective_remote_clipboard_delay(
+    override: str | Path | None = None,
+) -> tuple[int, str]:
+    """Milliseconds between the clipboard write and Ctrl+V in a Remote Desktop window."""
+    value, source = _effective_nonnegative_int(
+        "remote_clipboard_delay", "REMOTE_CLIPBOARD_DELAY", override=override)
+    if source == SETTINGS_SOURCE and value > MAX_REMOTE_CLIPBOARD_DELAY:
+        log.warning("ignoring remote_clipboard_delay=%r in %s: over %d ms",
+                    value, path(override), MAX_REMOTE_CLIPBOARD_DELAY)
+        return cfg.REMOTE_CLIPBOARD_DELAY, CONFIG_SOURCE
+    return value, source
+
+
+def set_paste_override(override: str | Path | None = None, **kwargs: Any) -> bool:
+    """Validate and save `remote_clipboard_delay` -- `set_capture_override`'s shape."""
+    unknown = set(kwargs) - set(_PASTE_KEYS)
+    if unknown:
+        raise ValueError(f"not a settings.json paste key: {', '.join(sorted(unknown))}")
+    if not kwargs:
+        return True
+    delay = kwargs["remote_clipboard_delay"]
+    if isinstance(delay, bool) or not isinstance(delay, int) \
+            or not 0 <= delay <= MAX_REMOTE_CLIPBOARD_DELAY:
+        raise ValueError("remote_clipboard_delay must be a whole number of milliseconds "
+                         f"from 0 to {MAX_REMOTE_CLIPBOARD_DELAY}")
+    return save({"remote_clipboard_delay": delay}, override)
 
 
 # ------------------------------------------------------------------ model lifetime

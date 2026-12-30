@@ -183,7 +183,7 @@ microphone](#choosing-the-microphone).
 - **A settings window** (the tray menu's "Settings"), with a "Microphone" tab — one entry
   per physical jack rather than one per host API, saying which devices are silent,
   clipping, or refuse to open at all, and taking effect without a restart — plus
-  "Engines", "Model" and "Hotkeys" tabs (see below).
+  "Engines", "Model", "Hotkeys" and "Pasting" tabs (see below).
 - **It tells you when there is a new version, and updates itself when you click** --
   and that is the only thing here that talks to the internet. At startup and then every
   four hours it does a quiet `git fetch` and counts how far behind `origin/main` this
@@ -234,7 +234,7 @@ microphone](#choosing-the-microphone).
   its row and keep it in one click; the record remembers which answer you kept, and how
   many words you changed afterwards. `ptt fix` is the console equivalent for the ten
   seconds right after a bad paste.
-- **1849 tests**, including ones that build a real window and inject real keystrokes and
+- **1867 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
@@ -388,7 +388,7 @@ always works, since it comes from your own input.
 
 Settings and Quit have no hotkey at all — they are tray-menu clicks only, which was always
 true regardless of whether a chord happened to also be bound. The tray menu still says
-**Settings** (it opens "Microphone"/"Engines"/"Model"/"Hotkeys" tabs) and **Review
+**Settings** (it opens "Microphone"/"Engines"/"Model"/"Hotkeys"/"Pasting" tabs) and **Review
 dataset**, which
 shows the same window F2 does. Above those sits the greyed build line and, under it, the
 **Update** line -- greyed and reading "No new version" until there is one, and clickable
@@ -430,7 +430,7 @@ was chosen; read them before changing a number.
 > hotwords box is a per-decode experiment now and deliberately does not save; see
 > [Reviewing and correcting the archive](#reviewing-and-correcting-the-archive)), and the
 > two remaining hotkeys
-> themselves under the chooser's "Hotkeys" tab — twenty-five keys so far (Settings/Review/
+> themselves under the chooser's "Hotkeys" tab — twenty-six keys so far (Settings/Review/
 > Quit no longer have a chord to override at all). That last one is
 > view-and-edit only: saving writes `settings.json` but only takes effect after a restart,
 > because the keyboard hook is built once at startup and there is no live
@@ -524,7 +524,7 @@ from, under the engine it belongs to. None of them can say whether a *running* i
 holding a model at that moment: they are separate processes, and the running one publishes
 only its build.
 
-The last tab, **"Hotkeys"**, shows the two bindings that have a chord — dictate, and show
+The **"Hotkeys"** tab shows the two bindings that have a chord — dictate, and show
 or hide the review window (F2, see [Reviewing and correcting the
 archive](#reviewing-and-correcting-the-archive)) — pre-filled from whichever of
 `settings.json` or `config.py` is in force, editable, and validated the same way a chord
@@ -537,6 +537,12 @@ clicks only. Unlike the ASR fields,
 there is no live half here: every save is restart-only, because the keyboard hook is
 built once when PushToTalk starts and there is no live teardown/reinstall of it — the
 window says so on every successful save.
+
+The last tab, **"Pasting"**, holds one number: how long to wait before Ctrl+V when the
+target is a Remote Desktop window (`remote_clipboard_delay`, 300 ms by default). The remote
+machine has a clipboard of its own that Windows updates a moment after ours. Raise the wait
+if a dictation does not appear there, or the previous one appears instead. It applies to
+the next dictation, and other windows are never slowed.
 
 ## Reviewing and correcting the archive
 
@@ -808,8 +814,8 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 1849 tests
-uv run pytest -m "not integration"   # 1809 of them, skipping the ones that take focus
+uv run pytest                        # 1867 tests
+uv run pytest -m "not integration"   # 1827 of them, skipping the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
 

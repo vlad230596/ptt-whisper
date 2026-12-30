@@ -91,6 +91,10 @@ _ENG_INSTALL_STATUS = "engine_install_status"
 _ENG_SOURCES = "engine_sources"
 _ENG_HINT = "engine_hint"
 
+_PASTE_REMOTE = "paste_remote_clipboard_delay"
+_PASTE_SOURCES = "paste_sources"
+_PASTE_HINT = "paste_hint"
+
 _HK_REC = "hotkey_rec_input"
 _HK_REVIEW = "hotkey_review_input"
 _HK_SOURCES = "hotkey_sources"
@@ -586,7 +590,7 @@ class _Chooser:
         dpg.setup_dearpygui()
         self._load_font()
         self._make_themes()
-        # Three tabs: "Microphone" is everything the chooser has always had, "Model" is
+        # "Pasting" is the Remote Desktop wait. "Microphone" is everything the chooser has always had, "Model" is
         # the ASR section, "Hotkeys" is view/edit/restart-only for the two global hotkeys
         # that still have a chord (dictate, rate-last -- Settings/Review/Quit are
         # tray-click only, see app.py/config.py). A pure layout change -- nothing here
@@ -630,6 +634,8 @@ class _Chooser:
                 self._build_asr_section()
             with dpg.tab(label="Hotkeys"):
                 self._build_hotkeys_section()
+            with dpg.tab(label="Pasting"):
+                self._build_paste_section()
 
         with dpg.handler_registry():
             dpg.add_key_press_handler(dpg.mvKey_Escape, callback=self._on_close_clicked)
@@ -1529,6 +1535,51 @@ class _Chooser:
 
     def _on_rescan_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         self._populate()
+    # ------------------------------------------------------------------ pasting
+    def _build_paste_section(self) -> None:
+        dpg = self._dpg
+        delay, source = settings.effective_remote_clipboard_delay()
+        dpg.add_spacer(height=10)
+        dpg.add_text("Pasting into Remote Desktop")
+        dpg.add_text(
+            "The remote machine has its own clipboard, and Windows updates it a moment "
+            "after ours. This is how long to wait before pressing Ctrl+V there. Raise it "
+            "if a dictation does not appear, or the previous one appears instead; 0 turns "
+            "the wait off. Other windows are not affected. Applies to the next dictation.",
+            color=(150, 150, 150), wrap=int(780 * self._scale),
+        )
+        with dpg.group(horizontal=True):
+            dpg.add_text("Wait before pasting, ms", indent=int(4 * self._scale))
+            dpg.add_input_int(
+                tag=_PASTE_REMOTE, default_value=delay, step=100,
+                width=int(140 * self._scale), min_value=0, min_clamped=True,
+                max_value=settings.MAX_REMOTE_CLIPBOARD_DELAY, max_clamped=True,
+            )
+        dpg.add_text(f"source: {source}", tag=_PASTE_SOURCES, color=(150, 150, 150))
+        dpg.add_button(label="Save", callback=self._on_paste_save_clicked)
+        dpg.add_text("", tag=_PASTE_HINT, color=(150, 150, 150),
+                     wrap=int(780 * self._scale))
+
+    def _apply_paste_values(self, remote_clipboard_delay: int) -> str:
+        """Save the field if it changed and return the hint -- no dpg calls, like its
+        neighbours. Compared against the file itself, so there is no snapshot to keep."""
+        if remote_clipboard_delay == settings.effective_remote_clipboard_delay()[0]:
+            return "Nothing changed."
+        try:
+            saved = settings.set_paste_override(
+                remote_clipboard_delay=remote_clipboard_delay)
+        except ValueError as exc:
+            return f"Could not save: {exc}"
+        if not saved:
+            return f"Could not save: could not write {settings.path()}"
+        return "Saved -- applies to the next dictation."
+
+    def _on_paste_save_clicked(self, sender=None, app_data=None, user_data=None) -> None:
+        dpg = self._dpg
+        dpg.set_value(_PASTE_HINT, self._apply_paste_values(dpg.get_value(_PASTE_REMOTE)))
+        dpg.set_value(_PASTE_SOURCES,
+                      f"source: {settings.effective_remote_clipboard_delay()[1]}")
+
 
     def _on_close_clicked(self, sender=None, app_data=None, user_data=None) -> None:
         request_close()
