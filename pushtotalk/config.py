@@ -773,6 +773,21 @@ NOTHING_HEARD_MS = 9000
 # glance that notices it.
 TRANSCRIBE_FAILED_MS = 15000
 
+# ------------------------------- PRIORITY -----------------------------------
+# Run above ordinary CPU load, with the keyboard hook's thread above the rest of the app.
+#
+# The hook callback is Python and needs the GIL. On a saturated machine a thread of ours
+# can be descheduled while holding it, and the callback then misses Windows' 300 ms
+# LowLevelHooksTimeout: the key goes to the focused window instead. Measured 2026-12-30 on
+# 24 logical CPUs with 48 busy processes, both engines decoding, pinging a Python window
+# procedure on the pumping thread:
+#
+#   normal priority   worst 2061 ms, 6 pings over 300 ms
+#   raised            worst  247 ms, none over 300 ms
+#
+# It also halved the decode itself under that load.
+RAISE_PRIORITY = True
+
 # ------------------------------- PASTING ------------------------------------
 # The text belongs to the window that was focused when dictation started, not to
 # whatever is focused a couple of seconds later. The target window is remembered on

@@ -103,10 +103,24 @@ class _Keys:
         self._module = module
         monkeypatch.setattr(module, "_current_modifiers", lambda: dict(NO_MODS))
         monkeypatch.setattr(module.W, "CallNextHookEx", lambda *_args: PASSED)
+        # Never the real thing: that would take Esc and F1 away from the whole desktop.
+        self.net: dict[int, int] = {}
+        monkeypatch.setattr(module.W, "RegisterHotKey",
+                            lambda _h, i, _m, vk: self.net.update({i: vk}) or True)
+        monkeypatch.setattr(module.W, "UnregisterHotKey",
+                            lambda _h, i: self.net.pop(i, None) is not None)
+        self.hooks = 0
+        monkeypatch.setattr(module.W, "SetWindowsHookExW", self._install)
+        monkeypatch.setattr(module.W, "UnhookWindowsHookEx", lambda _h: True)
+        monkeypatch.setattr(module.W, "GetForegroundWindow", lambda: 4242)
         self.reported: list[str] = []
         self.listener = HookListener(ptt_key="F1", commands={"F2": "review"},
                                      sink=self.reported.append,
                                      latch_key="Space", stop_key="Esc")
+
+    def _install(self, *_args) -> int:
+        self.hooks += 1
+        return self.hooks
 
     def press(self, vk: int, down: bool) -> bool:
         """One key event. True if it was swallowed."""
@@ -206,3 +220,78 @@ def test_a_disabled_latch_leaves_space_alone(monkeypatch) -> None:
     assert keys.tap(VK_SPACE) == (False, False)
     keys.press(VK_F1, False)
     assert keys.reported == [HookListener.PTT_DOWN, HookListener.PTT_UP]
+
+
+# ------------------------------------------------------------------ the safety net
+# RegisterHotKey underneath the hook: a key the hook was too late to swallow is stopped by
+# Windows instead of opening Help (F1) or taking focus out of a chat box (Esc).
+def test_the_dictation_key_is_caught_for_as_long_as_the_hook_is_installed(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    with keys.listener:
+        assert list(keys.net.values()) == [VK_F1]
+    assert keys.net == {}
+
+
+def test_escape_is_only_caught_while_latched(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    assert VK_ESC not in keys.net.values(), "Esc belongs to everybody else"
+    keys.tap(VK_SPACE)
+    assert VK_ESC in keys.net.values()
+    keys.press(VK_F1, False)
+    keys.tap(VK_ESC)
+    assert VK_ESC not in keys.net.values()
+
+
+def test_a_latch_dropped_by_the_app_releases_escape_before_it_is_needed(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.press(VK_F1, False)
+    keys.listener.unlatch()  # from the worker thread, which cannot unregister
+    assert not keys.press(VK_ESC, True), "the hook passes it on ..."
+    assert VK_ESC not in keys.net.values(), "... and by then nothing is waiting for it"
+
+
+def test_a_late_hook_does_not_report_the_press_twice(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.listener.install()
+    keys.press(VK_F1, True)
+    keys.press(VK_F1, False)
+    keys.listener.on_hotkey(1)  # dispatched after the late callbacks have run
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.PTT_UP]
+    assert keys.hooks == 1
+
+
+def test_a_hook_windows_dropped_is_put_back_and_the_press_still_counts(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.listener.install()
+    keys.listener.on_hotkey(1)  # the callback never saw this key
+    assert keys.hooks == 2
+    keys.press(VK_F1, False)
+    assert keys.reported == [HookListener.PTT_DOWN, HookListener.PTT_UP]
+
+
+def test_a_dropped_hook_does_not_leave_a_latched_recording_running(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    keys.tap(VK_SPACE)
+    keys.press(VK_F1, False)
+    keys.listener.on_hotkey(2)
+    assert keys.reported[-1] == HookListener.LATCH_STOP
+    assert VK_ESC not in keys.net.values()
+
+
+def test_a_key_somebody_else_registered_only_costs_the_net(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    monkeypatch.setattr(keys._module.W, "RegisterHotKey", lambda *_args: False)
+    keys.listener.install()
+    assert keys.press(VK_F1, True)
+
+
+def test_the_target_is_the_window_focused_at_key_down(monkeypatch) -> None:
+    keys = _Keys(monkeypatch)
+    keys.press(VK_F1, True)
+    monkeypatch.setattr(keys._module.W, "GetForegroundWindow", lambda: 7)
+    keys.press(VK_F1, True)  # an auto-repeat must not move it
+    assert keys.listener.ptt_target == 4242

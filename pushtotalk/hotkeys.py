@@ -9,12 +9,20 @@ removes a low-level hook whose callback exceeds LowLevelHooksTimeout (300 ms by
 default) -- the hotkey then just stops working, with no error anywhere. So the callback
 only classifies the key and hands the verdict to a queue; every actual handler runs on
 another thread.
+
+**RegisterHotKey is still here, underneath, as a safety net.** A callback that misses the
+timeout makes Windows pass the key on, and "fast" is not entirely in this file's hands: the
+callback is Python and waits for the GIL. Registered hotkeys are matched by the system
+*after* the low-level hooks and need nothing from this process, so a key the hook was too
+late to swallow stops there instead of opening Help. A key the hook did swallow never gets
+that far, so in normal operation the net is never touched.
 """
 
 from __future__ import annotations
 
 import ctypes
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -55,6 +63,14 @@ class Chord:
     alt: bool = False
     shift: bool = False
     win: bool = False
+
+
+# RegisterHotKey ids, unique within the hook's thread.
+_NET_PTT = 1
+_NET_STOP = 2
+# A hotkey message whose key the hook has seen this recently is only a *late* hook, whose
+# callback has run or is about to be counted. Older than that and the hook is gone.
+_HOOK_ALIVE_SEC = 2.0
 
 
 def parse_chord(spec: str) -> Chord:
@@ -141,6 +157,13 @@ class HookListener:
         # The release of a dictation-key press that only stopped a latched recording: it
         # must reach neither the app (there is nothing left to finish) nor the focused one.
         self._eat_ptt_up = False
+        # The window that had focus when the dictation key went down. Read here and not on
+        # the worker thread, which under load gets to it late -- after focus has moved.
+        self.ptt_target = 0
+        # RegisterHotKey ids currently held, and when the hook last saw each key.
+        self._net: set[int] = set()
+        self._seen: dict[int, float] = {}
+        self._late = 0
 
     @property
     def latched(self) -> bool:
@@ -157,8 +180,11 @@ class HookListener:
             W.raise_last_error("SetWindowsHookEx(WH_KEYBOARD_LL)")
         log.info("keyboard hook installed (ptt vk=0x%02X, %d commands)",
                  self._ptt_vk, len(self._commands))
+        self._catch(_NET_PTT, self._ptt_vk)
 
     def uninstall(self) -> None:
+        for net_id in tuple(self._net):
+            self._release(net_id)
         if self._hook:
             W.UnhookWindowsHookEx(self._hook)
             self._hook = None
@@ -169,6 +195,62 @@ class HookListener:
 
     def __exit__(self, *exc: object) -> None:
         self.uninstall()
+
+    # ------------------------------------------------------------------ safety net
+    def _catch(self, net_id: int, vk: int) -> None:
+        """Have Windows itself swallow a bare `vk` that gets past the hook."""
+        if net_id in self._net:
+            return
+        # No MOD_NOREPEAT: the auto-repeats are exactly what has to be caught as well.
+        if W.RegisterHotKey(None, net_id, 0, vk):
+            self._net.add(net_id)
+        else:
+            log.warning("key 0x%02X is already registered by another program -- it can "
+                        "reach the focused window if the hook is late", vk)
+
+    def _release(self, net_id: int) -> None:
+        if net_id in self._net:
+            W.UnregisterHotKey(None, net_id)
+            self._net.discard(net_id)
+
+    def _sync_stop_net(self) -> None:
+        """The stop key is only caught while latched; Esc is everybody else's otherwise.
+
+        Called from the callback, on the thread that owns the registration, so a latch
+        dropped from another thread (`unlatch`) is settled by the next key event -- which
+        runs before Windows looks at hotkeys, so not even that Esc is lost.
+        """
+        if self._stop_vk is None:
+            return
+        if self._latched:
+            self._catch(_NET_STOP, self._stop_vk)
+        else:
+            self._release(_NET_STOP)
+
+    def on_hotkey(self, net_id: int) -> None:
+        """WM_HOTKEY: a key got past the hook and the net stopped it.
+
+        Usually the hook was only late, and its callback has already handled the press.
+        If it has not seen the key at all, Windows has dropped the hook (it does that
+        silently after repeated timeouts): put it back, and act on the press ourselves.
+        """
+        vk = {_NET_PTT: self._ptt_vk, _NET_STOP: self._stop_vk}.get(net_id)
+        if vk is None:
+            return
+        self._late += 1
+        alive = time.monotonic() - self._seen.get(vk, float("-inf")) < _HOOK_ALIVE_SEC
+        if alive:
+            if self._late == 1 or self._late % 20 == 0:
+                log.warning("keyboard hook was late for key 0x%02X; caught it before the "
+                            "focused window (%d so far)", vk, self._late)
+            return
+        log.warning("keyboard hook did not see key 0x%02X -- reinstalling it", vk)
+        if self._hook:
+            W.UnhookWindowsHookEx(self._hook)
+        self._hook = W.SetWindowsHookExW(W.WH_KEYBOARD_LL, self._proc, None, 0)
+        if not self._hook:
+            log.error("the keyboard hook could not be reinstalled")
+        self._handle(vk, True)
 
     # ------------------------------------------------------------------ callback
     def _classify(self, vk: int, down: bool) -> str | None:
@@ -240,6 +322,37 @@ class HookListener:
             return None
         return None
 
+    def _handle(self, vk: int, down: bool) -> bool:
+        """One key event. True if it must not reach the focused window."""
+        if vk == self._ptt_vk or vk == self._stop_vk:
+            self._seen[vk] = time.monotonic()
+        latch = self._latch_event(vk, down)
+        self._sync_stop_net()
+        if latch is not None:
+            if latch:
+                self._sink(latch)
+            return True
+        action = self._classify(vk, down)
+        if action is not None:
+            if down:
+                self._swallowed.add(vk)
+            else:
+                self._swallowed.discard(vk)
+            if action == self.PTT_DOWN:
+                repeat, self._ptt_down = self._ptt_down, True
+                if repeat:
+                    return True  # auto-repeat: swallow, do not report
+                self.ptt_target = W.GetForegroundWindow()
+            elif action == self.PTT_UP:
+                self._ptt_down = False
+            self._sink(action)
+            return True
+        if not down and vk in self._swallowed:
+            # We ate the press of this key; eat the release too.
+            self._swallowed.discard(vk)
+            return True
+        return False
+
     def _callback(self, ncode: int, wparam: int, lparam: int) -> int:
         try:
             if ncode == 0:  # HC_ACTION
@@ -248,29 +361,7 @@ class HookListener:
                 ).contents
                 if info.dwExtraInfo != INJECT_SIGNATURE:
                     down = wparam in (W.WM_KEYDOWN, W.WM_SYSKEYDOWN)
-                    vk = info.vkCode
-                    latch = self._latch_event(vk, down)
-                    if latch is not None:
-                        if latch:
-                            self._sink(latch)
-                        return 1
-                    action = self._classify(vk, down)
-                    if action is not None:
-                        if down:
-                            self._swallowed.add(vk)
-                        else:
-                            self._swallowed.discard(vk)
-                        if action == self.PTT_DOWN:
-                            repeat, self._ptt_down = self._ptt_down, True
-                            if repeat:
-                                return 1  # auto-repeat: swallow, do not report
-                        elif action == self.PTT_UP:
-                            self._ptt_down = False
-                        self._sink(action)
-                        return 1
-                    if not down and vk in self._swallowed:
-                        # We ate the press of this key; eat the release too.
-                        self._swallowed.discard(vk)
+                    if self._handle(info.vkCode, down):
                         return 1
         except Exception:
             # An exception must never escape into the hook chain.
@@ -278,7 +369,7 @@ class HookListener:
         return W.CallNextHookEx(None, ncode, wparam, lparam)
 
 
-def pump_messages() -> None:
+def pump_messages(on_hotkey: Callable[[int], None] | None = None) -> None:
     """Run the Win32 message loop until WM_QUIT.
 
     Required, and required *on the thread that installed the hook*: low-level hook
@@ -292,5 +383,8 @@ def pump_messages() -> None:
             return
         if result == -1:     # error
             W.raise_last_error("GetMessage")
+        if msg.message == W.WM_HOTKEY and on_hotkey is not None:
+            on_hotkey(msg.wParam)
+            continue
         W.TranslateMessage(ctypes.byref(msg))
         W.DispatchMessageW(ctypes.byref(msg))

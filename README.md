@@ -234,7 +234,7 @@ microphone](#choosing-the-microphone).
   its row and keep it in one click; the record remembers which answer you kept, and how
   many words you changed afterwards. `ptt fix` is the console equivalent for the ten
   seconds right after a bad paste.
-- **1808 tests**, including ones that build a real window and inject real keystrokes and
+- **1820 tests**, including ones that build a real window and inject real keystrokes and
   clicks into it, so focus handling and Ctrl+V/Ctrl+C are covered rather
   than assumed.
 
@@ -808,8 +808,8 @@ in `dataset/`.
 ## Tests
 
 ```
-uv run pytest                        # 1808 tests
-uv run pytest -m "not integration"   # 1768 of them, skipping the ones that take focus
+uv run pytest                        # 1820 tests
+uv run pytest -m "not integration"   # 1780 of them, skipping the ones that take focus
 uv run python tools/selftest.py      # end to end: injects a real F1 into the real app
 ```
 

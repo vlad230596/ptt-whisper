@@ -49,6 +49,7 @@ WM_QUIT = 0x0012
 WM_PAINT = 0x000F
 WM_CLOSE = 0x0010
 WM_TIMER = 0x0113
+WM_HOTKEY = 0x0312
 WM_APP = 0x8000
 
 WM_KEYDOWN = 0x0100
@@ -361,6 +362,8 @@ IsWindowUnicode = _decl(user32, "IsWindowUnicode", w.BOOL, w.HWND)
 AttachThreadInput = _decl(user32, "AttachThreadInput", w.BOOL, w.DWORD, w.DWORD, w.BOOL)
 GetWindowThreadProcessId = _decl(user32, "GetWindowThreadProcessId", w.DWORD,
                                  w.HWND, POINTER(w.DWORD))
+GetClassNameW = _decl(user32, "GetClassNameW", ctypes.c_int,
+                      w.HWND, w.LPWSTR, ctypes.c_int)
 GetWindowTextW = _decl(user32, "GetWindowTextW", ctypes.c_int,
                        w.HWND, w.LPWSTR, ctypes.c_int)
 GetCurrentThreadId = _decl(kernel32, "GetCurrentThreadId", w.DWORD)
@@ -373,6 +376,11 @@ GetConsoleWindow = _decl(kernel32, "GetConsoleWindow", w.HWND)
 SendInput = _decl(user32, "SendInput", w.UINT, w.UINT, POINTER(INPUT), ctypes.c_int)
 GetAsyncKeyState = _decl(user32, "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
 MapVirtualKeyW = _decl(user32, "MapVirtualKeyW", w.UINT, w.UINT, w.UINT)
+# The safety net under the keyboard hook -- see hotkeys.HookListener. Both must be called
+# on the thread that owns the hotkey, which is the one that installed the hook.
+RegisterHotKey = _decl(user32, "RegisterHotKey", w.BOOL,
+                       w.HWND, ctypes.c_int, w.UINT, w.UINT)
+UnregisterHotKey = _decl(user32, "UnregisterHotKey", w.BOOL, w.HWND, ctypes.c_int)
 
 # ------------------------------- clipboard ----------------------------------
 OpenClipboard = _decl(user32, "OpenClipboard", w.BOOL, w.HWND)
@@ -481,6 +489,12 @@ SYNCHRONIZE = 0x00100000
 OpenProcess = _decl(kernel32, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
 CloseHandle = _decl(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
 GetCurrentProcessId = _decl(kernel32, "GetCurrentProcessId", w.DWORD)
+GetCurrentProcess = _decl(kernel32, "GetCurrentProcess", w.HANDLE)
+GetCurrentThread = _decl(kernel32, "GetCurrentThread", w.HANDLE)
+SetPriorityClass = _decl(kernel32, "SetPriorityClass", w.BOOL, w.HANDLE, w.DWORD)
+SetThreadPriority = _decl(kernel32, "SetThreadPriority", w.BOOL, w.HANDLE, ctypes.c_int)
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+THREAD_PRIORITY_TIME_CRITICAL = 15
 OpenProcessToken = _decl(advapi32, "OpenProcessToken", w.BOOL,
                          w.HANDLE, w.DWORD, POINTER(w.HANDLE))
 GetTokenInformation = _decl(advapi32, "GetTokenInformation", w.BOOL,
@@ -709,6 +723,25 @@ def window_title(hwnd: int) -> str:
     buf = ctypes.create_unicode_buffer(512)
     GetWindowTextW(hwnd, buf, len(buf))
     return buf.value
+
+
+def window_class(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    GetClassNameW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def raise_input_priority() -> bool:
+    """Put this process above ordinary CPU load, and the calling thread above that.
+
+    Called on the thread that owns the keyboard hook. Both halves matter: the hook
+    callback is Python, so it waits for whichever thread holds the GIL, and on a
+    saturated machine an ordinary-priority holder can be descheduled *while holding it*.
+    See config.py's RAISE_PRIORITY for the measurement.
+    """
+    process = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)
+    thread = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)
+    return bool(process and thread)
 
 
 def raise_last_error(what: str) -> None:

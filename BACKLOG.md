@@ -3082,6 +3082,11 @@ it reaches the focused window exactly as described above. Reported by the owner 
 observation on a fresh `ptt start` log, not as a leaked keystroke — nobody has yet held F1
 inside that window on purpose.
 
+**Mostly closed 2026-12-30 by a cheaper option than any below**: `RegisterHotKey` for the
+dictation key, underneath the hook. The system matches it after the hooks and without the
+GIL, so a leaked auto-repeat stops there. See CLAUDE.md's "Under CPU load the hook was
+late". Still open: F1 with a modifier held, and a check with a real key.
+
 **What an actual fix would be, in rough order of cost.**
 
 1. **Take the GIL out of the hook's path.** A tiny C trampoline (or a `ctypes`-buildable

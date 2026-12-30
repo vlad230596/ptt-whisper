@@ -1117,6 +1117,9 @@ class App:
     def run(self) -> int:
         W.set_dpi_aware()
         self._main_thread_id = W.GetCurrentThreadId()
+        if cfg.RAISE_PRIORITY and not W.raise_input_priority():
+            log.warning("could not raise the process priority -- under heavy CPU load the "
+                        "hotkey may be late")
         self._osd = StatusWindow()
         build = describe()
         self._tray = Tray(
@@ -1255,7 +1258,7 @@ class App:
         self._tray_state(f"hold {self._hotkey_rec} to dictate")
         try:
             with listener:
-                pump_messages()
+                pump_messages(listener.on_hotkey)
         finally:
             self._shutdown()
         return 0
@@ -1808,7 +1811,10 @@ class App:
             return
         self._sync_mic()
         # Remember the destination now, while the caret is still where you are looking.
-        self._target_hwnd = paste.foreground_window()
+        # The hook read it as the key went down; asking again here would be later, and
+        # under load late enough for focus to have moved.
+        self._target_hwnd = ((self._listener.ptt_target if self._listener else 0)
+                             or paste.foreground_window())
         try:
             self._recorder.start()
         except Exception as exc:

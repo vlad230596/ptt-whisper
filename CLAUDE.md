@@ -81,7 +81,7 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1808 unit + integration tests, pytest
+├─ tests\             1820 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -4056,6 +4056,60 @@ and a normal restart of the running instance. **Not verified: an actual logon**,
 next boot should log `tray icon could not be added yet` followed by `tray icon added`, or
 nothing at all if Explorer happens to win the race.
 
+### Under CPU load the hook was late, so Windows now backs it up (2026-12-30)
+
+Reported from ordinary use: in about every second dictation the text did not appear and had
+to be pasted by hand, sometimes it went "into previous dictations", F1 opened Help, and all
+of it was worse under CPU load.
+
+**The log could not say, and that was the first finding.** All 1441 deliveries on file ended
+`OK`, because `SendInput` reports only that keys were sent. `paste.deliver` now logs the
+window class and title it pasted into, and where focus was if that differs.
+
+**Ruled out: another program holding the clipboard.** 40 rewrites of the owner's own
+clipboard text, 20 of them under 48 busy processes, with a reader that gave up after 5
+tries 5 ms apart: it always got in, and nothing changed the clipboard afterwards.
+
+**Reproduced: the hook misses its 300 ms.** A process shaped like the app (main thread
+pumping a Python window procedure, both engines really decoding on other threads), pinged
+from outside, 24 logical CPUs:
+
+| | worst answer while decoding | over 300 ms |
+|---|---|---|
+| idle machine | 4.7 ms | 0 |
+| 48 busy processes | **2061 ms** | 6 |
+| 48 busy processes, `RAISE_PRIORITY` | 247 ms | 0 |
+
+Load alone does nothing (0.1 ms at 72 busy processes with no threads of ours running); it
+takes a thread of ours, which on a full machine can be descheduled while holding the GIL.
+A late callback means the key goes to the focused window: F1 opens Help.
+
+**The link from there to the missing text is an inference, not a measurement.** The other
+key the hook has to swallow is the Esc that ends a latched recording, and half of all
+dictations are latched (721 of 1441). In the chat apps being dictated into, a stray Esc can
+take focus out of the input or open an earlier message for editing, which fits both "not
+pasted" and "into previous dictations". Nobody has caught one doing it.
+
+What changed:
+
+* **`RAISE_PRIORITY`**: the process is above-normal and the hook's thread time-critical.
+* **`RegisterHotKey` under the hook** (`HookListener._catch`): the system matches registered
+  hotkeys after the low-level hooks and needs nothing from this process to do it, so a key
+  the hook let through stops there. F1 for as long as the hook is installed; **Esc only
+  while latched**, since it is everybody else's key otherwise. `WM_HOTKEY` is also the first
+  evidence there has ever been of a late hook (`keyboard hook was late for key ...`), and if
+  the hook never saw the key at all it is reinstalled and the press acted on. Space is left
+  out: a dead hook could leave it registered, and nobody could type a space.
+* **The paste target is read in the hook callback**, not on the worker thread afterwards.
+* **The clipboard is read back just before Ctrl+V** and written once more if somebody
+  replaced it; if it is replaced again, nothing is pasted.
+
+This also covers the startup window of BACKLOG item 32 for a bare F1. F1 with a modifier
+held is not caught by the net, only by the hook.
+
+**Not verified: a real key.** That Windows stops a leaked F1 at the registered hotkey rests
+on its documented order, and needs a real F1 under load on the owner's machine.
+
 ### The hallucination blocklist is a backstop
 large-v3 emits subtitle-credit phrases over trailing near-silence. No VAD method or
 threshold affected it (silero v4/v5, auditok, webrtc, thresholds, tail trimming); the
@@ -4095,8 +4149,8 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest -m "not integration"   # the default: 1768 tests, ~21 s, nothing on screen
-uv run pytest                        # 1808 tests, ~50 s -- ASK FIRST, see below
+uv run pytest -m "not integration"   # the default: 1780 tests, ~21 s, nothing on screen
+uv run pytest                        # 1820 tests, ~50 s -- ASK FIRST, see below
 uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```

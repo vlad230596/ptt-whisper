@@ -269,7 +269,7 @@ def _release_strays(vks) -> list[W.INPUT]:
     events: list[W.INPUT] = []
     for stray in vks:
         if _held(stray):
-            log.debug("releasing stray modifier 0x%02X before injecting", stray)
+            log.info("releasing stray modifier 0x%02X before injecting", stray)
             events.append(_key(stray, up=True))
     return events
 
@@ -410,6 +410,26 @@ def copy_selection(timeout: float) -> str | None:
 
 
 # ------------------------------------------------------------------ the flow
+def _describe(hwnd: int) -> str:
+    return f"0x{hwnd:X} {W.window_class(hwnd)} {W.window_title(hwnd)!r}" if hwnd else "none"
+
+
+def _ensure_clipboard(text: str) -> bool:
+    """Whether the clipboard holds `text` right now, writing it once more if it does not.
+
+    Clipboard managers and remote-desktop tools write to it too, and activating the target
+    leaves them time to: pasting then would insert something else entirely.
+    """
+    for attempt in range(2):
+        if read_clipboard_text() == text:
+            return True
+        log.warning("another program replaced the clipboard before the paste%s",
+                    " again" if attempt else " -- writing the dictation back")
+        if attempt == 0:
+            set_text(text)
+    return False
+
+
 def deliver(text: str, target: int) -> Outcome:
     """Put `text` into `target` via the clipboard, then hand focus back.
 
@@ -434,6 +454,16 @@ def deliver(text: str, target: int) -> Outcome:
             return Outcome.NO_FOCUS
         time.sleep(cfg.FOCUS_SETTLE / 1000)
 
+    try:
+        if not _ensure_clipboard(text):
+            return Outcome.CLIPBOARD_BUSY
+    except ClipboardBusy:
+        return Outcome.CLIPBOARD_BUSY
+
+    # Ctrl+V reports nothing back, so where it went is the only evidence a paste that did
+    # not appear leaves behind.
+    log.info("pasting %d chars into %s%s", len(text), _describe(W.GetForegroundWindow()),
+             "" if target == current else f" (focus was on {_describe(current)})")
     send_ctrl_v()
     time.sleep(cfg.PASTE_DELAY / 1000)
 
