@@ -81,7 +81,7 @@ two update decisions below.
 ```
 D:\Projects\ptt-whisper\
 ├─ pushtotalk\        the application (see the module table in README.md)
-├─ tests\             1820 unit + integration tests, pytest
+├─ tests\             1849 unit + integration tests, pytest
 ├─ tools\             make_icon.py, selftest.py — developer tools only
 │  └─ llmclean\       the post-ASR cleanup benchmark; findings in LOCAL_LLM.md
 ├─ deploy\            Setup.ps1 + DEPLOY.md — bootstrap for a new machine
@@ -4149,8 +4149,8 @@ that is not even in use.
 ## Verifying a change
 
 ```
-uv run pytest -m "not integration"   # the default: 1780 tests, ~21 s, nothing on screen
-uv run pytest                        # 1820 tests, ~50 s -- ASK FIRST, see below
+uv run pytest -m "not integration"   # the default: 1809 tests, ~21 s, nothing on screen
+uv run pytest                        # 1849 tests, ~50 s -- ASK FIRST, see below
 uv run python tools/selftest.py      # injects a real press of F1 -- ASK FIRST
 ptt doctor                           # environment, GPU, model, microphone
 ```
